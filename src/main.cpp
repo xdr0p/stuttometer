@@ -61,6 +61,27 @@ std::ostream* g_info_stream = &std::cout;
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    if (argc <= 1) {
+        DWORD console_pids[2]{};
+        if (GetConsoleProcessList(console_pids, 2) == 1) {
+            std::cout << "\n==========================================================\n"
+                      << "  Stuttometer CLI (stuttometer.exe)\n"
+                      << "==========================================================\n\n"
+                      << "You launched the command-line tool. For the desktop app,\n"
+                      << "double-click stuttometer_gui.exe instead.\n\n"
+                      << "To use the CLI:\n"
+                      << "  1. Right-click Start -> Terminal (Admin) or PowerShell (Admin)\n"
+                      << "  2. cd to this folder\n"
+                      << "  3. Run: .\\stuttometer.exe --help\n"
+                      << "     Example: .\\stuttometer.exe --output stutto_report.json\n\n"
+                      << "Press Enter to exit...";
+            std::cin.get();
+            return 0;
+        }
+    }
+#endif
+
     stuttometer::CliConfig config;
     auto parse_res = stuttometer::parse_cli_args(argc, argv, config, std::cout, std::cerr);
     if (parse_res == stuttometer::CliParseResult::EXIT_HANDLED) {
