@@ -2,6 +2,11 @@
 
 Real-time micro-stutter, frame pacing, and audio-glitch diagnosis for Windows games and media apps via Event Tracing for Windows (ETW).
 
+[![Download Latest Release](https://img.shields.io/github/v/release/xdr0p/stuttometer?label=Download%20Latest&style=for-the-badge&color=2ea44f)](https://github.com/xdr0p/stuttometer/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/xdr0p/stuttometer/ci.yml?branch=main&style=for-the-badge&label=Build)](https://github.com/xdr0p/stuttometer/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Windows%2010%2F11-x64-0078D6?style=for-the-badge)](https://github.com/xdr0p/stuttometer/releases/latest)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue?style=for-the-badge)](LICENSE)
+
 ![Stuttometer Main Dashboard](assets/main_dashboard.png)
 
 The standard way to diagnose a game stutter is to record a full system trace using WPR (`xperf`) and dig through multi-gigabyte `.etl` files after the fact—which only works if you happened to be recording when the stutter occurred. Stuttometer does the opposite: it traces continuously into a rolling in-memory flight recorder (~23–24 MB core CLI / ~48–50 MB full active GUI), and when it detects a frame spike, cadence judder, compositor glitch, or audio dropout, it freezes that capture window, correlates the surrounding events across kernel, GPU, disk, memory, and audio subsystems, and writes a structured JSON diagnosis.
@@ -10,9 +15,20 @@ Leave it running in the background; when a stutter happens, the evidence is alre
 
 > **Note:** Stuttometer is a diagnostic and troubleshooting tool with built-in session benchmarking. Not a full in-game overlay; an optional non-activating diagnostic OSD toast is available.
 
+> [!IMPORTANT]
+> **Why does Stuttometer ask for Administrator privileges?**
+> Windows requires Administrator access to open a kernel-level ETW session (to observe driver DPC/ISR spikes, disk I/O, thread context switches, and GPU flips).
+> **What Stuttometer does NOT do:** no DLL injection, no reading game memory, no anti-cheat hooks, and **zero background network telemetry**. Everything stays on your PC unless you manually export and share a file.
+
 ---
 
 ## Quick Start
+
+### Option A: Pre-built Release (No compiling required)
+1. Download the latest `.zip` from [**Releases**](https://github.com/xdr0p/stuttometer/releases/latest).
+2. Extract the folder and run **`stuttometer_gui.exe`** (Windows SmartScreen may warn on unsigned binaries—click *More info → Run anyway* if prompted, or build from source below).
+
+### Option B: Build from Source
 
 ```powershell
 # 1. Build Release binaries
@@ -283,7 +299,20 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 - `--export-csv <path>` writes the retained frame pacing timeline in RFC 4180 CRLF format.
 - When `--output-dir <dir>` is specified (default `--auto-save-mode per_trigger`), Stuttometer automatically writes both `stutto_report_<count>_<qpc>.json` (Diagnostic Report JSON Schema v1.5) and `stutto_pacing_<count>_<qpc>.csv` for every trigger, applying an automated 100-file rolling retention cap per prefix. DiagnosticReport (v1.5) and BenchmarkSummary (v1.5) version independently as a matter of policy.
 - When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, optional user annotation (`context`/`verdict`/`note`), and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1).
-- **Contributing Traces & Feedback:** If Stuttometer flags a loading screen/menu as a stutter, misses a stutter, or emits an ETW/drift warning on your hardware, export a feedback bundle via **Export JSON** (or `--dump-events` NDJSON for missed stutters) and attach it using the structured [GitHub Issue Templates](https://github.com/xdr0p/stuttometer/issues/new/choose).
+- **Contributing Traces & Feedback:** See [Help Calibrate Stuttometer](#help-calibrate-stuttometer-send-a-trace) below.
+
+---
+
+## Help Calibrate Stuttometer (Send a Trace)
+
+Because games, GPUs, and monitor setups vary widely, real-world feedback bundles are the fastest way to improve detection accuracy:
+
+1. **Capture:** Run `stuttometer_gui.exe` while playing your game.
+2. **Export:** Click **Export JSON** in the app. A quick popup asks what was on screen (`Loading`, `Menu`, `Gameplay`, etc.) and whether Stuttometer was right or wrong (you can also click **Skip**). This saves a `stutto_feedback_*.json` file with personal paths/usernames scrubbed and process IDs anonymized.
+3. **Send it on GitHub:**
+   - Open the [**New Issue page**](https://github.com/xdr0p/stuttometer/issues/new/choose) (or go to the **Issues** tab at the top of the repo → **New issue**).
+   - Pick **False Positive (Menu / Loading)**, **Missed Stutter**, or **ETW Error / Crash**.
+   - **Drag and drop** your `stutto_feedback_*.json` file into the comment box and submit. *(If attaching a `--dump-events` `.ndjson` log, zip it or rename `.ndjson` to `.txt` so GitHub accepts the upload.)*
 - When `--output <path>` or `--export-csv <path>` is specified without `--output-dir` (and `--max-reports` is not 1), Stuttometer emits an overwrite notice to `stderr`, warning that the file will be overwritten with the latest report or timeline on each subsequent trigger.
 
 ### Exit Codes

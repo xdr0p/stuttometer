@@ -38,7 +38,7 @@ body:
     id: artifact
     attributes:
       label: Attached Report JSON / NDJSON / Session Bundle
-      description: Drag and drop your `.json`, `.ndjson`, or session bundle here.
+      description: Drag and drop your `.json` or `.zip` bundle here. (If attaching a raw `--dump-events` `.ndjson` file, zip it or rename it to `.txt` so GitHub accepts the upload.)
     validations:
       required: false
 
