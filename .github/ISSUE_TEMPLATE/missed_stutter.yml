@@ -1,0 +1,51 @@
+name: Missed Stutter or Wrong Root Cause
+description: Report a noticeable stutter that Stuttometer missed, or a trigger whose attributed root cause seems wrong.
+labels: ["missed-stutter", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For **missed stutters**, attaching a raw `--dump-events` NDJSON log around the event is super helpful since non-triggering frames aren't saved in normal trigger reports.
+
+  - type: input
+    id: game
+    attributes:
+      label: Game & Graphics API
+      placeholder: "Game name (DX11 / DX12 / Vulkan)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, Driver, Display & VRR
+      placeholder: "GPU + driver, monitor Hz, VRR on/off, display mode"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Issue Type
+      options:
+        - Stutter felt, nothing triggered
+        - Triggered, but classified as minor / suppressed
+        - Triggered, but root cause / attribution seems wrong
+    validations:
+      required: true
+
+  - type: textarea
+    id: artifact
+    attributes:
+      label: Attached Report JSON / NDJSON / Session Bundle
+      description: Drag and drop your `.json`, `.ndjson`, or session bundle here.
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: What happened?
+      description: Describe the hitch (duration, frequency, what you were doing in-game).
+    validations:
+      required: true

@@ -1,0 +1,56 @@
+name: False Positive (Menu / Loading / Normal Event)
+description: Report a stutter alert that fired during a loading screen, menu, cutscene, or normal in-game event.
+labels: ["false-positive", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping calibrate Stuttometer! Please attach your **report JSON** or **session bundle** below (drag & drop the `.json` / `.zip` file into the comment box).
+
+  - type: input
+    id: game
+    attributes:
+      label: Game & Graphics API
+      description: e.g., "Cyberpunk 2077 (DX12)", "Valorant (DX11)", "Doom Eternal (Vulkan)"
+      placeholder: "Game name (DX11 / DX12 / Vulkan)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, Driver, Display & VRR
+      description: e.g., "RTX 4070 (566.14), 1440p 165Hz, G-Sync ON, Borderless Fullscreen"
+      placeholder: "GPU + driver, monitor Hz, VRR on/off, display mode"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: context
+    attributes:
+      label: What was happening on screen?
+      options:
+        - Loading screen / level transition
+        - Opening map, inventory, or pause menu
+        - Cutscene / video playback
+        - Alt-tab / window focus change
+        - Normal gameplay (no stutter felt)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: artifact
+    attributes:
+      label: Report JSON / Session Bundle
+      description: Drag and drop your report `.json` or session bundle here. (Note: if you enabled redaction, please mention if anything looks missing.)
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes
+      description: Anything else relevant (e.g., frame limiter used, overlay active, multi-monitor setup).
+    validations:
+      required: false

@@ -1,0 +1,34 @@
+name: ETW Error, Drift Warning, or Crash
+description: Report an ETW provider failure, dxgkrnl_layout drift warning, DXGI sentinel log, or application crash.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports about ETW provider errors or `dxgkrnl_layout` drift warnings on different Windows builds are high-value—even without a session bundle.
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & Build
+      description: Run `winver` or `ver` (e.g., "Windows 11 24H2 Build 26100.2605")
+      placeholder: "Windows 10/11 Build ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: self_check
+    attributes:
+      label: Output of `stuttometer.exe --self-check`
+      description: Paste the output of `--self-check` or any warning/error logs here.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Description & Steps to Reproduce
+      description: What happened, and which version of Stuttometer were you running?
+    validations:
+      required: true
