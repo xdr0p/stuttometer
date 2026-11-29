@@ -1,0 +1,82 @@
+#include "test_common.hpp"
+#include "stuttometer/internal/id_remapper.hpp"
+#include "stuttometer/json_reporter.hpp"
+#include <iostream>
+
+static void test_basic_mapping_and_constants() {
+    std::cout << "[TEST] IdRemapper constants (0, 4) and deterministic sequence...\n";
+    stuttometer::IdRemapper remapper;
+
+    STUTTO_ASSERT(remapper.map_id(0) == 0);
+    STUTTO_ASSERT(remapper.map_id(4) == 4);
+
+    STUTTO_ASSERT(remapper.map_id(1234) == 1);
+    STUTTO_ASSERT(remapper.map_id(5678) == 2);
+    STUTTO_ASSERT(remapper.map_id(9012) == 3);
+    // Must skip 4 (Windows System PID)
+    STUTTO_ASSERT(remapper.map_id(3456) == 5);
+
+    // Idempotent on repeat
+    STUTTO_ASSERT(remapper.map_id(1234) == 1);
+    STUTTO_ASSERT(remapper.map_id(3456) == 5);
+}
+
+static void test_report_seeding_and_text_remap() {
+    std::cout << "[TEST] IdRemapper report seeding and boundary-safe text rewriting...\n";
+    stuttometer::DiagnosticReport report;
+    report.trigger.target_pid = 7788;
+    report.trigger.target_tid = 9911;
+    report.attribution_pid = 4; // System
+
+    stuttometer::Diagnosis diag;
+    diag.rank = 1;
+    diag.hypothesis = "context_switch_interference";
+    diag.summary = "PID 7788 (Thread 9911) preempted by PID 4; offset -7788ms, 7788.5ms, 0x7788ABCD, Thread-9911.";
+    stuttometer::EvidenceItem ev;
+    ev.pid = 7788;
+    ev.secondary_pid = 4455;
+    ev.secondary_tid = 6677;
+    ev.extra_info = "Preempted by PID 4455 TID 6677";
+    diag.evidence.push_back(ev);
+    report.diagnoses.push_back(diag);
+
+    stuttometer::IdRemapper remapper;
+    remapper.seed_from_report(report);
+
+    STUTTO_ASSERT(remapper.map_id(7788) == 1);
+    STUTTO_ASSERT(remapper.map_id(9911) == 2);
+    STUTTO_ASSERT(remapper.map_id(4) == 4);
+    STUTTO_ASSERT(remapper.map_id(4455) == 3);
+    STUTTO_ASSERT(remapper.map_id(6677) == 5);
+
+    const std::string remapped_summary = remapper.remap_text(diag.summary);
+    STUTTO_ASSERT(remapped_summary.find("PID 1 (Thread 2)") != std::string::npos);
+    STUTTO_ASSERT(remapped_summary.find("PID 4;") != std::string::npos);
+    STUTTO_ASSERT(remapped_summary.find("Thread-2.") != std::string::npos);
+    // Non-IDs must remain untouched
+    STUTTO_ASSERT(remapped_summary.find("-7788ms") != std::string::npos);
+    STUTTO_ASSERT(remapped_summary.find("7788.5ms") != std::string::npos);
+    STUTTO_ASSERT(remapped_summary.find("0x7788ABCD") != std::string::npos);
+
+    const std::string remapped_extra = remapper.remap_text(ev.extra_info);
+    STUTTO_ASSERT(remapped_extra == "Preempted by PID 3 TID 5");
+}
+
+static void test_cross_digit_collision_safety() {
+    std::cout << "[TEST] IdRemapper no double-substitution on colliding numeric outputs...\n";
+    stuttometer::IdRemapper remapper;
+    // Map 2 -> 1, 1 -> 2
+    STUTTO_ASSERT(remapper.map_id(2) == 1);
+    STUTTO_ASSERT(remapper.map_id(1) == 2);
+
+    const std::string out = remapper.remap_text("PID 2 vs PID 1");
+    STUTTO_ASSERT(out == "PID 1 vs PID 2");
+}
+
+int main() {
+    test_basic_mapping_and_constants();
+    test_report_seeding_and_text_remap();
+    test_cross_digit_collision_safety();
+    std::cout << "All IdRemapper tests PASSED.\n";
+    return 0;
+}
