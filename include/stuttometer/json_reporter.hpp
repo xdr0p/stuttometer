@@ -8,13 +8,17 @@
 
 namespace stuttometer {
 
+class IdRemapper;
+
 class JsonReporter {
 public:
     JsonReporter() = default;
     ~JsonReporter() = default;
 
-    // Serializes report to nlohmann::json object conforming to schema v1.5
-    nlohmann::json to_json(const DiagnosticReport& report, bool redact = false) const;
+    // Serializes report to nlohmann::json object conforming to schema v1.5.
+    // When redact is true, numeric PIDs/TIDs are deterministically remapped via remapper
+    // (or a local per-report IdRemapper if nullptr) while paths/usernames are scrubbed.
+    nlohmann::json to_json(const DiagnosticReport& report, bool redact = false, IdRemapper* remapper = nullptr) const;
 
     // Serializes report to formatted JSON string
     std::string to_json_string(const DiagnosticReport& report, bool redact = false, int indent = 2) const;

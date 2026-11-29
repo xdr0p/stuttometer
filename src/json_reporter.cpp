@@ -14,7 +14,7 @@
 
 namespace stuttometer {
 
-nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact) const {
+nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact, IdRemapper* remapper) const {
     nlohmann::json root;
 
     // Note: DiagnosticReport uses Schema 1.5.
@@ -22,7 +22,17 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
     root["tool_version"]   = report.tool_version.empty() ? std::string(TOOL_VERSION) : report.tool_version;
     root["timestamp_utc"]  = report.timestamp_utc;
 
-    const std::vector<uint32_t> ids_to_redact = redact ? collect_report_ids(report) : std::vector<uint32_t>{};
+    IdRemapper local_remapper;
+    IdRemapper* active_remapper = nullptr;
+    if (redact) {
+        active_remapper = remapper ? remapper : &local_remapper;
+        active_remapper->seed_from_report(report);
+    }
+
+    auto sanitize_prose = [&](std::string_view text) -> std::string {
+        if (!redact) return std::string(text);
+        return active_remapper->remap_text(redact_paths_and_usernames_in_text(text));
+    };
 
     // Environment info
     unsigned int cores = std::thread::hardware_concurrency();
@@ -69,15 +79,15 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
         }}
     };
 
-    // Trigger metadata (with deep redaction)
+    // Trigger metadata (numeric IDs deterministically remapped; game/process name scrubbed for paths/usernames)
     nlohmann::json trig_obj = {
         {"source", trigger_source_to_string(report.trigger.source)},
         {"reason", trigger_reason_to_string(report.trigger.reason)},
         {"trigger_timestamp_qpc", report.trigger.trigger_timestamp_qpc},
-        {"target_pid", redact ? 0 : report.trigger.target_pid},
-        {"target_tid", redact ? 0 : report.trigger.target_tid},
+        {"target_pid", redact ? active_remapper->map_id(report.trigger.target_pid) : report.trigger.target_pid},
+        {"target_tid", redact ? active_remapper->map_id(report.trigger.target_tid) : report.trigger.target_tid},
         {"cpu_index", report.trigger.cpu_index},
-        {"target_process", redact ? "Process_REDACTED" : report.target_process},
+        {"target_process", sanitize_prose(report.target_process)},
         {"baseline_avg_ms", report.trigger.baseline_avg_ms},
         {"baseline_fps", report.trigger.baseline_fps},
         {"spike_ratio", report.trigger.spike_ratio},
@@ -96,8 +106,8 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
     // Root-level Attribution (v1.1)
     root["attribution"] = {
         {"tag", attribution_to_std_string(report.attribution)},
-        {"pid", redact ? 0 : report.attribution_pid},
-        {"process", redact ? "REDACTED" : report.attribution_process}
+        {"pid", redact ? active_remapper->map_id(report.attribution_pid) : report.attribution_pid},
+        {"process", sanitize_prose(report.attribution_process)}
     };
 
     // Diagnoses list
@@ -107,7 +117,7 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
         d_obj["rank"] = diag.rank;
         d_obj["hypothesis"] = diag.hypothesis;
         d_obj["confidence"] = diag.confidence;
-        d_obj["summary"] = redact ? redact_text_with_ids(diag.summary, ids_to_redact) : diag.summary;
+        d_obj["summary"] = sanitize_prose(diag.summary);
 
         nlohmann::json factors_obj = {
             {"duration_severity", diag.factors.duration_severity},
@@ -120,15 +130,15 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
         for (const auto& ev : diag.evidence) {
             nlohmann::json ev_obj = {
                 {"event_type", ev.event_type},
-                {"driver_module", get_redacted_module_name(ev.driver_module, redact)},
-                {"routine_address", redact ? "0xREDACTED" : ev.routine_address},
+                {"driver_module", ev.driver_module},
+                {"routine_address", ev.routine_address},
                 {"duration_us", ev.duration_us},
                 {"cpu_core", ev.cpu_core},
                 {"offset_from_trigger_ms", ev.offset_from_trigger_ms},
-                {"pid", redact ? 0 : ev.pid}
+                {"pid", redact ? active_remapper->map_id(ev.pid) : ev.pid}
             };
             if (!ev.extra_info.empty()) {
-                ev_obj["extra_info"] = redact ? redact_text_with_ids(ev.extra_info, ids_to_redact) : ev.extra_info;
+                ev_obj["extra_info"] = sanitize_prose(ev.extra_info);
             }
             ev_array.push_back(std::move(ev_obj));
         }

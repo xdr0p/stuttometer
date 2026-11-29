@@ -275,9 +275,10 @@ static void test_attribution_redaction() {
 
     auto res = stuttometer::compute_attribution(report, 8888);
     STUTTO_ASSERT(res.tag == stuttometer::AttributionTag::GAME_ENGINE);
-    STUTTO_ASSERT(res.pid == 0);
-    STUTTO_ASSERT(res.process == "REDACTED");
-    STUTTO_ASSERT(res.redacted);
+    // In-memory attribution preserves real PID and process name; redaction is serialization-only.
+    STUTTO_ASSERT(res.pid == 1234);
+    STUTTO_ASSERT(res.process == "SecretGame.exe");
+    STUTTO_ASSERT(!res.redacted);
 
     std::cout << "[TEST] Attribution redaction PASSED.\n";
 }

@@ -7,11 +7,18 @@
 #include <filesystem>
 #include <memory>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 namespace stuttometer {
 
-inline constexpr uint32_t NDJSON_LINE_SCHEMA_VERSION = 1;
+inline constexpr uint32_t NDJSON_LINE_SCHEMA_VERSION = 2;
+
+struct NdjsonMetaSnapshot {
+    uint64_t qpc_freq{0};
+    uint64_t sync_utc{0};
+    uint64_t sync_qpc{0};
+};
 
 class NdjsonWriter {
 public:
@@ -40,6 +47,13 @@ public:
     [[nodiscard]] uint64_t written_records() const noexcept { return written_records_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t dropped_records() const noexcept { return dropped_records_.load(std::memory_order_relaxed); }
 
+    // Registers a clock/timebase snapshot callback invoked only on the writer thread
+    // (at start, on rotation, and after notify_resync()). Never called on the ETW hot path.
+    void set_meta_source(std::function<NdjsonMetaSnapshot()> source);
+
+    // Signals the writer thread to emit an updated meta line on its next cycle.
+    void notify_resync() noexcept;
+
     // Test inspection hooks for deterministic saturation testing.
     // pause_worker_for_test() must be invoked before producers begin pushing.
     void pause_worker_for_test() noexcept;
@@ -50,6 +64,7 @@ private:
 
     void worker_loop();
     void rotate_files();
+    void emit_meta_line();
 
     static constexpr size_t RING_CAPACITY = 65536; // Must be power of 2
     static constexpr size_t RING_MASK = RING_CAPACITY - 1;
@@ -77,6 +92,10 @@ private:
     std::atomic<uint64_t> dropped_records_{0};
 
     std::thread worker_thread_;
+
+    std::mutex meta_mutex_;
+    std::function<NdjsonMetaSnapshot()> meta_source_;
+    std::atomic<bool> meta_resync_pending_{false};
 
     // Test pause synchronization
     std::atomic<bool> test_paused_{false};

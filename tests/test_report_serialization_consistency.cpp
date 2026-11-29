@@ -161,14 +161,14 @@ static void test_schema_1_1_roundtrip_redacted() {
 
     STUTTO_ASSERT(root["configuration"]["redacted"] == true);
     STUTTO_ASSERT(root["attribution"]["tag"] == "GAME_ENGINE");
-    STUTTO_ASSERT(root["attribution"]["pid"] == 0);
-    STUTTO_ASSERT(root["attribution"]["process"] == "REDACTED");
+    STUTTO_ASSERT(root["attribution"]["pid"] == 1);
+    STUTTO_ASSERT(root["attribution"]["process"] == "SensitiveGame.exe");
 
-    STUTTO_ASSERT(root["trigger"]["target_pid"] == 0);
-    STUTTO_ASSERT(root["trigger"]["target_tid"] == 0);
-    STUTTO_ASSERT(root["trigger"]["target_process"] == "Process_REDACTED");
+    STUTTO_ASSERT(root["trigger"]["target_pid"] == 1);
+    STUTTO_ASSERT(root["trigger"]["target_tid"] == 2);
+    STUTTO_ASSERT(root["trigger"]["target_process"] == "SensitiveGame.exe");
 
-    STUTTO_ASSERT(root["diagnoses"][0]["evidence"][0]["pid"] == 0);
+    STUTTO_ASSERT(root["diagnoses"][0]["evidence"][0]["pid"] == 1);
 
     std::cout << "  -> Redacted schema 1.1 PASSED.\n";
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stuttometer/correlator.hpp"
+#include "stuttometer/internal/id_remapper.hpp"
 #include "stuttometer/session_benchmark.hpp"
 #include <nlohmann/json.hpp>
 #include <filesystem>
@@ -77,6 +78,16 @@ public:
 private:
     std::ofstream file_;
     std::filesystem::path path_;
+    IdRemapper remapper_;
+};
+
+/**
+ * @brief Optional human annotation attached to feedback session bundles.
+ */
+struct BundleAnnotation {
+    std::string context; // gameplay, loading, menu, alt_tab, transition_other, unsure
+    std::string verdict; // correct, false_positive, missed_event, wrong_cause, unsure
+    std::string note;    // free text, sanitized & capped to 200 chars
 };
 
 /**
@@ -91,8 +102,35 @@ public:
         bool redact = false
     );
 
+    static bool export_session_to_stream(
+        std::ostream& out,
+        const std::vector<DiagnosticReport>& reports,
+        const BenchmarkSummary& summary,
+        bool redact,
+        const BundleAnnotation* annotation,
+        const nlohmann::json* config_snapshot = nullptr,
+        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr
+    );
+
     static bool export_session_string(
         std::string& out_json,
+        const std::vector<DiagnosticReport>& reports,
+        const BenchmarkSummary& summary,
+        bool redact = false
+    );
+
+    static bool export_session_string(
+        std::string& out_json,
+        const std::vector<DiagnosticReport>& reports,
+        const BenchmarkSummary& summary,
+        bool redact,
+        const BundleAnnotation* annotation,
+        const nlohmann::json* config_snapshot = nullptr,
+        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr
+    );
+
+    static bool export_session(
+        const std::filesystem::path& file_path,
         const std::vector<DiagnosticReport>& reports,
         const BenchmarkSummary& summary,
         bool redact = false
@@ -102,7 +140,10 @@ public:
         const std::filesystem::path& file_path,
         const std::vector<DiagnosticReport>& reports,
         const BenchmarkSummary& summary,
-        bool redact = false
+        bool redact,
+        const BundleAnnotation* annotation,
+        const nlohmann::json* config_snapshot = nullptr,
+        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr
     );
 };
 

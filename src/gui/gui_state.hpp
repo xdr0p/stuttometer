@@ -49,6 +49,7 @@ struct StutterRecord {
     double confidence{0.0};
     MetricSeverity severity{MetricSeverity::NORMAL};
     std::unique_ptr<DiagnosticReport> report;
+    std::vector<EtwEventRecord> raw_window;
 };
 
 // Global UI State & Handles

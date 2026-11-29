@@ -71,6 +71,45 @@ void NdjsonWriter::stop() noexcept {
     }
 }
 
+void NdjsonWriter::set_meta_source(std::function<NdjsonMetaSnapshot()> source) {
+    {
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        meta_source_ = std::move(source);
+    }
+    if (meta_source_) {
+        meta_resync_pending_.store(true, std::memory_order_release);
+        resume_cv_.notify_one();
+    }
+}
+
+void NdjsonWriter::notify_resync() noexcept {
+    meta_resync_pending_.store(true, std::memory_order_release);
+}
+
+void NdjsonWriter::emit_meta_line() {
+    if (!file_) return;
+
+    NdjsonMetaSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lock(meta_mutex_);
+        if (!meta_source_) return;
+        snap = meta_source_();
+    }
+
+    char buf[256];
+    int len = std::snprintf(buf, sizeof(buf),
+        "{\"v\":%u,\"type\":\"meta\",\"qpc_freq\":%llu,\"sync_utc\":%llu,\"sync_qpc\":%llu}\n",
+        NDJSON_LINE_SCHEMA_VERSION,
+        static_cast<unsigned long long>(snap.qpc_freq),
+        static_cast<unsigned long long>(snap.sync_utc),
+        static_cast<unsigned long long>(snap.sync_qpc)
+    );
+    if (len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
+        std::fwrite(buf, 1, static_cast<size_t>(len), file_);
+        current_file_bytes_ += static_cast<size_t>(len);
+    }
+}
+
 void NdjsonWriter::pause_worker_for_test() noexcept {
     test_paused_.store(true, std::memory_order_release);
     resume_cv_.notify_all();
@@ -148,6 +187,9 @@ void NdjsonWriter::rotate_files() {
         }
     }
     current_file_bytes_ = 0;
+    if (file_) {
+        emit_meta_line();
+    }
 }
 
 void NdjsonWriter::worker_loop() {
@@ -164,6 +206,10 @@ void NdjsonWriter::worker_loop() {
             worker_is_paused_.store(false, std::memory_order_release);
         }
 
+        if (meta_resync_pending_.exchange(false, std::memory_order_acquire)) {
+            emit_meta_line();
+        }
+
         size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
         Cell& cell = ring_[pos & RING_MASK];
         size_t seq = cell.sequence.load(std::memory_order_acquire);
@@ -176,9 +222,11 @@ void NdjsonWriter::worker_loop() {
                 cell.sequence.store(pos + RING_MASK + 1, std::memory_order_release);
 
                 const std::string_view cat_sv = category_to_string(static_cast<EventCategory>(rec.category));
+                uint64_t payload_u64 = 0;
+                std::memcpy(&payload_u64, &rec.payload, sizeof(payload_u64));
                 char buf[1024];
                 int len = std::snprintf(buf, sizeof(buf),
-                    "{\"v\":%u,\"ts_qpc\":%llu,\"cat\":\"%.*s\",\"id\":%u,\"pid\":%u,\"tid\":%u,\"cpu\":%u,\"dur_us\":%u,\"aux\":%llu,\"flags\":%u}\n",
+                    "{\"v\":%u,\"ts_qpc\":%llu,\"cat\":\"%.*s\",\"id\":%u,\"pid\":%u,\"tid\":%u,\"cpu\":%u,\"dur_us\":%u,\"aux\":%llu,\"flags\":%u,\"p\":%llu}\n",
                     NDJSON_LINE_SCHEMA_VERSION,
                     static_cast<unsigned long long>(rec.qpc_timestamp),
                     static_cast<int>(cat_sv.size()), cat_sv.data(),
@@ -188,7 +236,8 @@ void NdjsonWriter::worker_loop() {
                     static_cast<unsigned int>(rec.cpu_index),
                     static_cast<unsigned int>(rec.duration_us),
                     static_cast<unsigned long long>(rec.auxiliary_data),
-                    static_cast<unsigned int>(rec.flags)
+                    static_cast<unsigned int>(rec.flags),
+                    static_cast<unsigned long long>(payload_u64)
                 );
 
                 if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf) || file_ == nullptr) {

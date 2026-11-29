@@ -326,14 +326,6 @@ AttributionResult compute_attribution(const DiagnosticReport& report, uint32_t c
             process = "Unknown";
         }
 
-        if (report.redacted) {
-            return AttributionResult{
-                .tag = tag,
-                .pid = 0,
-                .process = "REDACTED",
-                .redacted = true
-            };
-        }
         return AttributionResult{
             .tag = tag,
             .pid = pid,
@@ -401,7 +393,7 @@ DiagnosticReport CorrelationEngine::correlate(
     report.provider_tier = options.provider_tier;
     report.redacted = options.redact;
     if (trigger.target_pid != 0) {
-        report.target_process = options.redact ? "Process_REDACTED" : get_process_name_by_pid(trigger.target_pid);
+        report.target_process = get_process_name_by_pid(trigger.target_pid);
         if (report.target_process.empty()) {
             report.target_process = "Target Process (PID " + std::to_string(trigger.target_pid) + ")";
         }

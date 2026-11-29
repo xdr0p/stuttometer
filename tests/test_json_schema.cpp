@@ -89,21 +89,21 @@ static void test_json_serialization_and_deep_redaction() {
     STUTTO_ASSERT(j_plain["diagnoses"][0]["evidence"][0]["extra_info"] == "Resumed TID 9911 after 3.4ms");
     std::cout << "  -> Plain JSON Schema v1.0 and Audio category counting PASSED.\n";
 
-    // Test deep redacted JSON output
+    // Test redacted JSON output (remapped numeric IDs, preserved module/game names & routine addresses)
     auto j_redacted = reporter.to_json(report, true);
     STUTTO_ASSERT(j_redacted["configuration"]["redacted"] == true);
-    STUTTO_ASSERT(j_redacted["trigger"]["target_process"] == "Process_REDACTED");
-    STUTTO_ASSERT(j_redacted["trigger"]["target_pid"] == 0);
-    STUTTO_ASSERT(j_redacted["trigger"]["target_tid"] == 0);
-    STUTTO_ASSERT(j_redacted["diagnoses"][0]["evidence"][0]["driver_module"] == "driver_REDACTED.sys");
-    STUTTO_ASSERT(j_redacted["diagnoses"][0]["evidence"][0]["routine_address"] == "0xREDACTED");
-    // Summary and Evidence extra_info must have TID 9911 scrubbed
+    STUTTO_ASSERT(j_redacted["trigger"]["target_process"] == "ConfidentialGame.exe");
+    STUTTO_ASSERT(j_redacted["trigger"]["target_pid"] == 1);
+    STUTTO_ASSERT(j_redacted["trigger"]["target_tid"] == 2);
+    STUTTO_ASSERT(j_redacted["diagnoses"][0]["evidence"][0]["driver_module"] == "nvlddmkm.sys");
+    STUTTO_ASSERT(j_redacted["diagnoses"][0]["evidence"][0]["routine_address"] == "0xFFFFF8012A34B100");
+    // Summary and Evidence extra_info must have TID 9911 remapped to 2 (not 9911)
     const std::string red_summary = j_redacted["diagnoses"][0]["summary"];
     STUTTO_ASSERT(red_summary.find("9911") == std::string::npos);
-    STUTTO_ASSERT(red_summary.find("REDACTED") != std::string::npos);
+    STUTTO_ASSERT(red_summary.find("2") != std::string::npos);
     const std::string red_extra = j_redacted["diagnoses"][0]["evidence"][0]["extra_info"];
     STUTTO_ASSERT(red_extra.find("9911") == std::string::npos);
-    STUTTO_ASSERT(red_extra.find("REDACTED") != std::string::npos);
+    STUTTO_ASSERT(red_extra.find("2") != std::string::npos);
     std::cout << "  -> Deep Redacted JSON sanitization validation PASSED.\n";
 
     // Test console summary deep redaction
@@ -140,10 +140,10 @@ static void test_digit_boundary_tid_redaction() {
     auto j_redacted = reporter.to_json(report, true);
 
     const std::string red_summary = j_redacted["diagnoses"][0]["summary"];
-    // "Thread 12 " -> "Thread REDACTED "
-    STUTTO_ASSERT(red_summary.find("Thread REDACTED") != std::string::npos);
-    // "Thread-12" -> "Thread-REDACTED"
-    STUTTO_ASSERT(red_summary.find("Thread-REDACTED") != std::string::npos);
+    // "Thread 12 " -> "Thread 2 "
+    STUTTO_ASSERT(red_summary.find("Thread 2") != std::string::npos);
+    // "Thread-12" -> "Thread-2"
+    STUTTO_ASSERT(red_summary.find("Thread-2") != std::string::npos);
     // "offset: -12ms" -> must NOT become "offset: -REDACTEDms"
     STUTTO_ASSERT(red_summary.find("-12ms") != std::string::npos);
     // "12.5ms" -> must NOT become "REDACTED.5ms"
@@ -284,16 +284,17 @@ static void test_secondary_tid_and_pid_redaction() {
     const std::string red_summary = j_redacted["diagnoses"][0]["summary"];
     // Target 8000 must be redacted
     STUTTO_ASSERT(red_summary.find("8000") == std::string::npos);
-    // Secondary TID 9999 and PID 1234 must be redacted
+    // Secondary TID 9999 and PID 1234 must be remapped (8000->2, 1234->3, 9999->5)
     STUTTO_ASSERT(red_summary.find("9999") == std::string::npos);
     STUTTO_ASSERT(red_summary.find("1234") == std::string::npos);
-    STUTTO_ASSERT(red_summary.find("REDACTED") != std::string::npos);
+    STUTTO_ASSERT(red_summary.find("thread 2") != std::string::npos);
+    STUTTO_ASSERT(red_summary.find("TID 5, PID 3") != std::string::npos);
 
     const std::string red_extra = j_redacted["diagnoses"][0]["evidence"][0]["extra_info"];
     STUTTO_ASSERT(red_extra.find("8000") == std::string::npos);
     STUTTO_ASSERT(red_extra.find("9999") == std::string::npos);
     STUTTO_ASSERT(red_extra.find("1234") == std::string::npos);
-    STUTTO_ASSERT(red_extra.find("REDACTED") != std::string::npos);
+    STUTTO_ASSERT(red_extra.find("TID 2 for TID 5 (prev PID 3)") != std::string::npos);
 
     std::cout << "  -> Secondary TID/PID deep redaction PASSED.\n";
 }
@@ -376,7 +377,7 @@ static void test_comprehensive_pii_path_redaction() {
 
     // 6. Path followed by semicolon and text
     test_redaction("Loaded C:\\Users\\Admin User\\save.dat; status OK", "Loaded [PATH_REDACTED]; status OK");
-    test_redaction("Loaded C:\\Users\\Admin User\\save.dat; TID 8888", "Loaded [PATH_REDACTED]; TID REDACTED");
+    test_redaction("Loaded C:\\Users\\Admin User\\save.dat; TID 8888", "Loaded [PATH_REDACTED]; TID 1");
 
     // 7. Path followed by unquoted prose without delimiter (conservative over-redaction)
     test_redaction("Interference from C:\\Users\\Admin\\file.dat on TID 8888", "Interference from [PATH_REDACTED]");

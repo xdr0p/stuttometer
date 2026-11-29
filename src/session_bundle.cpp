@@ -1,9 +1,12 @@
 #include "stuttometer/session_bundle.hpp"
 #include "stuttometer/json_reporter.hpp"
+#include "stuttometer/ndjson_writer.hpp"
 #include "stuttometer/privilege_utils.hpp"
+#include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/version.hpp"
 
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -72,6 +75,7 @@ nlohmann::json sanitize_config_snapshot(const nlohmann::json& snapshot, bool red
 
 SessionBundleWriter::~SessionBundleWriter() {
     close();
+    remapper_ = IdRemapper{};
 }
 
 std::filesystem::path SessionBundleWriter::make_session_filename(const std::filesystem::path& dir) {
@@ -87,6 +91,7 @@ bool SessionBundleWriter::open(
     bool rotate_dir
 ) {
     close();
+    remapper_ = IdRemapper{};
 
     std::error_code ec;
     const std::filesystem::path parent = file_path.parent_path();
@@ -125,6 +130,7 @@ bool SessionBundleWriter::open(
         file_.flush();
         if (!file_.good()) {
             close();
+    remapper_ = IdRemapper{};
             return false;
         }
     }
@@ -153,7 +159,7 @@ bool SessionBundleWriter::write_report(const DiagnosticReport& report, bool reda
     JsonReporter reporter;
     nlohmann::json line = {
         {"type", "report"},
-        {"report", reporter.to_json(report, redact)}
+        {"report", reporter.to_json(report, redact, redact ? &remapper_ : nullptr)}
     };
     file_ << line.dump() << '\n';
     file_.flush();
@@ -202,31 +208,139 @@ void SessionBundleWriter::close() {
     path_.clear();
 }
 
+namespace {
+
+std::string sanitize_vocab(std::string_view val, const char* const* allowed, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (val == allowed[i]) return std::string(val);
+    }
+    return "unsure";
+}
+
+nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
+    static constexpr const char* CONTEXT_VOCAB[] = {
+        "gameplay", "loading", "menu", "alt_tab", "transition_other", "unsure"
+    };
+    static constexpr const char* VERDICT_VOCAB[] = {
+        "correct", "false_positive", "missed_event", "wrong_cause", "unsure"
+    };
+
+    std::string clean_note;
+    clean_note.reserve((std::min)(ann.note.size(), size_t{200}));
+    for (unsigned char c : ann.note) {
+        if (c == '\r' || c == '\n' || c == '\t') {
+            clean_note.push_back(' ');
+        } else if (c >= 0x20) {
+            clean_note.push_back(static_cast<char>(c));
+        }
+        if (clean_note.size() >= 200) break;
+    }
+    clean_note = redact_paths_and_usernames_in_text(clean_note);
+
+    return {
+        {"context", sanitize_vocab(ann.context, CONTEXT_VOCAB, sizeof(CONTEXT_VOCAB) / sizeof(CONTEXT_VOCAB[0]))},
+        {"verdict", sanitize_vocab(ann.verdict, VERDICT_VOCAB, sizeof(VERDICT_VOCAB) / sizeof(VERDICT_VOCAB[0]))},
+        {"note", clean_note}
+    };
+}
+
+nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, IdRemapper* remapper) {
+    uint32_t pid = rec.pid;
+    uint32_t tid = rec.tid;
+    uint64_t payload_u64 = 0;
+    std::memcpy(&payload_u64, &rec.payload, sizeof(payload_u64));
+
+    if (redact && remapper) {
+        pid = remapper->map_id(pid);
+        tid = remapper->map_id(tid);
+        if (rec.category == static_cast<uint16_t>(EventCategory::CSWITCH)) {
+            EtwEventRecord tmp = rec;
+            tmp.payload.cswitch.prev_pid = remapper->map_id(rec.payload.cswitch.prev_pid);
+            tmp.payload.cswitch.prev_tid = remapper->map_id(rec.payload.cswitch.prev_tid);
+            std::memcpy(&payload_u64, &tmp.payload, sizeof(payload_u64));
+        }
+    }
+
+    const std::string_view cat_sv = category_to_string(static_cast<EventCategory>(rec.category));
+    return {
+        {"v", NDJSON_LINE_SCHEMA_VERSION},
+        {"ts_qpc", rec.qpc_timestamp},
+        {"cat", cat_sv},
+        {"id", rec.event_id},
+        {"pid", pid},
+        {"tid", tid},
+        {"cpu", rec.cpu_index},
+        {"dur_us", rec.duration_us},
+        {"aux", rec.auxiliary_data},
+        {"flags", rec.flags},
+        {"p", payload_u64}
+    };
+}
+
+} // namespace
+
 bool SessionBundleExporter::export_session_to_stream(
     std::ostream& out,
     const std::vector<DiagnosticReport>& reports,
     const BenchmarkSummary& summary,
     bool redact
 ) {
+    return export_session_to_stream(out, reports, summary, redact, nullptr, nullptr, nullptr);
+}
+
+bool SessionBundleExporter::export_session_to_stream(
+    std::ostream& out,
+    const std::vector<DiagnosticReport>& reports,
+    const BenchmarkSummary& summary,
+    bool redact,
+    const BundleAnnotation* annotation,
+    const nlohmann::json* config_snapshot,
+    const std::vector<std::vector<EtwEventRecord>>* raw_windows
+) {
     nlohmann::json summary_json = nlohmann::json::parse(summary.to_json(), nullptr, false);
     if (summary_json.is_discarded()) {
         return false;
     }
 
+    const bool is_v1_1 = (annotation != nullptr || config_snapshot != nullptr || raw_windows != nullptr);
+
     out << "{\n"
-        << "  \"session_schema\": \"1.0\",\n"
+        << "  \"session_schema\": \"" << (is_v1_1 ? "1.1" : "1.0") << "\",\n"
         << "  \"tool_version\": " << nlohmann::json(std::string(TOOL_VERSION)).dump() << ",\n"
-        << "  \"exported_utc\": " << nlohmann::json(format_utc_iso8601()).dump() << ",\n"
-        << "  \"redacted\": " << (redact ? "true" : "false") << ",\n"
-        << "  \"benchmark_summary\": " << summary_json.dump() << ",\n"
+        << "  \"exported_utc\": " << nlohmann::json(format_utc_iso8601()).dump() << ",\n";
+    if (is_v1_1) {
+        out << "  \"os_build\": " << nlohmann::json(get_os_build_string()).dump() << ",\n";
+    }
+    out << "  \"redacted\": " << (redact ? "true" : "false") << ",\n";
+    if (annotation != nullptr) {
+        out << "  \"annotation\": " << sanitize_annotation_json(*annotation).dump() << ",\n";
+    }
+    if (config_snapshot != nullptr) {
+        out << "  \"config_snapshot\": " << sanitize_config_snapshot(*config_snapshot, redact).dump() << ",\n";
+    }
+    out << "  \"benchmark_summary\": " << summary_json.dump() << ",\n"
         << "  \"reports\": [";
 
     JsonReporter reporter;
+    IdRemapper remapper;
     for (size_t i = 0; i < reports.size(); ++i) {
         if (i > 0) {
             out << ',';
         }
-        out << "\n    " << reporter.to_json(reports[i], redact).dump();
+        nlohmann::json rep_json = reporter.to_json(reports[i], redact, redact ? &remapper : nullptr);
+        if (raw_windows != nullptr) {
+            if (i < raw_windows->size() && !(*raw_windows)[i].empty()) {
+                rep_json["raw_coverage"] = "full";
+                nlohmann::json raw_arr = nlohmann::json::array();
+                for (const auto& rec : (*raw_windows)[i]) {
+                    raw_arr.push_back(serialize_raw_record_v2(rec, redact, redact ? &remapper : nullptr));
+                }
+                rep_json["raw_window"] = std::move(raw_arr);
+            } else {
+                rep_json["raw_coverage"] = "none";
+            }
+        }
+        out << "\n    " << rep_json.dump();
     }
 
     if (!reports.empty()) {
@@ -243,8 +357,20 @@ bool SessionBundleExporter::export_session_string(
     const BenchmarkSummary& summary,
     bool redact
 ) {
+    return export_session_string(out_json, reports, summary, redact, nullptr, nullptr, nullptr);
+}
+
+bool SessionBundleExporter::export_session_string(
+    std::string& out_json,
+    const std::vector<DiagnosticReport>& reports,
+    const BenchmarkSummary& summary,
+    bool redact,
+    const BundleAnnotation* annotation,
+    const nlohmann::json* config_snapshot,
+    const std::vector<std::vector<EtwEventRecord>>* raw_windows
+) {
     std::ostringstream oss;
-    if (!export_session_to_stream(oss, reports, summary, redact)) {
+    if (!export_session_to_stream(oss, reports, summary, redact, annotation, config_snapshot, raw_windows)) {
         return false;
     }
     out_json = oss.str();
@@ -256,6 +382,18 @@ bool SessionBundleExporter::export_session(
     const std::vector<DiagnosticReport>& reports,
     const BenchmarkSummary& summary,
     bool redact
+) {
+    return export_session(file_path, reports, summary, redact, nullptr, nullptr, nullptr);
+}
+
+bool SessionBundleExporter::export_session(
+    const std::filesystem::path& file_path,
+    const std::vector<DiagnosticReport>& reports,
+    const BenchmarkSummary& summary,
+    bool redact,
+    const BundleAnnotation* annotation,
+    const nlohmann::json* config_snapshot,
+    const std::vector<std::vector<EtwEventRecord>>* raw_windows
 ) {
     std::error_code ec;
     const std::filesystem::path parent = file_path.parent_path();
@@ -271,7 +409,7 @@ bool SessionBundleExporter::export_session(
         return false;
     }
 
-    return export_session_to_stream(out, reports, summary, redact);
+    return export_session_to_stream(out, reports, summary, redact, annotation, config_snapshot, raw_windows);
 }
 
 } // namespace stuttometer

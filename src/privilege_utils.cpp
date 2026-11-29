@@ -69,6 +69,23 @@ bool is_supported_windows_build() {
     return true;
 }
 
+std::string get_os_build_string() {
+    HMODULE h_ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!h_ntdll) return {};
+
+    auto p_fn = reinterpret_cast<RtlGetVersionPtr>(GetProcAddress(h_ntdll, "RtlGetVersion"));
+    if (!p_fn) return {};
+
+    OSVERSIONINFOEXW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (p_fn(&vi) == 0) {
+        return "Windows " + std::to_string(vi.dwMajorVersion) + "." +
+               std::to_string(vi.dwMinorVersion) + "." +
+               std::to_string(vi.dwBuildNumber);
+    }
+    return {};
+}
+
 uint64_t get_qpc_frequency() {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);

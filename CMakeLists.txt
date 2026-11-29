@@ -337,6 +337,13 @@ target_link_libraries(test_judder_episodes PRIVATE stuttometer_core)
 add_test(NAME test_judder_episodes COMMAND test_judder_episodes)
 set_tests_properties(test_judder_episodes PROPERTIES TIMEOUT 30)
 
+add_executable(test_id_remapper
+  tests/test_id_remapper.cpp
+)
+target_link_libraries(test_id_remapper PRIVATE stuttometer_core)
+add_test(NAME test_id_remapper COMMAND test_id_remapper)
+set_tests_properties(test_id_remapper PROPERTIES TIMEOUT 30)
+
 
 
 

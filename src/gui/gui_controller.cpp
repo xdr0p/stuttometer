@@ -527,11 +527,13 @@ void GuiController::session_worker_loop(GuiConfig config) {
                     session_benchmark_->ingest_report(report);
                 }
 
-                // Transfer ownership of report across thread boundary only on success
-                auto p_report = std::make_unique<DiagnosticReport>(std::move(report));
+                // Transfer ownership of report + raw window snapshot across thread boundary only on success
+                auto payload = std::make_unique<TriggerGuiPayload>();
+                payload->report = std::move(report);
+                payload->raw_window = snapshot_buffer;
                 if (hwnd_ && IsWindow(hwnd_)) {
-                    if (PostMessage(hwnd_, WM_STUTTO_TRIGGER, 0, reinterpret_cast<LPARAM>(p_report.get()))) {
-                        p_report.release();
+                    if (PostMessage(hwnd_, WM_STUTTO_TRIGGER, 0, reinterpret_cast<LPARAM>(payload.get()))) {
+                        payload.release();
                     }
                 }
             } catch (const std::exception& ex) {

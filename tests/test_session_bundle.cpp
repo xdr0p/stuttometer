@@ -155,8 +155,8 @@ static void test_writer_redaction_and_cli_summary() {
     STUTTO_ASSERT(h["config_snapshot"]["nested"]["keep_flag"] == true);
 
     const auto r = nlohmann::json::parse(lines[1]);
-    STUTTO_ASSERT(r["report"]["trigger"]["target_pid"] == 0);
-    STUTTO_ASSERT(r["report"]["trigger"]["target_process"] != "SecretGame.exe");
+    STUTTO_ASSERT(r["report"]["trigger"]["target_pid"] == 1);
+    STUTTO_ASSERT(r["report"]["trigger"]["target_process"] == "SecretGame.exe");
 
     const auto s = nlohmann::json::parse(lines[2]);
     STUTTO_ASSERT(s["type"] == "summary");
@@ -202,10 +202,97 @@ static void test_exporter_single_file() {
     std::filesystem::remove_all(test_dir, ec);
 }
 
+static void test_exporter_v1_1_annotation_and_raw_window() {
+    std::cout << "[TEST] Validating SessionBundleExporter schema 1.1 annotation, config_snapshot, and raw_window...\n";
+
+    std::vector<stuttometer::DiagnosticReport> reports = {
+        make_sample_report(4242, "GameX.exe", 35.0),
+        make_sample_report(4242, "GameX.exe", 45.0)
+    };
+    reports[0].trigger.target_tid = 5151;
+    reports[1].trigger.target_tid = 5151;
+
+    stuttometer::BenchmarkSummary summary{};
+    summary.target_process = "GameX.exe";
+    summary.target_pid = 4242;
+    summary.total_frames = 300;
+
+    stuttometer::BundleAnnotation ann;
+    ann.context = "menu";
+    ann.verdict = "false_positive";
+    ann.note = "Opened map at C:\\Users\\SecretUser\\GameX\\save.dat\nwith\tcontrols";
+
+    const nlohmann::json cfg = {
+        {"target_process", "GameX.exe"},
+        {"output_dir", "C:\\SecretPath\\out"},
+        {"present_threshold_ms", 25.0}
+    };
+
+    // Report 0 has no raw window; Report 1 has a CSWITCH raw window referencing PID 4242 & prev_pid 7777
+    stuttometer::EtwEventRecord cs{};
+    cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+    cs.event_id = 36;
+    cs.pid = 4242;
+    cs.tid = 5151;
+    cs.payload.cswitch.prev_pid = 7777;
+    cs.payload.cswitch.prev_tid = 8888;
+    std::vector<std::vector<stuttometer::EtwEventRecord>> raw_windows = {
+        {},
+        { cs }
+    };
+
+    std::string json_a;
+    std::string json_b;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        json_a, reports, summary, /*redact=*/true, &ann, &cfg, &raw_windows
+    ));
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        json_b, reports, summary, /*redact=*/true, &ann, &cfg, &raw_windows
+    ));
+
+    const auto j = nlohmann::json::parse(json_a);
+    const auto j2 = nlohmann::json::parse(json_b);
+    STUTTO_ASSERT(j["session_schema"] == "1.1");
+    STUTTO_ASSERT(j.contains("os_build"));
+    STUTTO_ASSERT(j["annotation"]["context"] == "menu");
+    STUTTO_ASSERT(j["annotation"]["verdict"] == "false_positive");
+    const std::string clean_note = j["annotation"]["note"];
+    STUTTO_ASSERT(clean_note.find("SecretUser") == std::string::npos);
+    STUTTO_ASSERT(clean_note.find("[PATH_REDACTED]") != std::string::npos);
+    STUTTO_ASSERT(clean_note.find('\n') == std::string::npos);
+
+    STUTTO_ASSERT(j["config_snapshot"]["target_process"] == "GameX.exe");
+    STUTTO_ASSERT(!j["config_snapshot"].contains("output_dir"));
+
+    // Cross-report ID consistency
+    STUTTO_ASSERT(j["reports"][0]["trigger"]["target_pid"] == 1);
+    STUTTO_ASSERT(j["reports"][1]["trigger"]["target_pid"] == 1);
+    STUTTO_ASSERT(j["reports"][0]["trigger"]["target_tid"] == 2);
+    STUTTO_ASSERT(j["reports"][1]["trigger"]["target_tid"] == 2);
+    STUTTO_ASSERT(j["reports"][0]["raw_coverage"] == "none");
+    STUTTO_ASSERT(j["reports"][1]["raw_coverage"] == "full");
+    STUTTO_ASSERT(j["reports"][1]["raw_window"].size() == 1);
+    const auto& raw_ev = j["reports"][1]["raw_window"][0];
+    STUTTO_ASSERT(raw_ev["pid"] == 1);
+    STUTTO_ASSERT(raw_ev["tid"] == 2);
+    uint64_t p = raw_ev["p"].get<uint64_t>();
+    stuttometer::EtwEventRecord dec{};
+    std::memcpy(&dec.payload, &p, sizeof(p));
+    STUTTO_ASSERT(dec.payload.cswitch.prev_pid != 7777);
+    STUTTO_ASSERT(dec.payload.cswitch.prev_tid != 8888);
+    STUTTO_ASSERT(dec.payload.cswitch.prev_pid == 3);
+    STUTTO_ASSERT(dec.payload.cswitch.prev_tid == 5); // skips System PID 4
+
+    // Deterministic across exports
+    STUTTO_ASSERT(j["reports"] == j2["reports"]);
+    STUTTO_ASSERT(j["annotation"] == j2["annotation"]);
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
     test_exporter_single_file();
+    test_exporter_v1_1_annotation_and_raw_window();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

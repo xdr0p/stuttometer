@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stuttometer/correlator.hpp"
+#include "stuttometer/internal/id_remapper.hpp"
 
 #include <string>
 #include <string_view>
@@ -190,45 +191,7 @@ inline std::string redact_id_in_text(std::string_view text, uint32_t id) {
             break;
         }
 
-        // Check previous context: must not be a hex/dec digit, 0x prefix, '.' preceded by a digit,
-        // or a unary minus for a negative number (e.g. "-12ms" or "offset: -12")
-        bool prev_ok = true;
-        if (match_pos > 0) {
-            unsigned char prev_c = static_cast<unsigned char>(text[match_pos - 1]);
-            if (std::isxdigit(prev_c)) {
-                prev_ok = false;
-            } else if (prev_c == '.' && match_pos > 1 && std::isdigit(static_cast<unsigned char>(text[match_pos - 2]))) {
-                prev_ok = false;
-            } else if ((prev_c == 'x' || prev_c == 'X') && match_pos > 1 && text[match_pos - 2] == '0') {
-                prev_ok = false;
-            } else if (prev_c == '-') {
-                // If '-' is a unary minus (preceded by start of string, whitespace, or non-alphanumeric punctuation),
-                // treat as a negative numerical value, not a PID/TID. If preceded by alphanumeric (e.g. "Thread-12"),
-                // it is a hyphenated ID and should be redacted.
-                if (match_pos == 1) {
-                    prev_ok = false;
-                } else {
-                    unsigned char before_minus = static_cast<unsigned char>(text[match_pos - 2]);
-                    if (!std::isalnum(before_minus)) {
-                        prev_ok = false;
-                    }
-                }
-            }
-        }
-
-        // Check next context: must not be a hex/dec digit and must not be '.' followed by a digit (e.g. 12.5)
-        const size_t next_idx = match_pos + id_str.size();
-        bool next_ok = true;
-        if (next_idx < text.size()) {
-            unsigned char next_c = static_cast<unsigned char>(text[next_idx]);
-            if (std::isxdigit(next_c)) {
-                next_ok = false;
-            } else if (next_c == '.' && next_idx + 1 < text.size() && std::isdigit(static_cast<unsigned char>(text[next_idx + 1]))) {
-                next_ok = false;
-            }
-        }
-
-        if (prev_ok && next_ok) {
+        if (is_id_boundary_match(text, match_pos, id_str.size())) {
             result.append(text.substr(pos, match_pos - pos));
             result.append("REDACTED");
             pos = match_pos + id_str.size();
@@ -263,44 +226,7 @@ inline std::string get_redacted_module_name(std::string_view module_name, bool r
 }
 
 inline void extract_ids_from_text(std::string_view text, std::vector<uint32_t>& out_ids) {
-    if (text.empty()) return;
-    std::string lower_text;
-    lower_text.resize(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        lower_text[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
-    }
-
-    const std::string_view markers[] = { "tid", "pid", "thread" };
-    for (const auto& marker : markers) {
-        size_t pos = 0;
-        while ((pos = lower_text.find(marker, pos)) != std::string::npos) {
-            // Check boundary before marker (must not be alphanumeric)
-            if (pos > 0 && std::isalnum(static_cast<unsigned char>(lower_text[pos - 1]))) {
-                pos += marker.size();
-                continue;
-            }
-            pos += marker.size();
-            // Require a separator after marker
-            if (pos >= lower_text.size() ||
-                (lower_text[pos] != ' ' && lower_text[pos] != ':' && lower_text[pos] != '=' && lower_text[pos] != '#')) {
-                continue;
-            }
-            while (pos < text.size() && (text[pos] == ' ' || text[pos] == ':' || text[pos] == '=' || text[pos] == '#')) {
-                ++pos;
-            }
-            if (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
-                uint64_t val = 0;
-                while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
-                    val = val * 10 + (text[pos] - '0');
-                    if (val > 0xFFFFFFFFULL) break;
-                    ++pos;
-                }
-                if (val > 0 && val <= 0xFFFFFFFFULL) {
-                    out_ids.push_back(static_cast<uint32_t>(val));
-                }
-            }
-        }
-    }
+    extract_ids_from_text_impl(text, out_ids);
 }
 
 inline std::string redact_text_with_ids(std::string_view text, const std::vector<uint32_t>& ids_to_redact) {

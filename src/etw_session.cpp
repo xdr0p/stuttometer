@@ -31,6 +31,18 @@ constexpr uint64_t ETW_KEYWORD_D3D12_DEFAULT            = 0x0000000000000C80ULL;
 constexpr uint64_t ETW_KEYWORD_KERNEL_MEMORY_DEFAULT    = 0x0000000000000280ULL; // WS_SWAP (0x80) | PHYSICAL_ALLOC (0x200)
 constexpr uint64_t ETW_KEYWORD_KERNEL_PROCESS_DEFAULT   = 0x0000000000000010ULL; // WINEVENT_KEYWORD_PROCESS (0x10)
 
+void EtwSessionManager::set_ndjson_writer(NdjsonWriter* writer) noexcept {
+    ndjson_writer_.store(writer, std::memory_order_release);
+    if (writer) {
+        writer->set_meta_source([this]() -> NdjsonMetaSnapshot {
+            NdjsonMetaSnapshot snap;
+            snap.qpc_freq = qpc_freq_;
+            read_sync_time(snap.sync_utc, snap.sync_qpc);
+            return snap;
+        });
+    }
+}
+
 void EtwSessionManager::emit_event(const EtwEventRecord& rec, bool include_in_flight) noexcept {
     if (include_in_flight) {
         flight_recorder_.push(rec);
@@ -499,6 +511,9 @@ void EtwSessionManager::active_flush_worker_loop() {
             sync_time_qpc_.store(new_qpc, std::memory_order_relaxed);
             sync_time_seq_.store(s + 2, std::memory_order_release); // even = published
             last_resync_qpc = current_qpc;
+            if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_relaxed)) {
+                w->notify_resync();
+            }
         }
 
         if (!running_.load(std::memory_order_relaxed)) {

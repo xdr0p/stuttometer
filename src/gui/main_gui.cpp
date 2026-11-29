@@ -349,7 +349,10 @@ static void refresh_stutter_listview() {
 }
 
 // Insert new report item into UI
-static void handle_new_report(std::unique_ptr<DiagnosticReport> report) {
+static void handle_new_report(
+    std::unique_ptr<DiagnosticReport> report,
+    std::vector<EtwEventRecord> raw_window = {}
+) {
     if (!report) return;
 
     StutterRecord rec{};
@@ -387,7 +390,15 @@ static void handle_new_report(std::unique_ptr<DiagnosticReport> report) {
         : report->present_threshold_ms;
     rec.severity = stuttometer::classify_severity(report->trigger, vblank_ref);
     rec.report = std::move(report);
+    rec.raw_window = std::move(raw_window);
     g_stutters.push_back(std::move(rec));
+
+    // Retain raw event windows for the last 8 reports only (~2 MB worst case)
+    constexpr size_t MAX_RETAINED_RAW_WINDOWS = 8;
+    if (g_stutters.size() > MAX_RETAINED_RAW_WINDOWS) {
+        auto& old_rec = g_stutters[g_stutters.size() - MAX_RETAINED_RAW_WINDOWS - 1];
+        std::vector<EtwEventRecord>().swap(old_rec.raw_window);
+    }
 
     constexpr size_t MAX_STUTTER_HISTORY = 500;
     if (g_stutters.size() > MAX_STUTTER_HISTORY) {
@@ -1683,23 +1694,26 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_STUTTO_TRIGGER: {
-            std::unique_ptr<DiagnosticReport> report(reinterpret_cast<DiagnosticReport*>(lParam));
-            if (report && g_settings_config.enable_osd &&
-                !stuttometer::should_suppress_event_context(report->event_context)) {
-                const double vblank_ref = (report->hardware_vblank_ms > 0.0)
-                    ? report->hardware_vblank_ms
-                    : report->present_threshold_ms;
-                const auto sev = stuttometer::classify_severity(report->trigger, vblank_ref);
-                if (stuttometer::meets_min_severity(sev, g_settings_config.min_osd_severity)) {
-                    const uint64_t now_tick = GetTickCount64();
-                    const uint64_t cooldown_ms = static_cast<uint64_t>(std::max(100.0, g_settings_config.cooldown_ms));
-                    if (g_last_osd_toast_tick == 0 || (now_tick - g_last_osd_toast_tick) >= cooldown_ms) {
-                        g_last_osd_toast_tick = now_tick;
-                        g_osd_toast.show(*report, g_settings_config.osd_duration_ms, g_settings_config.osd_position);
+            std::unique_ptr<TriggerGuiPayload> payload(reinterpret_cast<TriggerGuiPayload*>(lParam));
+            if (payload) {
+                auto report = std::make_unique<DiagnosticReport>(std::move(payload->report));
+                if (g_settings_config.enable_osd &&
+                    !stuttometer::should_suppress_event_context(report->event_context)) {
+                    const double vblank_ref = (report->hardware_vblank_ms > 0.0)
+                        ? report->hardware_vblank_ms
+                        : report->present_threshold_ms;
+                    const auto sev = stuttometer::classify_severity(report->trigger, vblank_ref);
+                    if (stuttometer::meets_min_severity(sev, g_settings_config.min_osd_severity)) {
+                        const uint64_t now_tick = GetTickCount64();
+                        const uint64_t cooldown_ms = static_cast<uint64_t>(std::max(100.0, g_settings_config.cooldown_ms));
+                        if (g_last_osd_toast_tick == 0 || (now_tick - g_last_osd_toast_tick) >= cooldown_ms) {
+                            g_last_osd_toast_tick = now_tick;
+                            g_osd_toast.show(*report, g_settings_config.osd_duration_ms, g_settings_config.osd_position);
+                        }
                     }
                 }
+                handle_new_report(std::move(report), std::move(payload->raw_window));
             }
-            handle_new_report(std::move(report));
             return 0;
         }
 
@@ -1848,7 +1862,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             MSG msg;
             while (PeekMessageW(&msg, hwnd, WM_STUTTO_STATE_CHANGE, WM_STUTTO_TARGET_DETACHED, PM_REMOVE)) {
                 if (msg.message == WM_STUTTO_TRIGGER && msg.lParam) {
-                    delete reinterpret_cast<DiagnosticReport*>(msg.lParam);
+                    delete reinterpret_cast<TriggerGuiPayload*>(msg.lParam);
                 } else if (msg.message == WM_STUTTO_METRICS && msg.lParam) {
                     delete reinterpret_cast<GuiMetrics*>(msg.lParam);
                 } else if (msg.message == WM_STUTTO_PROCESSES_UPDATED && msg.lParam) {

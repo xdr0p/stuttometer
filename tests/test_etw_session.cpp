@@ -1136,31 +1136,36 @@ static void test_etw_session_ndjson_streaming() {
             lines.push_back(line);
         }
     }
-    STUTTO_ASSERT(lines.size() == 4);
+    STUTTO_ASSERT(lines.size() == 5);
+
+    // Line 0: initial meta line emitted when wired to EtwSessionManager
+    STUTTO_ASSERT(lines[0].find("\"v\":2") != std::string::npos);
+    STUTTO_ASSERT(lines[0].find("\"type\":\"meta\"") != std::string::npos);
+    STUTTO_ASSERT(lines[0].find("\"qpc_freq\":") != std::string::npos);
 
     // Check Audio Glitch line
-    STUTTO_ASSERT(lines[0].find("\"v\":1") != std::string::npos);
-    STUTTO_ASSERT(lines[0].find("\"cat\":\"AUDIO\"") != std::string::npos);
-    STUTTO_ASSERT(lines[0].find("\"flags\":" + std::to_string(EventFlags::AUDIO_BUFFER_UNDERRUN)) != std::string::npos);
-    STUTTO_ASSERT(lines[0].find("\"aux\":7") != std::string::npos); // glitch_count = 7
-    STUTTO_ASSERT(lines[0].find("\"pid\":1234") != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"v\":2") != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"cat\":\"AUDIO\"") != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"flags\":" + std::to_string(EventFlags::AUDIO_BUFFER_UNDERRUN)) != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"aux\":7") != std::string::npos); // glitch_count = 7
+    STUTTO_ASSERT(lines[1].find("\"pid\":1234") != std::string::npos);
 
     // Check DXGI Present Start line
-    STUTTO_ASSERT(lines[1].find("\"cat\":\"DXGI\"") != std::string::npos);
-    STUTTO_ASSERT(lines[1].find("\"id\":42") != std::string::npos);
-    STUTTO_ASSERT(lines[1].find("\"dur_us\":0") != std::string::npos);
-    STUTTO_ASSERT(lines[1].find("\"aux\":" + std::to_string(swapchain)) != std::string::npos);
+    STUTTO_ASSERT(lines[2].find("\"cat\":\"DXGI\"") != std::string::npos);
+    STUTTO_ASSERT(lines[2].find("\"id\":42") != std::string::npos);
+    STUTTO_ASSERT(lines[2].find("\"dur_us\":0") != std::string::npos);
+    STUTTO_ASSERT(lines[2].find("\"aux\":" + std::to_string(swapchain)) != std::string::npos);
 
     // Check DXGI Present Stop line
-    STUTTO_ASSERT(lines[2].find("\"cat\":\"DXGI\"") != std::string::npos);
-    STUTTO_ASSERT(lines[2].find("\"id\":43") != std::string::npos);
-    STUTTO_ASSERT(lines[2].find("\"dur_us\":16600") != std::string::npos); // Duration accurately populated!
-    STUTTO_ASSERT(lines[2].find("\"aux\":0") != std::string::npos); // NDJSON schema v1 contract: Event 43 aux is 0
+    STUTTO_ASSERT(lines[3].find("\"cat\":\"DXGI\"") != std::string::npos);
+    STUTTO_ASSERT(lines[3].find("\"id\":43") != std::string::npos);
+    STUTTO_ASSERT(lines[3].find("\"dur_us\":16600") != std::string::npos); // Duration accurately populated!
+    STUTTO_ASSERT(lines[3].find("\"aux\":0") != std::string::npos); // NDJSON schema contract: Event 43 aux is 0
 
     // Check Disk Init line: aux must be 0 (KVA address protection, raw IRP stripped)
-    STUTTO_ASSERT(lines[3].find("\"cat\":\"DISK\"") != std::string::npos);
-    STUTTO_ASSERT(lines[3].find("\"aux\":0") != std::string::npos);
-    STUTTO_ASSERT(lines[3].find("18446741874987620472") == std::string::npos);
+    STUTTO_ASSERT(lines[4].find("\"cat\":\"DISK\"") != std::string::npos);
+    STUTTO_ASSERT(lines[4].find("\"aux\":0") != std::string::npos);
+    STUTTO_ASSERT(lines[4].find("18446741874987620472") == std::string::npos);
 
     std::filesystem::remove_all(test_dir, ec);
     std::cout << "  -> EtwSessionManager NDJSON streaming assertions PASSED.\n";

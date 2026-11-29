@@ -22,9 +22,14 @@
 
 namespace stuttometer::gui {
 
+struct TriggerGuiPayload {
+    DiagnosticReport report;
+    std::vector<EtwEventRecord> raw_window;
+};
+
 // Custom Win32 notification messages
 constexpr UINT WM_STUTTO_STATE_CHANGE        = WM_USER + 101; // WPARAM: GuiSessionState
-constexpr UINT WM_STUTTO_TRIGGER             = WM_USER + 102; // LPARAM: DiagnosticReport* (caller takes ownership)
+constexpr UINT WM_STUTTO_TRIGGER             = WM_USER + 102; // LPARAM: TriggerGuiPayload* (caller takes ownership)
 constexpr UINT WM_STUTTO_METRICS             = WM_USER + 103; // LPARAM: GuiMetrics* (caller takes ownership)
 constexpr UINT WM_STUTTO_PROCESSES_UPDATED   = WM_USER + 104; // LPARAM: ProcessList* (caller takes ownership)
 constexpr UINT WM_STUTTO_LOG                 = WM_USER + 105; // LPARAM: std::string* (caller takes ownership)

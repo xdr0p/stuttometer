@@ -46,6 +46,8 @@ This document defines standing invariants and operational constraints for automa
   - `suppressed_transitions` counts loading-screen and state-transition triggers suppressed by transition salience policy (excluded from stutter/minor/hypothesis/tag counts).
   - `total_triggers = stutters_detected + minor_stutters` provides backward-compatible continuity with pre-1.3 benchmark totals.
 - **Shared Constants:** Do not add constants to `constants.hpp` unless they are shared across multiple subsystems. Subsystem-specific constants belong in internal headers or tuning namespaces.
+- **Redaction is serialization-only:** In-memory `DiagnosticReport` instances always carry real PIDs/TIDs and process names. `JsonReporter` deterministically remaps numeric PIDs/TIDs (via `IdRemapper`) and scrubs file paths and usernames at serialization time, preserving driver module names, game process names, and `routine_address` for offline replayability.
+- **NDJSON v2 lossless payload:** `EtwEventRecord::payload` (`payload_u64`) must round-trip losslessly through NDJSON v2 (`"p"`), and `NdjsonWriter` emits `meta` clock/timebase lines (`qpc_freq`, `sync_utc`, `sync_qpc`) at stream start, rotation, and resync.
 
 ---
 

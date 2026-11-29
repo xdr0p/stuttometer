@@ -398,9 +398,7 @@ public:
     }
 
     // Must be called prior to start(). Pointer must remain valid for the session lifetime.
-    void set_ndjson_writer(NdjsonWriter* writer) noexcept {
-        ndjson_writer_.store(writer, std::memory_order_release);
-    }
+    void set_ndjson_writer(NdjsonWriter* writer) noexcept;
 
     // Test hook for testing on_event_record in unit tests without starting live ETW sessions
     void set_running_for_test(bool r) noexcept {

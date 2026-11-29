@@ -27,6 +27,9 @@ namespace privilege_tuning {
 // Check if current process has Administrator elevation
 bool is_running_as_admin();
 
+// Returns human-readable OS build string (e.g., "Windows 10.0.26200")
+std::string get_os_build_string();
+
 // Check and enable SeSystemprofilePrivilege for kernel ETW tracing
 bool enable_system_profile_privilege();
 

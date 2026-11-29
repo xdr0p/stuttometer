@@ -134,7 +134,7 @@ Stuttometer includes a standalone native Win32 GUI built on Common Controls v6 w
 - **Process Picker:** Discovers running graphical games and applications via `EnumWindows`.
 - **Global Hotkey:** `Ctrl+F11` toggles background trace capture on and off on demand during active gameplay.
 - **Stutter Event List & Diagnostic Inspector:** Chronological list of detected stutters with severity, duration, trigger reason, and top hypothesis; the inspector shows full evidence timeline and engine diagnostics.
-- **Export & Privacy:** One-click JSON report export and clipboard copying, with a toggleable `--redact` mode to sanitize process names, file paths, and usernames. Unquoted path redaction operates conservatively: it scans without an arbitrary length bound until a delimiter (`\n`, `\r`, `\t`, `"`, `'`, `` ` ``, `,`, `;`, `]`, `}`, `>`, `<`) or end of string; trailing unquoted prose without an intervening delimiter is conservatively over-redacted into `[PATH_REDACTED]`; and exotic pathnames containing unquoted commas or brackets should be enclosed in quotes.
+- **Export & Privacy:** One-click JSON feedback bundle export (`Export JSON`, with an optional annotation modal for context/verdict/notes) and clipboard copying. When `--redact` (or GUI Redact) is enabled, file paths and Windows usernames are scrubbed and numeric PIDs/TIDs are deterministically remapped (`1, 2, 3...`) for offline replayability, while driver module names (`nvlddmkm.sys`, etc.), game executable names, and kernel addresses are preserved. Unquoted path redaction operates conservatively: it scans without an arbitrary length bound until a delimiter (`\n`, `\r`, `\t`, `"`, `'`, `` ` ``, `,`, `;`, `]`, `}`, `>`, `<`) or end of string; trailing unquoted prose without an intervening delimiter is conservatively over-redacted into `[PATH_REDACTED]`; and exotic pathnames containing unquoted commas or brackets should be enclosed in quotes.
 
 ```powershell
 .\build\Release\stuttometer_gui.exe
@@ -255,11 +255,14 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 - **Stdout Streaming (`--dump-events -`):** Emits newline-delimited JSON (NDJSON) to standard output. When active, all non-event diagnostic logging is redirected to `stderr`, and stdout is set to binary mode. Can be combined with `--output-dir <dir>` to capture per-trigger reports to disk while streaming raw events.
 - **Categorized Event Stream:** The stream captures all actionable stall categories (DXGI presents, DxgKrnl presents, audio glitches, DPC/ISR spikes, Disk I/O, context switches, DWM glitches, page faults, CPU throttling, antimalware scans, D3D12 PSO compilation, VRAM paging, and kernel memory allocations). High-frequency non-stall API trace events (such as per-draw D3D12 calls) are filtered to ensure high signal-to-noise ratio and zero consumer ring buffer saturation.
 - **Filtered Trigger Diagnostics (`cat: "TRIGGER_FILTERED"`):** Sub-threshold triggers (below `--min-report-severity` or dropped by vblank floors) are recorded into a dedicated lock-free MPSC ring and streamed as category 20 (`TRIGGER_FILTERED`), enabling empirical tuning and calibration without state-machine report noise.
-- **NDJSON Schema (v1):**
+- **NDJSON Schema (v2):**
   ```json
-  {"v":1,"ts_qpc":123456789,"cat":"DXGI","id":43,"pid":4568,"tid":8912,"cpu":2,"dur_us":16670,"aux":0,"flags":0}
-  {"v":1,"ts_qpc":123456890,"cat":"TRIGGER_FILTERED","id":4,"pid":4568,"tid":8912,"cpu":2,"dur_us":350000,"aux":0,"flags":6}
+  {"v":2,"type":"meta","qpc_freq":10000000,"sync_utc":133000000000000000,"sync_qpc":500000000}
+  {"v":2,"ts_qpc":123456789,"cat":"DXGI","id":43,"pid":4568,"tid":8912,"cpu":2,"dur_us":16670,"aux":0,"flags":0,"p":4294967297}
+  {"v":2,"ts_qpc":123456890,"cat":"TRIGGER_FILTERED","id":4,"pid":4568,"tid":8912,"cpu":2,"dur_us":350000,"aux":0,"flags":6,"p":0}
   ```
+  - `type: "meta"` lines emit `qpc_freq`, `sync_utc`, and `sync_qpc` at stream start, on every file rotation, and on periodic (~3 s) clock resyncs so offline replay can normalize mixed time domains.
+  - `p` carries the raw 64-bit `EtwEventRecord::payload` (`payload_u64`) for lossless replay of `dxgi_present`, `cswitch`, `audio`, and kernel fields.
   - `dur_us` is `0` for instant/start events; for `TRIGGER_FILTERED`, it contains the trigger stall duration (or full cadence judder episode duration) in microseconds.
   - Disk Init events carry `"aux": 0` rather than leaking kernel virtual addresses (KVA), while completed I/O byte counts remain in `aux` on Stop events.
   - For `TRIGGER_FILTERED` (cat 20):
@@ -279,7 +282,8 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 
 - `--export-csv <path>` writes the retained frame pacing timeline in RFC 4180 CRLF format.
 - When `--output-dir <dir>` is specified (default `--auto-save-mode per_trigger`), Stuttometer automatically writes both `stutto_report_<count>_<qpc>.json` (Diagnostic Report JSON Schema v1.5) and `stutto_pacing_<count>_<qpc>.csv` for every trigger, applying an automated 100-file rolling retention cap per prefix. DiagnosticReport (v1.5) and BenchmarkSummary (v1.5) version independently as a matter of policy.
-- When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, the **Export Session** toolbar button exports the in-memory session history and `BenchmarkSummary` to a single JSON bundle (`session_schema` v1.0).
+- When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, optional user annotation (`context`/`verdict`/`note`), and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1).
+- **Contributing Traces & Feedback:** If Stuttometer flags a loading screen/menu as a stutter, misses a stutter, or emits an ETW/drift warning on your hardware, export a feedback bundle via **Export JSON** (or `--dump-events` NDJSON for missed stutters) and attach it using the structured [GitHub Issue Templates](https://github.com/xdr0p/stuttometer/issues/new/choose).
 - When `--output <path>` or `--export-csv <path>` is specified without `--output-dir` (and `--max-reports` is not 1), Stuttometer emits an overwrite notice to `stderr`, warning that the file will be overwritten with the latest report or timeline on each subsequent trigger.
 
 ### Exit Codes

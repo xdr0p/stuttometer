@@ -34,6 +34,8 @@ static void test_ndjson_line_schema() {
         rec.qpc_timestamp = 9876543210ULL;
         rec.auxiliary_data = 12345ULL;
         rec.flags = 7;
+        rec.payload.dxgi_present.sync_interval = 1;
+        rec.payload.dxgi_present.present_flags = 0x200;
 
         bool pushed = writer->push(rec);
         STUTTO_ASSERT(pushed);
@@ -49,7 +51,7 @@ static void test_ndjson_line_schema() {
 
     auto j = nlohmann::json::parse(line);
     STUTTO_ASSERT(j["v"] == stuttometer::NDJSON_LINE_SCHEMA_VERSION);
-    STUTTO_ASSERT(j["v"] == 1);
+    STUTTO_ASSERT(j["v"] == 2);
     STUTTO_ASSERT(j["ts_qpc"] == 9876543210ULL);
     STUTTO_ASSERT(j["cat"] == "DXGI");
     STUTTO_ASSERT(j["id"] == 43);
@@ -59,6 +61,12 @@ static void test_ndjson_line_schema() {
     STUTTO_ASSERT(j["dur_us"] == 16670);
     STUTTO_ASSERT(j["aux"] == 12345ULL);
     STUTTO_ASSERT(j["flags"] == 7);
+    STUTTO_ASSERT(j.contains("p"));
+    uint64_t decoded_p = j["p"].get<uint64_t>();
+    stuttometer::EtwEventRecord roundtrip{};
+    std::memcpy(&roundtrip.payload, &decoded_p, sizeof(decoded_p));
+    STUTTO_ASSERT(roundtrip.payload.dxgi_present.sync_interval == 1);
+    STUTTO_ASSERT(roundtrip.payload.dxgi_present.present_flags == 0x200);
 
     std::filesystem::remove_all(test_dir);
     std::cout << "  -> NDJSON schema verification PASSED.\n";
@@ -435,7 +443,7 @@ static void test_ndjson_trigger_filtered_category() {
     in.close();
 
     auto j = nlohmann::json::parse(line);
-    STUTTO_ASSERT(j["v"] == 1);
+    STUTTO_ASSERT(j["v"] == 2);
     STUTTO_ASSERT(j["cat"] == "TRIGGER_FILTERED");
     STUTTO_ASSERT(j["id"] == static_cast<int>(stuttometer::TriggerReason::RELATIVE_SPIKE));
     STUTTO_ASSERT(j["flags"] == static_cast<int>(stuttometer::TriggerSource::DXGI_PRESENT_STUTTER));
@@ -446,11 +454,94 @@ static void test_ndjson_trigger_filtered_category() {
     std::cout << "  -> TRIGGER_FILTERED NDJSON schema validation PASSED.\n";
 }
 
+static void test_v2_payload_variants_and_meta_rotation() {
+    std::cout << "[TEST] Validating v2 payload round-trip and meta line re-emission on rotation...\n";
+
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / "stutto_test_ndjson_v2_meta";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    const std::filesystem::path file_path = test_dir / "v2_meta.ndjson";
+
+    {
+        auto writer = stuttometer::NdjsonWriter::create_for_file(file_path, 1500, 2);
+        STUTTO_ASSERT(writer != nullptr);
+        writer->set_meta_source([]() {
+            stuttometer::NdjsonMetaSnapshot snap;
+            snap.qpc_freq = 10000000ULL;
+            snap.sync_utc = 133000000000000000ULL;
+            snap.sync_qpc = 500000000ULL;
+            return snap;
+        });
+
+        stuttometer::EtwEventRecord cs{};
+        cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+        cs.event_id = 36;
+        cs.pid = 111;
+        cs.tid = 222;
+        cs.payload.cswitch.prev_pid = 333;
+        cs.payload.cswitch.prev_tid = 444;
+        STUTTO_ASSERT(writer->push(cs));
+
+        // Push enough records to trigger a single rotation (> 1500 bytes)
+        stuttometer::EtwEventRecord disk{};
+        disk.category = static_cast<uint16_t>(stuttometer::EventCategory::DISK);
+        disk.event_id = 10;
+        disk.pid = 111;
+        for (size_t i = 0; i < 15; ++i) {
+            disk.qpc_timestamp = i + 1;
+            STUTTO_ASSERT(writer->push(disk));
+        }
+
+        writer->stop();
+    }
+
+    STUTTO_ASSERT(std::filesystem::exists(file_path));
+    STUTTO_ASSERT(std::filesystem::exists(file_path.string() + ".1"));
+
+    // Verify rotated file begins with a meta line
+    std::ifstream in(file_path);
+    STUTTO_ASSERT(in.is_open());
+    std::string first_line;
+    STUTTO_ASSERT(std::getline(in, first_line));
+    auto meta = nlohmann::json::parse(first_line);
+    STUTTO_ASSERT(meta["v"] == 2);
+    STUTTO_ASSERT(meta["type"] == "meta");
+    STUTTO_ASSERT(meta["qpc_freq"] == 10000000ULL);
+    STUTTO_ASSERT(meta["sync_utc"] == 133000000000000000ULL);
+    STUTTO_ASSERT(meta["sync_qpc"] == 500000000ULL);
+    in.close();
+
+    // Verify cswitch payload in .1 (or current)
+    std::ifstream in1(file_path.string() + ".1");
+    STUTTO_ASSERT(in1.is_open());
+    bool found_cswitch = false;
+    std::string l;
+    while (std::getline(in1, l)) {
+        if (l.empty()) continue;
+        auto j = nlohmann::json::parse(l);
+        if (j.contains("cat") && j["cat"] == "CSWITCH") {
+            uint64_t p = j["p"].get<uint64_t>();
+            stuttometer::EtwEventRecord dec{};
+            std::memcpy(&dec.payload, &p, sizeof(p));
+            STUTTO_ASSERT(dec.payload.cswitch.prev_pid == 333);
+            STUTTO_ASSERT(dec.payload.cswitch.prev_tid == 444);
+            found_cswitch = true;
+        }
+    }
+    in1.close();
+    STUTTO_ASSERT(found_cswitch);
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> v2 payload & meta rotation verification PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer NDJSON Writer Unit Tests ===\n";
     try {
         test_ndjson_line_schema();
         test_ndjson_trigger_filtered_category();
+        test_v2_payload_variants_and_meta_rotation();
         test_deterministic_saturation();
         test_mpsc_concurrency_stress();
         test_file_rotation();
