@@ -112,7 +112,7 @@ struct EtwEventRecord {
     uint16_t category;          // Offset 36: EventCategory enum
     uint16_t event_id;          // Offset 38: ETW Event ID
     uint8_t  cpu_index;         // Offset 40: CPU Core index
-    uint8_t  _pad_flags;        // Offset 41: Explicit padding for uint16_t alignment
+    uint8_t  opcode;            // Offset 41: ETW EventDescriptor.Opcode
     uint16_t flags;             // Offset 42: EventFlags bitmask (16 bits)
 
     // --- Explicit Padding (12 bytes) ---

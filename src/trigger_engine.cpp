@@ -97,13 +97,23 @@ bool TriggerEngine::initiate_trigger_atomic(
     double baseline_fps,
     double spike_ratio,
     uint16_t judder_alternations,
-    uint16_t judder_max_swing_q100
+    uint16_t judder_max_swing_q100,
+    uint32_t audio_origin_pid
 ) noexcept {
+    // ---- Symmetric Suppression Check (before severity gate) ----
+    // Events arriving while not ARMED (CLAIMED / COLLECTING_POST / FROZEN / COOLDOWN)
+    // must be counted as suppressed regardless of severity, rather than inflating
+    // filtered_reports_ / minor_stutters during cooldown or active capture.
+    if (state_.load(std::memory_order_acquire) != TriggerState::ARMED) {
+        suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
     // ---- Pre-Claim Severity Gate (Evaluated before acquiring writer_lock_) ----
     const TriggerInfo candidate = make_trigger_info(
         src, reason, timestamp_qpc, duration_ms, pid, tid, cpu_index,
         glitch_count, baseline_avg_ms, baseline_fps, spike_ratio,
-        judder_alternations, judder_max_swing_q100);
+        judder_alternations, judder_max_swing_q100, audio_origin_pid);
 
     const MetricSeverity sev = classify_severity(candidate, vblank_interval_ms());
     if (!meets_min_severity(sev, min_report_severity_.load(std::memory_order_acquire))) {
@@ -114,8 +124,16 @@ bool TriggerEngine::initiate_trigger_atomic(
         return false;
     }
 
-    // ---- Phase 1: Claim state + generation, atomic together under writer_lock_ ----
+    // ---- Phase 1 & 2: Claim state, increment generation, and publish claim metadata under writer_lock_ ----
+    // Both ETW sessions set Wnode.ClientContext = 1 with PROCESS_TRACE_MODE_RAW_TIMESTAMP
+    // and on_event_record normalizes any unexpected FILETIME header timestamps into QPC at
+    // ingestion, so EventHeader.TimeStamp is guaranteed to be in the QPC domain. The state
+    // machine deadlines below therefore use get_current_qpc() so poll_state comparisons are
+    // domain-consistent, and active_trigger_.trigger_timestamp_qpc is used directly for
+    // snapshot windowing.
     uint64_t my_gen = 0;
+    uint64_t now_qpc = 0;
+    uint64_t effective_post = 0;
     {
         while (writer_lock_.test_and_set(std::memory_order_acquire)) {
             cpu_pause();
@@ -130,35 +148,29 @@ bool TriggerEngine::initiate_trigger_atomic(
         }
         my_gen = claim_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
 
+        now_qpc = get_current_qpc();
+        claimed_timestamp_qpc_.store(now_qpc, std::memory_order_release);
+        active_source_.store(src, std::memory_order_release);
+
+        // Evaluate eligibility for adaptive probe window (D5 / D8)
+        // Eligible: probe-tier or full-tier stall (>=15ms, >=3x baseline), target PID != 0, frame source & relative/static reason
+        const bool is_eligible =
+            (src == TriggerSource::DXGI_PRESENT_STUTTER || src == TriggerSource::KERNEL_FRAME_STALL) &&
+            (reason == TriggerReason::RELATIVE_SPIKE || reason == TriggerReason::STATIC_THRESHOLD) &&
+            (duration_ms >= transition_thresholds::PROBE_MIN_DURATION_MS) &&
+            (baseline_avg_ms <= 0.0 || duration_ms >= (transition_thresholds::PROBE_MIN_BASELINE_MULT * baseline_avg_ms)) &&
+            (pid != 0);
+
+        effective_post = is_eligible
+            ? std::max(post_window_qpc_, probe_qpc_)
+            : post_window_qpc_;
+
+        effective_post_window_qpc_.store(effective_post, std::memory_order_release);
+        post_target_qpc_.store(now_qpc + effective_post, std::memory_order_release);
+        report_consumed_.store(false, std::memory_order_release);
+
         writer_lock_.clear(std::memory_order_release);
     }
-
-    // ---- Phase 2: Atomic metadata updates (no lock required) ----
-    // Both ETW sessions set Wnode.ClientContext = 1, so EventHeader.TimeStamp is in the
-    // QPC domain, not FileTime. The state machine deadlines below must therefore use
-    // get_current_qpc() so poll_state comparisons are domain-consistent.
-    // active_trigger_.trigger_timestamp_qpc stays in the same QPC domain and is used
-    // directly for snapshot windowing.
-    const uint64_t now_qpc = get_current_qpc();
-    claimed_timestamp_qpc_.store(now_qpc, std::memory_order_release);
-    active_source_.store(src, std::memory_order_release);
-
-    // Evaluate eligibility for adaptive probe window (D5 / D8)
-    // Eligible: probe-tier or full-tier stall (>=15ms, >=3x baseline), target PID != 0, frame source & relative/static reason
-    const bool is_eligible =
-        (src == TriggerSource::DXGI_PRESENT_STUTTER || src == TriggerSource::KERNEL_FRAME_STALL) &&
-        (reason == TriggerReason::RELATIVE_SPIKE || reason == TriggerReason::STATIC_THRESHOLD) &&
-        (duration_ms >= transition_thresholds::PROBE_MIN_DURATION_MS) &&
-        (baseline_avg_ms <= 0.0 || duration_ms >= (transition_thresholds::PROBE_MIN_BASELINE_MULT * baseline_avg_ms)) &&
-        (pid != 0);
-
-    const uint64_t effective_post = is_eligible
-        ? std::max(post_window_qpc_, probe_qpc_)
-        : post_window_qpc_;
-
-    effective_post_window_qpc_.store(effective_post, std::memory_order_release);
-    post_target_qpc_.store(now_qpc + effective_post, std::memory_order_release);
-    report_consumed_.store(false, std::memory_order_release);
 
     // Test-only seam: signal that Phase 1 & 2 are complete before entering pause loop
     claim_phase_entered_for_test_.store(true, std::memory_order_release);
@@ -236,7 +248,7 @@ bool TriggerEngine::evaluate_frame_pacing_common(
         return false;
     }
 
-    const double effective_static_threshold = calculate_effective_static_threshold(config_.present_threshold_ms);
+    const double effective_static_threshold = calculate_effective_static_threshold(present_threshold_ms());
 
     const uint64_t key = (stream_key != 0) ? stream_key : (static_cast<uint64_t>(pid) << 32 | tid);
     out_pacing_res = FramePacingResult{};
@@ -455,16 +467,27 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
     return false;
 }
 
-bool TriggerEngine::on_dwm_glitch(uint32_t pid, uint32_t tid, uint32_t missed_vblanks, double duration_ms, uint64_t timestamp_qpc, uint8_t cpu_index) noexcept {
+bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t missed_vblanks, double duration_ms, uint64_t timestamp_qpc, uint8_t cpu_index) noexcept {
     if (!config_.enable_dwm_glitch) {
         return false;
     }
+
+    // DWM glitches originate from dwm.exe, not the game PID directly.
+    // Resolve the configured target PID up front so both vblank-floor filtered events
+    // and above-floor triggers share consistent target-PID semantics (and waiting mode
+    // suppresses both).
+    uint32_t effective_pid = 0;
+    if (!resolve_non_game_target_pid(effective_pid)) {
+        return false;
+    }
+    const uint32_t effective_tid = 0;
+
     if (missed_vblanks < config_.dwm_min_missed_vblanks) {
         record_filtered_event(
             TriggerSource::DWM_GLITCH,
             TriggerReason::DWM_COMPOSITOR_GLITCH,
             timestamp_qpc, duration_ms, /*baseline_avg_ms=*/0.0, /*spike_ratio=*/1.0,
-            pid, tid, cpu_index,
+            effective_pid, effective_tid, cpu_index,
             FilterKind::VBLANK_FLOOR);
         return false;
     }
@@ -480,19 +503,10 @@ bool TriggerEngine::on_dwm_glitch(uint32_t pid, uint32_t tid, uint32_t missed_vb
             TriggerReason::DWM_COMPOSITOR_GLITCH,
             timestamp_qpc, duration_ms,
             /*baseline_avg_ms=*/0.0, /*spike_ratio=*/1.0,
-            pid, tid, cpu_index,
+            effective_pid, effective_tid, cpu_index,
             FilterKind::VBLANK_FLOOR);
         return false;
     }
-
-    // DWM glitches originate from dwm.exe, not the game PID directly.
-    // Instead of filtering via should_trigger_on_process(pid) which would reject dwm.exe,
-    // we attribute the glitch trigger to the configured target PID (with tid = 0).
-    uint32_t effective_pid = 0;
-    if (!resolve_non_game_target_pid(effective_pid)) {
-        return false;
-    }
-    const uint32_t effective_tid = 0;
 
     const double spike_ratio = (vblank_ms > 0.0) ? (duration_ms / vblank_ms) : 1.0;
     const double baseline_fps = (vblank_ms > 0.0) ? (1000.0 / vblank_ms) : 60.0;
@@ -505,14 +519,14 @@ bool TriggerEngine::on_dwm_glitch(uint32_t pid, uint32_t tid, uint32_t missed_vb
         effective_pid,
         effective_tid,
         cpu_index,
-        0,
+        missed_vblanks,
         vblank_ms,
         baseline_fps,
         spike_ratio
     );
 }
 
-bool TriggerEngine::on_audio_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t glitch_count, uint64_t timestamp_qpc, uint8_t cpu_index) noexcept {
+bool TriggerEngine::on_audio_glitch(uint32_t pid, uint32_t /*tid*/, uint32_t glitch_count, uint64_t timestamp_qpc, uint8_t cpu_index) noexcept {
     if (!config_.audio_trigger_enabled || glitch_count == 0) {
         return false;
     }
@@ -533,7 +547,13 @@ bool TriggerEngine::on_audio_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t
         effective_pid,
         effective_tid,
         cpu_index,
-        glitch_count
+        glitch_count,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        0,
+        pid
     );
 }
 

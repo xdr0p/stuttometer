@@ -17,8 +17,8 @@ namespace stuttometer {
 nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact, IdRemapper* remapper) const {
     nlohmann::json root;
 
-    // Note: DiagnosticReport uses Schema 1.5.
-    root["schema_version"] = report.schema_version.empty() ? "1.5" : report.schema_version;
+    // Note: DiagnosticReport uses Schema 1.6.
+    root["schema_version"] = report.schema_version.empty() ? "1.6" : report.schema_version;
     root["tool_version"]   = report.tool_version.empty() ? std::string(TOOL_VERSION) : report.tool_version;
     root["timestamp_utc"]  = report.timestamp_utc;
 
@@ -97,6 +97,12 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
     if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
         trig_obj["glitch_count"] = report.trigger.glitch_count;
         trig_obj["duration_ms"] = 0.0;
+        trig_obj["audio_origin_pid"] = redact
+            ? active_remapper->map_id(report.trigger.audio_origin_pid)
+            : report.trigger.audio_origin_pid;
+    } else if (report.trigger.source == TriggerSource::DWM_GLITCH) {
+        trig_obj["duration_ms"] = report.trigger.duration_ms;
+        trig_obj["glitch_count"] = report.trigger.glitch_count;
     } else {
         trig_obj["duration_ms"] = report.trigger.duration_ms;
         trig_obj["glitch_count"] = 0;
@@ -131,7 +137,7 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
             nlohmann::json ev_obj = {
                 {"event_type", ev.event_type},
                 {"driver_module", ev.driver_module},
-                {"routine_address", ev.routine_address},
+                {"routine_address", redact_addresses_ ? std::string("0x0000000000000000") : ev.routine_address},
                 {"duration_us", ev.duration_us},
                 {"cpu_core", ev.cpu_core},
                 {"offset_from_trigger_ms", ev.offset_from_trigger_ms},
@@ -215,7 +221,9 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
         {"in_flight_unpaired_evictions", report.unpaired_evictions},
         {"in_flight_insertion_failures", report.insertion_failures},
         {"etw_events_lost_upstream", report.etw_events_lost},
-        {"etw_buffers_lost_upstream", report.etw_buffers_lost}
+        {"etw_buffers_lost_upstream", report.etw_buffers_lost},
+        {"etw_events_lost_since_last_trigger", report.provider_context.etw_events_lost_delta},
+        {"etw_buffers_lost_since_last_trigger", report.provider_context.etw_buffers_lost_delta}
     };
 
     return root;

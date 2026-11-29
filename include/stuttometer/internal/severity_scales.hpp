@@ -7,7 +7,8 @@ namespace stuttometer::detail::severity {
     inline constexpr double DPC_ISR_SCALE_US          = 3000.0;
     inline constexpr double DWM_REF_VBLANK_MULTIPLIER = 3.0;
     inline constexpr double PAGE_FAULT_SCALE_MS       = 30.0;
-    inline constexpr double THERMAL_THROTTLE_SCALE_MS = 20.0;
+    inline constexpr double THERMAL_THROTTLE_SCALE_S  = 20.0;
+    inline constexpr double CSWITCH_INITIATION_CAP    = 0.35;
     inline constexpr double DEFENDER_DURATION_MS      = 50.0;
     inline constexpr double DEFENDER_SCAN_COUNT       = 5.0;
     inline constexpr double PSO_STALL_SCALE_MS        = 30.0;

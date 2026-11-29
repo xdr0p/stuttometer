@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -51,28 +52,83 @@ inline bool is_id_boundary_match(std::string_view text, size_t match_pos, size_t
     return prev_ok && next_ok;
 }
 
+inline constexpr bool is_id_marker_sep(char c) noexcept {
+    return c == ' ' || c == ':' || c == '=' || c == '#' || c == '-';
+}
+
+inline size_t match_id_marker_at(std::string_view text, size_t pos) noexcept {
+    if (pos > 0 && std::isalnum(static_cast<unsigned char>(text[pos - 1]))) {
+        return 0;
+    }
+    constexpr std::string_view kMarkers[] = { "thread", "tid", "pid" };
+    for (std::string_view marker : kMarkers) {
+        if (pos + marker.size() >= text.size()) continue;
+        bool match = true;
+        for (size_t k = 0; k < marker.size(); ++k) {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(text[pos + k]))) != marker[k]) {
+                match = false;
+                break;
+            }
+        }
+        if (match && is_id_marker_sep(text[pos + marker.size()])) {
+            return marker.size();
+        }
+    }
+    return 0;
+}
+
+template <typename Replacer>
+inline std::string replace_marker_adjacent_ids(std::string_view text, Replacer&& replacer) {
+    if (text.empty()) return {};
+    std::string result;
+    result.reserve(text.size());
+
+    size_t i = 0;
+    while (i < text.size()) {
+        const size_t marker_len = match_id_marker_at(text, i);
+        if (marker_len > 0) {
+            size_t num_start = i + marker_len;
+            while (num_start < text.size() && is_id_marker_sep(text[num_start])) {
+                ++num_start;
+            }
+            if (num_start < text.size() && std::isdigit(static_cast<unsigned char>(text[num_start]))) {
+                size_t num_end = num_start;
+                uint64_t val = 0;
+                bool overflow = false;
+                while (num_end < text.size() && std::isdigit(static_cast<unsigned char>(text[num_end]))) {
+                    if (!overflow) {
+                        val = val * 10 + static_cast<uint64_t>(text[num_end] - '0');
+                        if (val > 0xFFFFFFFFULL) {
+                            overflow = true;
+                        }
+                    }
+                    ++num_end;
+                }
+                const size_t num_len = num_end - num_start;
+                if (!overflow && val > 0 && is_id_boundary_match(text, num_start, num_len)) {
+                    if (auto replacement = replacer(static_cast<uint32_t>(val))) {
+                        result.append(text.substr(i, num_start - i));
+                        result.append(*replacement);
+                        i = num_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        result.push_back(text[i]);
+        ++i;
+    }
+    return result;
+}
+
 inline void extract_ids_from_text_impl(std::string_view text, std::vector<uint32_t>& out_ids) {
     if (text.empty()) return;
-    std::string lower_text;
-    lower_text.resize(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        lower_text[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
-    }
-
-    const std::string_view markers[] = { "tid", "pid", "thread" };
-    for (const auto& marker : markers) {
-        size_t pos = 0;
-        while ((pos = lower_text.find(marker, pos)) != std::string::npos) {
-            if (pos > 0 && std::isalnum(static_cast<unsigned char>(lower_text[pos - 1]))) {
-                pos += marker.size();
-                continue;
-            }
-            pos += marker.size();
-            if (pos >= lower_text.size() ||
-                (lower_text[pos] != ' ' && lower_text[pos] != ':' && lower_text[pos] != '=' && lower_text[pos] != '#')) {
-                continue;
-            }
-            while (pos < text.size() && (text[pos] == ' ' || text[pos] == ':' || text[pos] == '=' || text[pos] == '#')) {
+    size_t i = 0;
+    while (i < text.size()) {
+        const size_t marker_len = match_id_marker_at(text, i);
+        if (marker_len > 0) {
+            size_t pos = i + marker_len;
+            while (pos < text.size() && is_id_marker_sep(text[pos])) {
                 ++pos;
             }
             if (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
@@ -85,8 +141,11 @@ inline void extract_ids_from_text_impl(std::string_view text, std::vector<uint32
                 if (val > 0 && val <= 0xFFFFFFFFULL) {
                     out_ids.push_back(static_cast<uint32_t>(val));
                 }
+                i = pos;
+                continue;
             }
         }
+        ++i;
     }
 }
 
@@ -141,56 +200,10 @@ public:
     std::string remap_text(std::string_view text) {
         if (text.empty()) return {};
 
-        // Ensure any marker-labeled IDs appearing in prose are registered before scanning.
-        std::vector<uint32_t> text_ids;
-        extract_ids_from_text_impl(text, text_ids);
-        for (uint32_t id : text_ids) {
-            (void)map_id(id);
-        }
-
-        if (map_.empty()) {
-            return std::string(text);
-        }
-
-        std::string result;
-        result.reserve(text.size());
-
-        size_t i = 0;
-        while (i < text.size()) {
-            if (std::isdigit(static_cast<unsigned char>(text[i]))) {
-                size_t end = i;
-                uint64_t val = 0;
-                bool overflow = false;
-                while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) {
-                    if (!overflow) {
-                        val = val * 10 + static_cast<uint64_t>(text[end] - '0');
-                        if (val > 0xFFFFFFFFULL) {
-                            overflow = true;
-                        }
-                    }
-                    ++end;
-                }
-
-                const size_t len = end - i;
-                if (!overflow && val > 0) {
-                    auto it = map_.find(static_cast<uint32_t>(val));
-                    if (it != map_.end() && is_id_boundary_match(text, i, len)) {
-                        result.append(std::to_string(it->second));
-                        i = end;
-                        continue;
-                    }
-                }
-
-                result.append(text.substr(i, len));
-                i = end;
-                continue;
-            }
-
-            result.push_back(text[i]);
-            ++i;
-        }
-
-        return result;
+        return replace_marker_adjacent_ids(text, [this](uint32_t val) -> std::optional<std::string> {
+            const uint32_t mapped = map_id(val);
+            return std::to_string(mapped);
+        });
     }
 
     [[nodiscard]] size_t size() const noexcept { return map_.size(); }

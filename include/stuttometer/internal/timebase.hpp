@@ -8,8 +8,10 @@ namespace stuttometer {
 inline constexpr uint64_t FILETIME_TICKS_PER_SEC = 10'000'000ULL;
 
 // Minimum valid FILETIME timestamp (Jan 1, 2000 00:00:00 UTC = 125911584000000000 100ns ticks).
-// Used to distinguish live NT Kernel Logger FILETIME timestamps (~1.34e17) from direct
-// QPC ticks. QPC values scale with uptime: at 10 MHz, 10 years yields ~3.15e15;
+// Single-domain invariant: live ETW sessions request PROCESS_TRACE_MODE_RAW_TIMESTAMP with
+// Wnode.ClientContext = 1 so EventHeader.TimeStamp arrives in the QPC domain. This threshold
+// distinguishes FILETIME payloads (e.g. PageFault_HardFault.InitialTime) and defensive
+// ingestion-time FILETIME fallback values from QPC ticks. At 10 MHz, 10 years yields ~3.15e15;
 // at 100 MHz, 10 years yields ~3.15e16 — both well below MIN_VALID_FILETIME.
 inline constexpr uint64_t MIN_VALID_FILETIME = 125911584000000000ULL;
 

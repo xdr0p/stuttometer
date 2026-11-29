@@ -79,6 +79,7 @@ void EtwSessionManager::handle_dxgi_event(
             LastPresentEntry last_entry{};
             const bool has_prev = last_present_table_.lookup(swapchain_key, last_entry);
             const uint64_t prev_qpc = has_prev ? last_entry.last_present_qpc : 0;
+            const uint16_t prev_stop_id = has_prev ? last_entry.last_stop_event_id : 0;
 
             const PresentDeltaResult delta_res = calculate_effective_present_duration(
                 ctx.timestamp,
@@ -86,7 +87,9 @@ void EtwSessionManager::handle_dxgi_event(
                 start_qpc,
                 qpc_freq_,
                 PAUSE_CEILING_US,
-                trigger_engine_.vblank_interval_ms()
+                trigger_engine_.vblank_interval_ms(),
+                ctx.event_id,
+                prev_stop_id
             );
 
             // Tag duplicate present path artifacts before pushing so the flight recorder and NDJSON
@@ -97,7 +100,7 @@ void EtwSessionManager::handle_dxgi_event(
                 rec.flags |= EventFlags::DXGI_DUPLICATE_PRESENT_PATH;
             }
 
-            last_present_table_.insert(swapchain_key, { ctx.timestamp, ctx.pid, ctx.tid });
+            last_present_table_.insert(swapchain_key, { ctx.timestamp, ctx.pid, ctx.tid, ctx.event_id });
 
             // Emit cap: inter-frame semantics are bounded by the pause ceiling. A Stop
             // whose effective duration exceeds the pause ceiling is either a baseline
@@ -112,12 +115,11 @@ void EtwSessionManager::handle_dxgi_event(
             // Guard pacing ingestion: duplicates must not pollute the rolling baseline, SessionBenchmark,
             // or trigger reports. The flight recorder push and NDJSON write above are unconditional so
             // that all Stop events remain observable in the raw stream.
-            // NOTE: In-flight pairing assumes 42→43→55→56 ordering. If a title emits 42→55→43→56,
+            // NOTE: In-flight pairing assumes 42->43->55->56 ordering. If a title emits 42->55->43->56,
             // the 43-Stop pairs with the 55-Start (different thread keys), yielding a slightly wrong
-            // API duration for rec.duration_us on event 43 (cosmetic only). The dedup still works
-            // correctly because it operates on last_present_table_ inter-Stop deltas, not on API
-            // durations. This ordering ambiguity is documented here and intentionally not fixed
-            // (out of scope per design decision; see implementation plan Section 8).
+            // API duration for rec.duration_us on event 43 (cosmetic only). Dedup operates on
+            // last_present_table_ inter-Stop deltas and Stop-id identity (43 <-> 56), so it is
+            // robust to Start-pairing interleaving.
             if (!delta_res.is_baseline_reset && delta_res.effective_dur_us > 0 &&
                 !delta_res.is_duplicate_present_path) {
                 const double dur_ms = delta_res.effective_dur_us / 1000.0;

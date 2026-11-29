@@ -12,7 +12,7 @@
 
 namespace stuttometer {
 
-inline constexpr uint32_t NDJSON_LINE_SCHEMA_VERSION = 2;
+inline constexpr uint32_t NDJSON_LINE_SCHEMA_VERSION = 3;
 
 struct NdjsonMetaSnapshot {
     uint64_t qpc_freq{0};
@@ -22,12 +22,16 @@ struct NdjsonMetaSnapshot {
 
 class NdjsonWriter {
 public:
+    static constexpr size_t DEFAULT_RING_CAPACITY = 65536;    // Must be power of 2
+    static constexpr size_t FULL_TIER_RING_CAPACITY = 262144; // ~16 MB for high-volume --tier full dumps
+
     // Factory for owning file writer (performs rotation, calls fclose on destroy)
     // Returns nullptr on file open failure.
     static std::unique_ptr<NdjsonWriter> create_for_file(
         const std::filesystem::path& base_path,
         size_t max_bytes_per_file = 100 * 1024 * 1024,
-        size_t max_files = 3
+        size_t max_files = 3,
+        size_t ring_capacity = DEFAULT_RING_CAPACITY
     );
 
     // Factory for borrowing stream writer (writes to stream, never rotates, never calls fclose)
@@ -46,6 +50,7 @@ public:
 
     [[nodiscard]] uint64_t written_records() const noexcept { return written_records_.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t dropped_records() const noexcept { return dropped_records_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t io_errors() const noexcept { return io_errors_.load(std::memory_order_relaxed); }
 
     // Registers a clock/timebase snapshot callback invoked only on the writer thread
     // (at start, on rotation, and after notify_resync()). Never called on the ETW hot path.
@@ -60,14 +65,16 @@ public:
     void resume_worker_for_test() noexcept;
 
 private:
-    NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::path base_path, size_t max_bytes, size_t max_files);
+    NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::path base_path, size_t max_bytes, size_t max_files, size_t ring_capacity = DEFAULT_RING_CAPACITY);
 
     void worker_loop();
     void rotate_files();
     void emit_meta_line();
+    bool write_checked(const char* data, size_t len) noexcept;
+    void record_io_error(const char* op) noexcept;
 
-    static constexpr size_t RING_CAPACITY = 65536; // Must be power of 2
-    static constexpr size_t RING_MASK = RING_CAPACITY - 1;
+    size_t ring_capacity_{DEFAULT_RING_CAPACITY};
+    size_t ring_mask_{DEFAULT_RING_CAPACITY - 1};
 
     struct Cell {
         std::atomic<size_t> sequence{0};
@@ -90,6 +97,8 @@ private:
     std::atomic<bool> stopped_{false};
     std::atomic<uint64_t> written_records_{0};
     std::atomic<uint64_t> dropped_records_{0};
+    std::atomic<uint64_t> io_errors_{0};
+    std::atomic<bool> io_error_logged_{false};
 
     std::thread worker_thread_;
 

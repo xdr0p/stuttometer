@@ -6,21 +6,24 @@
 #include "stuttometer/fixed_table.hpp"
 #include <system_error>
 #include <cstring>
+#include <cerrno>
 #include <string>
 #include <algorithm>
 #include <iostream>
 
 namespace stuttometer {
 
-NdjsonWriter::NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::path base_path, size_t max_bytes, size_t max_files)
-    : file_(file)
+NdjsonWriter::NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::path base_path, size_t max_bytes, size_t max_files, size_t ring_capacity)
+    : ring_capacity_((ring_capacity >= 2 && (ring_capacity & (ring_capacity - 1)) == 0) ? ring_capacity : DEFAULT_RING_CAPACITY)
+    , ring_mask_(ring_capacity_ - 1)
+    , file_(file)
     , owns_file_(owns_file)
     , base_path_(std::move(base_path))
     , max_bytes_(max_bytes)
     , max_files_(std::max<size_t>(1, max_files))
 {
-    ring_ = std::make_unique<Cell[]>(RING_CAPACITY);
-    for (size_t i = 0; i < RING_CAPACITY; ++i) {
+    ring_ = std::make_unique<Cell[]>(ring_capacity_);
+    for (size_t i = 0; i < ring_capacity_; ++i) {
         ring_[i].sequence.store(i, std::memory_order_relaxed);
     }
     worker_thread_ = std::thread(&NdjsonWriter::worker_loop, this);
@@ -29,7 +32,8 @@ NdjsonWriter::NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::pat
 std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
     const std::filesystem::path& base_path,
     size_t max_bytes_per_file,
-    size_t max_files
+    size_t max_files,
+    size_t ring_capacity
 ) {
     if (base_path.has_parent_path()) {
         std::error_code ec;
@@ -41,7 +45,8 @@ std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
     std::FILE* f = std::fopen(base_path.string().c_str(), "wb");
 #endif
     if (!f) return nullptr;
-    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(f, true, base_path, max_bytes_per_file, max_files));
+    (void)std::setvbuf(f, nullptr, _IOFBF, 256 * 1024);
+    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(f, true, base_path, max_bytes_per_file, max_files, ring_capacity));
 }
 
 std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_stream(std::FILE* stream) {
@@ -62,9 +67,13 @@ void NdjsonWriter::stop() noexcept {
             worker_thread_.join();
         }
         if (file_) {
-            std::fflush(file_);
+            if (std::fflush(file_) != 0) {
+                record_io_error("fflush");
+            }
             if (owns_file_) {
-                std::fclose(file_);
+                if (std::fclose(file_) != 0) {
+                    record_io_error("fclose");
+                }
             }
             file_ = nullptr;
         }
@@ -72,14 +81,34 @@ void NdjsonWriter::stop() noexcept {
 }
 
 void NdjsonWriter::set_meta_source(std::function<NdjsonMetaSnapshot()> source) {
+    bool has_source = false;
     {
         std::lock_guard<std::mutex> lock(meta_mutex_);
         meta_source_ = std::move(source);
+        has_source = static_cast<bool>(meta_source_);
     }
-    if (meta_source_) {
+    if (has_source) {
         meta_resync_pending_.store(true, std::memory_order_release);
         resume_cv_.notify_one();
     }
+}
+
+void NdjsonWriter::record_io_error(const char* op) noexcept {
+    io_errors_.fetch_add(1, std::memory_order_relaxed);
+    if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+        std::cerr << "[NDJSON] Error: " << op << " failed (errno=" << errno << "): "
+                  << std::strerror(errno) << "\n";
+    }
+}
+
+bool NdjsonWriter::write_checked(const char* data, size_t len) noexcept {
+    if (!file_) return false;
+    const size_t written = std::fwrite(data, 1, len, file_);
+    if (written != len) {
+        record_io_error("fwrite");
+        return false;
+    }
+    return true;
 }
 
 void NdjsonWriter::notify_resync() noexcept {
@@ -98,15 +127,16 @@ void NdjsonWriter::emit_meta_line() {
 
     char buf[256];
     int len = std::snprintf(buf, sizeof(buf),
-        "{\"v\":%u,\"type\":\"meta\",\"qpc_freq\":%llu,\"sync_utc\":%llu,\"sync_qpc\":%llu}\n",
+        "{\"v\":%u,\"type\":\"meta\",\"time_domain\":\"qpc\",\"qpc_freq\":%llu,\"sync_utc\":%llu,\"sync_qpc\":%llu}\n",
         NDJSON_LINE_SCHEMA_VERSION,
         static_cast<unsigned long long>(snap.qpc_freq),
         static_cast<unsigned long long>(snap.sync_utc),
         static_cast<unsigned long long>(snap.sync_qpc)
     );
     if (len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
-        std::fwrite(buf, 1, static_cast<size_t>(len), file_);
-        current_file_bytes_ += static_cast<size_t>(len);
+        if (write_checked(buf, static_cast<size_t>(len))) {
+            current_file_bytes_ += static_cast<size_t>(len);
+        }
     }
 }
 
@@ -127,7 +157,7 @@ bool NdjsonWriter::push(const EtwEventRecord& record) noexcept {
 
     size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
     for (;;) {
-        Cell& cell = ring_[pos & RING_MASK];
+        Cell& cell = ring_[pos & ring_mask_];
         size_t seq = cell.sequence.load(std::memory_order_acquire);
         intptr_t dif = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
         if (dif == 0) {
@@ -147,8 +177,12 @@ bool NdjsonWriter::push(const EtwEventRecord& record) noexcept {
 
 void NdjsonWriter::rotate_files() {
     if (!owns_file_ || !file_) return;
-    std::fflush(file_);
-    std::fclose(file_);
+    if (std::fflush(file_) != 0) {
+        record_io_error("fflush");
+    }
+    if (std::fclose(file_) != 0) {
+        record_io_error("fclose");
+    }
     file_ = nullptr;
 
     std::error_code ec;
@@ -185,6 +219,8 @@ void NdjsonWriter::rotate_files() {
         if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
             std::cerr << "[NDJSON] Error: Failed to reopen file after rotation: " << base_path_.string() << "\n";
         }
+    } else {
+        (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
     }
     current_file_bytes_ = 0;
     if (file_) {
@@ -211,7 +247,7 @@ void NdjsonWriter::worker_loop() {
         }
 
         size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
-        Cell& cell = ring_[pos & RING_MASK];
+        Cell& cell = ring_[pos & ring_mask_];
         size_t seq = cell.sequence.load(std::memory_order_acquire);
         intptr_t dif = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
 
@@ -219,18 +255,19 @@ void NdjsonWriter::worker_loop() {
             idle_spins = 0;
             if (dequeue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                 EtwEventRecord rec = cell.record;
-                cell.sequence.store(pos + RING_MASK + 1, std::memory_order_release);
+                cell.sequence.store(pos + ring_mask_ + 1, std::memory_order_release);
 
                 const std::string_view cat_sv = category_to_string(static_cast<EventCategory>(rec.category));
                 uint64_t payload_u64 = 0;
                 std::memcpy(&payload_u64, &rec.payload, sizeof(payload_u64));
                 char buf[1024];
                 int len = std::snprintf(buf, sizeof(buf),
-                    "{\"v\":%u,\"ts_qpc\":%llu,\"cat\":\"%.*s\",\"id\":%u,\"pid\":%u,\"tid\":%u,\"cpu\":%u,\"dur_us\":%u,\"aux\":%llu,\"flags\":%u,\"p\":%llu}\n",
+                    "{\"v\":%u,\"ts_qpc\":%llu,\"cat\":\"%.*s\",\"id\":%u,\"op\":%u,\"pid\":%u,\"tid\":%u,\"cpu\":%u,\"dur_us\":%u,\"aux\":%llu,\"flags\":%u,\"p\":%llu}\n",
                     NDJSON_LINE_SCHEMA_VERSION,
                     static_cast<unsigned long long>(rec.qpc_timestamp),
                     static_cast<int>(cat_sv.size()), cat_sv.data(),
                     static_cast<unsigned int>(rec.event_id),
+                    static_cast<unsigned int>(rec.opcode),
                     static_cast<unsigned int>(rec.pid),
                     static_cast<unsigned int>(rec.tid),
                     static_cast<unsigned int>(rec.cpu_index),
@@ -247,9 +284,12 @@ void NdjsonWriter::worker_loop() {
                         rotate_files();
                     }
                     if (file_) {
-                        std::fwrite(buf, 1, static_cast<size_t>(len), file_);
-                        current_file_bytes_ += static_cast<size_t>(len);
-                        written_records_.fetch_add(1, std::memory_order_relaxed);
+                        if (write_checked(buf, static_cast<size_t>(len))) {
+                            current_file_bytes_ += static_cast<size_t>(len);
+                            written_records_.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            dropped_records_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     } else {
                         dropped_records_.fetch_add(1, std::memory_order_relaxed);
                     }

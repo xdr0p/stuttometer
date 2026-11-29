@@ -612,4 +612,25 @@ DisplayRefreshInfo query_display_refresh_info(uint32_t target_pid) noexcept {
     return info;
 }
 
+std::string get_current_username() {
+#ifdef _WIN32
+    static const std::string cached_user = []() -> std::string {
+        wchar_t buf[256]{};
+        DWORD size = 256;
+        if (GetUserNameW(buf, &size) && size > 1) {
+            int needed = WideCharToMultiByte(CP_UTF8, 0, buf, size - 1, nullptr, 0, nullptr, nullptr);
+            if (needed > 0) {
+                std::string u(needed, 0);
+                WideCharToMultiByte(CP_UTF8, 0, buf, size - 1, u.data(), needed, nullptr, nullptr);
+                return u;
+            }
+        }
+        return {};
+    }();
+    return cached_user;
+#else
+    return {};
+#endif
+}
+
 } // namespace stuttometer

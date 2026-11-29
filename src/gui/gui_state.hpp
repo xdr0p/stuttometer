@@ -14,6 +14,7 @@
 #include <vector>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <cstdint>
 #include <string_view>
 
@@ -106,6 +107,7 @@ extern uint32_t g_session_audio_count;
 extern std::wstring g_metrics_text;
 
 extern std::deque<std::wstring> g_engine_logs;
+extern std::mutex g_engine_logs_mutex;
 
 void append_engine_log(std::wstring log_msg);
 

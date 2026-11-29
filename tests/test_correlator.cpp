@@ -725,7 +725,9 @@ static void test_thermal_throttle_correlation() {
 
     STUTTO_ASSERT(!report.diagnoses.empty());
     STUTTO_ASSERT(report.diagnoses[0].hypothesis == "thermal_throttle");
-    STUTTO_ASSERT(std::abs(report.diagnoses[0].confidence - 0.6625) < 0.001);
+    STUTTO_ASSERT(std::abs(report.diagnoses[0].confidence - 0.6375) < 0.001);
+    STUTTO_ASSERT(report.diagnoses[0].evidence.size() == 1);
+    STUTTO_ASSERT(report.diagnoses[0].evidence[0].event_type == "THERMAL_THROTTLE");
     STUTTO_ASSERT(report.event_counts.thermal_throttle == 1);
     std::cout << "  -> Rank 1: " << report.diagnoses[0].hypothesis 
               << " (" << (report.diagnoses[0].confidence * 100.0) << "% confidence) PASSED.\n";
@@ -1868,9 +1870,10 @@ static void test_software_coverage_etw_loss_gate() {
     // clean coverage = 1.0 -> confidence = raw_conf * (0.5 + 0.5 * 1.0) = 0.90
     STUTTO_ASSERT(std::abs(rep_clean.diagnoses[0].confidence - raw_conf) < 1e-4);
 
-    // 2. Loss-laden: etw_events_lost > 0 -> software_coverage = 0.0 -> confidence = max(0.50, 0.90 * 0.5) = 0.50
+    // 2. Loss-laden: etw_events_lost_delta > 0 -> software_coverage = 0.0 -> confidence = max(0.50, 0.90 * 0.5) = 0.50
     stuttometer::ProviderContext p_loss = p_clean;
     p_loss.etw_events_lost = 9766;
+    p_loss.etw_events_lost_delta = 9766;
 
     auto rep_loss = correlator.correlate(snapshot, trigger, qpc_freq, p_loss);
     STUTTO_ASSERT(!rep_loss.diagnoses.empty());
@@ -2514,9 +2517,10 @@ static void test_event_context_approved_coverage_scaling() {
     STUTTO_ASSERT(rep_full.event_context.confidence > 0.0);
     STUTTO_ASSERT(rep_full.event_context.policy_applied == false);
 
-    // 2. Zero coverage: etw_events_lost > 0 -> software_coverage() == 0.0
+    // 2. Zero coverage: etw_events_lost_delta > 0 -> software_coverage() == 0.0
     stuttometer::ProviderContext p_ctx_zero{};
     p_ctx_zero.etw_events_lost = 5;
+    p_ctx_zero.etw_events_lost_delta = 5;
     auto rep_zero = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx_zero);
     STUTTO_ASSERT(rep_zero.event_context.classification == stuttometer::EventContextClass::STATE_TRANSITION);
     STUTTO_ASSERT(rep_zero.event_context.policy_applied == false);
@@ -2685,6 +2689,137 @@ static void test_event_context_probe_tier_ladder() {
     std::cout << "  -> C1 probe-tier ladder PASSED.\n";
 }
 
+static void test_phase4_attribution_and_calibration() {
+    std::cout << "[TEST] Validating Phase 4 attribution & calibration fixes (B6, C1-core, B9-core, C7, N1)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    const uint64_t base_qpc = stuttometer::get_current_qpc();
+    stuttometer::DriverSymbolResolver driver_resolver;
+    stuttometer::CorrelationEngine correlator(driver_resolver);
+
+    // 1. B6: Deduplicated DWM glitches must not produce DWM hypothesis or veto GPU stall
+    {
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+        trig.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+        trig.duration_ms = 50.0;
+        trig.baseline_avg_ms = 5.0;
+        trig.spike_ratio = 10.0;
+        trig.target_pid = 5000;
+        trig.target_tid = 5001;
+
+        stuttometer::EtwEventRecord dwm{};
+        dwm.category = static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH);
+        dwm.qpc_timestamp = trig.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        dwm.duration_us = 16670;
+        dwm.flags = stuttometer::EventFlags::DWM_GLITCH_DEDUPLICATED;
+
+        stuttometer::ProviderContext p_ctx{};
+        auto rep = correlator.correlate({ dwm }, trig, qpc_freq, p_ctx);
+        STUTTO_ASSERT(rep.event_counts.dwm_glitch == 1);
+        STUTTO_ASSERT(!rep.diagnoses.empty());
+        STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "gpu_pipeline_stall");
+    }
+
+    // 2. C1-core: Cumulative etw_events_lost > 0 with delta == 0 must not penalize coverage
+    {
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+        trig.reason = stuttometer::TriggerReason::AUDIO_BUFFER_UNDERRUN;
+        trig.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+        trig.glitch_count = 1;
+        trig.target_pid = 5000;
+
+        stuttometer::ProviderContext p_ctx{};
+        p_ctx.etw_events_lost = 5;
+        p_ctx.etw_events_lost_delta = 0;
+        auto rep_clean = correlator.correlate({}, trig, qpc_freq, p_ctx);
+
+        p_ctx.etw_events_lost_delta = 2;
+        auto rep_lost = correlator.correlate({}, trig, qpc_freq, p_ctx);
+        STUTTO_ASSERT(rep_clean.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
+        STUTTO_ASSERT(rep_lost.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
+        STUTTO_ASSERT(rep_clean.diagnoses[0].confidence > rep_lost.diagnoses[0].confidence);
+    }
+
+    // 3. B9-core: Audio glitch originating in external PID appends origin caveat
+    {
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+        trig.reason = stuttometer::TriggerReason::AUDIO_BUFFER_UNDERRUN;
+        trig.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+        trig.target_pid = 5000;
+        trig.audio_origin_pid = 8888;
+        trig.glitch_count = 1;
+
+        stuttometer::ProviderContext p_ctx{};
+        auto rep = correlator.correlate({}, trig, qpc_freq, p_ctx);
+        STUTTO_ASSERT(!rep.diagnoses.empty());
+        STUTTO_ASSERT(rep.diagnoses[0].summary.find("Audio engine glitch originated in PID 8888") != std::string::npos);
+    }
+
+    // 4. C7: Pause-ceiling DXGI frames (>= PAUSE_CEILING_US) are excluded from frame_timeline
+    {
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        trig.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+        trig.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+        trig.duration_ms = 25.0;
+        trig.target_pid = 5000;
+
+        stuttometer::EtwEventRecord pause_rec{};
+        pause_rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+        pause_rec.pid = 5000;
+        pause_rec.qpc_timestamp = trig.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+        pause_rec.duration_us = static_cast<uint32_t>(stuttometer::PAUSE_CEILING_US);
+
+        stuttometer::EtwEventRecord normal_rec{};
+        normal_rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+        normal_rec.pid = 5000;
+        normal_rec.qpc_timestamp = trig.trigger_timestamp_qpc;
+        normal_rec.duration_us = 25000;
+
+        stuttometer::ProviderContext p_ctx{};
+        auto rep = correlator.correlate({ pause_rec, normal_rec }, trig, qpc_freq, p_ctx);
+        STUTTO_ASSERT(rep.frame_timeline.size() == 1);
+        STUTTO_ASSERT(std::abs(rep.frame_timeline[0].duration_ms - 25.0) < 0.01);
+    }
+
+    // 5. N1: Zero-duration CSwitch initiation-only candidate is capped at 0.35 confidence
+    {
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        trig.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+        trig.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+        trig.duration_ms = 30.0;
+        trig.target_pid = 5000;
+        trig.target_tid = 5001;
+        trig.cpu_index = 2;
+
+        stuttometer::EtwEventRecord cs{};
+        cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+        cs.qpc_timestamp = trig.trigger_timestamp_qpc;
+        cs.cpu_index = 2;
+        cs.tid = 9999;
+        cs.payload.cswitch.prev_tid = 5001;
+        cs.duration_us = 0;
+
+        stuttometer::ProviderContext p_ctx{};
+        auto rep = correlator.correlate({ cs }, trig, qpc_freq, p_ctx);
+        bool found_cs = false;
+        for (const auto& d : rep.diagnoses) {
+            if (d.hypothesis == "context_switch_interference") {
+                found_cs = true;
+                STUTTO_ASSERT(d.confidence <= 0.350001);
+            }
+        }
+        STUTTO_ASSERT(found_cs);
+    }
+
+    std::cout << "  -> Phase 4 attribution & calibration checks PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Correlation Engine Tests ===\n";
     try {
@@ -2736,6 +2871,7 @@ int main() {
         test_event_context_rule7_unclassified_fallback();
         test_event_context_approved_coverage_scaling();
         test_event_context_probe_tier_ladder();
+        test_phase4_attribution_and_calibration();
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

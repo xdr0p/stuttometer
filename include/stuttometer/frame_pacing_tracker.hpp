@@ -44,7 +44,7 @@ enum class TriggerReason : uint8_t {
     NONE                  = 0,
     STATIC_THRESHOLD      = 1,
     RELATIVE_SPIKE        = 2,
-    STATISTICAL_OUTLIER   = 3,
+    STATISTICAL_OUTLIER   = 3, // Reserved/unused; retained for NDJSON id 3 schema stability
     CADENCE_JUDDER        = 4,
     AUDIO_BUFFER_UNDERRUN = 5,
     DWM_COMPOSITOR_GLITCH = 6

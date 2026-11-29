@@ -43,6 +43,8 @@ void apply_detection_preset(DetectionPreset p, TriggerConfig& trig, GuiConfig& g
             trig.kernel_frame_stall_min_missed_vblanks = 1;
             break;
         case DetectionPreset::CUSTOM:
+            trig.min_report_severity = ReportSeverity::WARNING;
+            break;
         default:
             break;
     }

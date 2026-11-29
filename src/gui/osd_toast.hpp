@@ -65,6 +65,7 @@ private:
     OsdToastData current_data_;
     OsdPosition current_position_{OsdPosition::TOP_RIGHT};
     UINT_PTR timer_id_{0};
+    bool timer_period_raised_{false};
 
     HFONT font_title_{nullptr};
     HFONT font_main_{nullptr};

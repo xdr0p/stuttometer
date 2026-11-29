@@ -433,9 +433,11 @@ static void test_schema_1_5_report_and_event_context() {
 
     // 1. Default-constructed report
     stuttometer::DiagnosticReport default_report;
-    STUTTO_ASSERT(default_report.schema_version == "1.5");
+    STUTTO_ASSERT(default_report.schema_version == "1.6");
     auto j_default = reporter.to_json(default_report, false);
-    STUTTO_ASSERT(j_default["schema_version"] == "1.5");
+    STUTTO_ASSERT(j_default["schema_version"] == "1.6");
+    STUTTO_ASSERT(j_default["statistics"].contains("etw_events_lost_since_last_trigger"));
+    STUTTO_ASSERT(j_default["statistics"].contains("etw_buffers_lost_since_last_trigger"));
     STUTTO_ASSERT(j_default.contains("event_context"));
     STUTTO_ASSERT(j_default["event_context"]["classification"] == "UNCLASSIFIED");
     STUTTO_ASSERT(j_default["event_context"]["confidence"] == 0.0);
@@ -448,7 +450,40 @@ static void test_schema_1_5_report_and_event_context() {
     stuttometer::DiagnosticReport empty_schema_report;
     empty_schema_report.schema_version = "";
     auto j_empty = reporter.to_json(empty_schema_report, false);
-    STUTTO_ASSERT(j_empty["schema_version"] == "1.5");
+    STUTTO_ASSERT(j_empty["schema_version"] == "1.6");
+
+    // 2b. Schema 1.6 additive fields & --redact-addresses
+    {
+        stuttometer::DiagnosticReport audio_rep;
+        audio_rep.trigger.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+        audio_rep.trigger.glitch_count = 3;
+        audio_rep.trigger.audio_origin_pid = 7777;
+        audio_rep.provider_context.etw_events_lost_delta = 4;
+        audio_rep.provider_context.etw_buffers_lost_delta = 1;
+        auto j_audio = reporter.to_json(audio_rep, false);
+        STUTTO_ASSERT(j_audio["trigger"]["audio_origin_pid"] == 7777);
+        STUTTO_ASSERT(j_audio["statistics"]["etw_events_lost_since_last_trigger"] == 4);
+        STUTTO_ASSERT(j_audio["statistics"]["etw_buffers_lost_since_last_trigger"] == 1);
+
+        stuttometer::DiagnosticReport dwm_rep;
+        dwm_rep.trigger.source = stuttometer::TriggerSource::DWM_GLITCH;
+        dwm_rep.trigger.duration_ms = 20.0;
+        dwm_rep.trigger.glitch_count = 4;
+        auto j_dwm = reporter.to_json(dwm_rep, false);
+        STUTTO_ASSERT(j_dwm["trigger"]["glitch_count"] == 4);
+
+        stuttometer::DiagnosticReport addr_rep;
+        stuttometer::Diagnosis diag;
+        stuttometer::EvidenceItem ev;
+        ev.event_type = "DPC";
+        ev.driver_module = "nvlddmkm.sys";
+        ev.routine_address = "0xFFFFF80112345678";
+        diag.evidence.push_back(ev);
+        addr_rep.diagnoses.push_back(diag);
+        stuttometer::JsonReporter addr_redactor(true);
+        auto j_redacted_addr = addr_redactor.to_json(addr_rep, true);
+        STUTTO_ASSERT(j_redacted_addr["diagnoses"][0]["evidence"][0]["routine_address"] == "0x0000000000000000");
+    }
 
     // 3. Populated event_context with GAMEPLAY, STATE_TRANSITION, and LOADING_SCREEN enum values
     stuttometer::DiagnosticReport pop_report;

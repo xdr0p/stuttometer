@@ -1,4 +1,5 @@
 #include "benchmark_view.hpp"
+#include "gui_state.hpp"
 #include "theme.hpp"
 #include "gui_helpers.hpp"
 #include "gui_string_utils.hpp"
@@ -476,7 +477,10 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             wchar_t sub_buf[256];
             if (summary.total_frames == 0) {
                 if (is_capturing) {
-                    if (summary.is_monitor_all) {
+                    if (summary.is_monitor_all && g_is_target_waiting && !g_armed_target_name.empty()) {
+                        std::wstring w_target = utf8_to_wstring(g_armed_target_name);
+                        swprintf_s(sub_buf, L"Waiting for %ls...", w_target.c_str());
+                    } else if (summary.is_monitor_all) {
                         wcscpy_s(sub_buf, L"Session active \u2014 monitoring system-wide");
                     } else {
                         wcscpy_s(sub_buf, L"Session active \u2014 waiting for frames...");

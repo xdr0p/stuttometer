@@ -183,9 +183,6 @@ bool OsdToast::create(HINSTANCE hInst) noexcept {
             return false;
         }
 
-        // Pin timeBeginPeriod(1) strictly AFTER CreateWindowExW succeeds
-        timeBeginPeriod(1);
-
         UINT dpi = GetDpiForWindow(hwnd_);
         recreate_fonts(dpi);
         init_gdi_resources();
@@ -205,7 +202,10 @@ void OsdToast::destroy() noexcept {
             }
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
-            timeEndPeriod(1);
+            if (timer_period_raised_) {
+                timeEndPeriod(1);
+                timer_period_raised_ = false;
+            }
         }
         if (font_title_) { DeleteObject(font_title_); font_title_ = nullptr; }
         if (font_main_)  { DeleteObject(font_main_);  font_main_  = nullptr; }
@@ -262,6 +262,11 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
         display_duration_ms_ = duration_ms > 0 ? duration_ms : 3500;
         auto now = std::chrono::steady_clock::now();
 
+        if (!timer_period_raised_) {
+            timeBeginPeriod(1);
+            timer_period_raised_ = true;
+        }
+
         if (state_ == State::HIDDEN) {
             current_alpha_ = 0;
             // Nit 4 Fix: Reset alpha to 0 before ShowWindow
@@ -299,6 +304,10 @@ void OsdToast::hide() noexcept {
         if (timer_id_) {
             KillTimer(hwnd_, timer_id_);
             timer_id_ = 0;
+        }
+        if (timer_period_raised_) {
+            timeEndPeriod(1);
+            timer_period_raised_ = false;
         }
     } catch (...) {
     }
@@ -353,6 +362,10 @@ void OsdToast::on_timer() noexcept {
                     if (timer_id_) {
                         KillTimer(hwnd_, timer_id_);
                         timer_id_ = 0;
+                    }
+                    if (timer_period_raised_) {
+                        timeEndPeriod(1);
+                        timer_period_raised_ = false;
                     }
                 }
                 break;

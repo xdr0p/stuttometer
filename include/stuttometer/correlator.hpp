@@ -56,6 +56,8 @@ struct ProviderContext {
     bool kernel_memory_active{true};
     uint32_t etw_events_lost{0};
     uint32_t etw_buffers_lost{0};
+    uint32_t etw_events_lost_delta{0};
+    uint32_t etw_buffers_lost_delta{0};
 };
 
 struct ConfidenceFactors {
@@ -219,7 +221,7 @@ struct EventContextInfo {
 }
 
 struct DiagnosticReport {
-    std::string schema_version{"1.5"};
+    std::string schema_version{"1.6"};
     std::string tool_version{TOOL_VERSION};
     std::string timestamp_utc;
     TriggerInfo trigger;

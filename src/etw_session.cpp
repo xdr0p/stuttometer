@@ -11,6 +11,7 @@
 #include "stuttometer/ndjson_writer.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/etw_kernel_opcodes.hpp"
+#include "stuttometer/internal/timebase.hpp"
 #include <tdh.h>
 
 namespace stuttometer {
@@ -87,7 +88,7 @@ SessionStartResult EtwSessionManager::start() {
     }
 
     FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
+    GetSystemTimePreciseAsFileTime(&ft);
     ULARGE_INTEGER uli{};
     uli.LowPart = ft.dwLowDateTime;
     uli.HighPart = ft.dwHighDateTime;
@@ -393,11 +394,22 @@ void EtwSessionManager::stop() {
         }
     } catch (...) {}
 
-    // 2. ABORT Consumers by closing trace handles (Unblocks ProcessTrace instantly) and stopping sessions
-    stop_user_session();
-    stop_kernel_session();
+    // 2. Stop ETW trace sessions first so ProcessTrace drains and exits cleanly
+    auto stop_session_handle = [](std::atomic<TRACEHANDLE>& sess_atomic) noexcept {
+        TRACEHANDLE sess = sess_atomic.exchange(0, std::memory_order_acq_rel);
+        if (sess != 0 && sess != INVALID_PROCESSTRACE_HANDLE) {
+            constexpr size_t PROP_SIZE = sizeof(EVENT_TRACE_PROPERTIES) + (2 * 512 * sizeof(wchar_t));
+            alignas(EVENT_TRACE_PROPERTIES) uint8_t props_buf[PROP_SIZE]{};
+            auto p_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(props_buf);
+            p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
+            p_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+            ControlTraceW(sess, nullptr, p_props, EVENT_TRACE_CONTROL_STOP);
+        }
+    };
+    stop_session_handle(user_session_handle_);
+    stop_session_handle(kernel_session_handle_);
 
-    // 3. Join consumer worker threads safely (exits in <1ms)
+    // 3. Join consumer worker threads (ProcessTrace returns after stop-drain latency)
     try {
         if (user_consumer_thread_.joinable()) {
             user_consumer_thread_.join();
@@ -408,6 +420,16 @@ void EtwSessionManager::stop() {
             kernel_consumer_thread_.join();
         }
     } catch (...) {}
+
+    // 4. Close trace consumer handles strictly after ProcessTrace has returned
+    TRACEHANDLE u_trace = user_trace_handle_.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
+    if (u_trace != 0 && u_trace != INVALID_PROCESSTRACE_HANDLE) {
+        CloseTrace(u_trace);
+    }
+    TRACEHANDLE k_trace = kernel_trace_handle_.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
+    if (k_trace != 0 && k_trace != INVALID_PROCESSTRACE_HANDLE) {
+        CloseTrace(k_trace);
+    }
 }
 
 void EtwSessionManager::flush_buffers() noexcept {
@@ -498,7 +520,7 @@ void EtwSessionManager::active_flush_worker_loop() {
         const uint64_t current_qpc = get_current_qpc();
         if ((current_qpc - last_resync_qpc) >= (3 * qpc_freq_)) {
             FILETIME ft{};
-            GetSystemTimeAsFileTime(&ft);
+            GetSystemTimePreciseAsFileTime(&ft);
             ULARGE_INTEGER uli{};
             uli.LowPart = ft.dwLowDateTime;
             uli.HighPart = ft.dwHighDateTime;
@@ -532,7 +554,7 @@ void EtwSessionManager::user_trace_consumer_loop() {
     std::wstring user_session_name = get_user_session_name();
     EVENT_TRACE_LOGFILEW log_file{};
     log_file.LoggerName = user_session_name.data();
-    log_file.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    log_file.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     log_file.EventRecordCallback = &EtwSessionManager::on_event_record;
     log_file.Context = this;
 
@@ -566,7 +588,7 @@ void EtwSessionManager::kernel_trace_consumer_loop() {
 
     EVENT_TRACE_LOGFILEW log_file{};
     log_file.LoggerName = const_cast<LPWSTR>(KERNEL_SESSION_NAME);
-    log_file.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    log_file.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     log_file.EventRecordCallback = &EtwSessionManager::on_event_record;
     log_file.Context = this;
 
@@ -602,7 +624,23 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
     auto* mgr = reinterpret_cast<EtwSessionManager*>(p_event->UserContext);
     if (!mgr || !mgr->running_.load(std::memory_order_acquire)) return;
 
-    const uint64_t timestamp = static_cast<uint64_t>(p_event->EventHeader.TimeStamp.QuadPart);
+    uint64_t timestamp = static_cast<uint64_t>(p_event->EventHeader.TimeStamp.QuadPart);
+    if (timestamp >= MIN_VALID_FILETIME) {
+        // Defensive guard: RAW_TIMESTAMP was requested, but a FILETIME header arrived
+        // (e.g. foreign session clock config or OS fallback). Normalize once into QPC
+        // so all downstream tables, FlightRecorder, and TriggerEngine share one domain.
+        uint64_t sync_utc = 0, sync_qpc = 0;
+        mgr->read_sync_time(sync_utc, sync_qpc);
+        const uint64_t norm = filetime_to_qpc(timestamp, sync_utc, sync_qpc, mgr->qpc_freq_);
+        if (norm > 0) {
+            timestamp = norm;
+        }
+        static std::atomic<bool> filetime_fallback_logged{false};
+        bool expected = false;
+        if (filetime_fallback_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+            std::cerr << "[ETW] Warning: EventHeader.TimeStamp arrived in FILETIME domain despite RAW_TIMESTAMP; normalizing to QPC at ingestion.\n";
+        }
+    }
     const uint32_t pid = p_event->EventHeader.ProcessId;
     const uint32_t tid = p_event->EventHeader.ThreadId;
     const uint8_t cpu = static_cast<uint8_t>(p_event->BufferContext.ProcessorNumber);
@@ -617,6 +655,7 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
     rec.tid = tid;
     rec.cpu_index = cpu;
     rec.event_id = event_id;
+    rec.opcode = opcode;
 
     const GUID& prov_guid = p_event->EventHeader.ProviderId;
     if (IsEqualGUID(prov_guid, DXGI_PROVIDER_GUID)) {

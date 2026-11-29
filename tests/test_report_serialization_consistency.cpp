@@ -338,9 +338,9 @@ static void test_schema_1_5_report_and_event_context_serialization() {
     stuttometer::JsonReporter reporter;
     stuttometer::DiagnosticReport default_report;
 
-    // 1. Default-constructed report must serialize with schema_version 1.5
+    // 1. Default-constructed report must serialize with schema_version 1.6
     auto root_default = reporter.to_json(default_report, false);
-    STUTTO_ASSERT(root_default["schema_version"] == "1.5");
+    STUTTO_ASSERT(root_default["schema_version"] == "1.6");
     STUTTO_ASSERT(root_default.contains("event_context"));
     STUTTO_ASSERT(root_default["event_context"]["classification"] == "UNCLASSIFIED");
     STUTTO_ASSERT(root_default["event_context"]["confidence"] == 0.0);
@@ -369,7 +369,7 @@ static void test_schema_1_5_report_and_event_context_serialization() {
     populated_report.event_context.stutter_evidence_dominant = false;
 
     auto root_pop = reporter.to_json(populated_report, false);
-    STUTTO_ASSERT(root_pop["schema_version"] == "1.5");
+    STUTTO_ASSERT(root_pop["schema_version"] == "1.6");
     STUTTO_ASSERT(root_pop["event_context"]["classification"] == "LOADING_SCREEN");
     STUTTO_ASSERT(root_pop["event_context"]["confidence"] == 0.85);
     STUTTO_ASSERT(root_pop["event_context"]["policy_applied"] == false);

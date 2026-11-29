@@ -69,12 +69,13 @@ struct TriggerInfo {
     uint8_t  _pad1{0};                  // offset 55, size 1 (alignment padding, must be zero)
     uint16_t judder_alternations{0};    // offset 56, size 2
     uint16_t judder_max_swing_q100{0};  // offset 58, size 2 (ratio * 100)
-    uint32_t _pad2{0};                  // offset 60, size 4 (tail padding)
+    uint32_t audio_origin_pid{0};       // offset 60, size 4 (originating PID for AUDIO_GLITCH triggers)
 };
 
 static_assert(sizeof(TriggerInfo) == 64, "TriggerInfo must be exactly 64 bytes");
 static_assert(offsetof(TriggerInfo, judder_alternations) == 56);
 static_assert(offsetof(TriggerInfo, judder_max_swing_q100) == 58);
+static_assert(offsetof(TriggerInfo, audio_origin_pid) == 60);
 static_assert(std::is_trivially_copyable_v<TriggerInfo>, "TriggerInfo must be trivially copyable");
 
 struct TriggerConfig {
@@ -168,6 +169,7 @@ public:
     uint64_t filtered_stall_ms() const noexcept {
         return filtered_stall_us_.load(std::memory_order_relaxed) / 1000;
     }
+    // Total filtered events dropped across producer saturation/contention and reader torn/lapped reads.
     uint64_t filtered_events_dropped() const noexcept {
         return filtered_events_.dropped_filtered();
     }
@@ -175,9 +177,23 @@ public:
         return filtered_events_.pop(out);
     }
     [[nodiscard]] double vblank_interval_ms() const noexcept {
-        return (config_.vblank_interval_ms > 0.0) 
-            ? config_.vblank_interval_ms 
+        const double ov = vblank_override_ms_.load(std::memory_order_acquire);
+        if (ov > 0.0) return ov;
+        return (config_.vblank_interval_ms > 0.0)
+            ? config_.vblank_interval_ms
             : config_.present_threshold_ms;
+    }
+    [[nodiscard]] double present_threshold_ms() const noexcept {
+        const double ov = present_threshold_override_ms_.load(std::memory_order_acquire);
+        return (ov > 0.0) ? ov : config_.present_threshold_ms;
+    }
+    void update_display_timing(double vblank_ms, double present_threshold_ms_if_auto = 0.0) noexcept {
+        if (vblank_ms > 0.0) {
+            vblank_override_ms_.store(vblank_ms, std::memory_order_release);
+        }
+        if (present_threshold_ms_if_auto > 0.0) {
+            present_threshold_override_ms_.store(present_threshold_ms_if_auto, std::memory_order_release);
+        }
     }
     bool enable_relative_spike() const noexcept { return config_.enable_relative_spike; }
     bool enable_kernel_frame_stall() const noexcept { return config_.enable_kernel_frame_stall; }
@@ -272,7 +288,8 @@ private:
         double baseline_fps = 0.0,
         double spike_ratio = 0.0,
         uint16_t judder_alternations = 0,
-        uint16_t judder_max_swing_q100 = 0
+        uint16_t judder_max_swing_q100 = 0,
+        uint32_t audio_origin_pid = 0
     ) noexcept {
         TriggerInfo info{};
         info.source = src;
@@ -288,6 +305,7 @@ private:
         info.cpu_index = cpu_index;
         info.judder_alternations = judder_alternations;
         info.judder_max_swing_q100 = judder_max_swing_q100;
+        info.audio_origin_pid = audio_origin_pid;
         return info;
     }
 
@@ -323,7 +341,8 @@ private:
         double baseline_fps = 0.0,
         double spike_ratio = 0.0,
         uint16_t judder_alternations = 0,
-        uint16_t judder_max_swing_q100 = 0
+        uint16_t judder_max_swing_q100 = 0,
+        uint32_t audio_origin_pid = 0
     ) noexcept;
 
     void record_filtered_event(
@@ -383,10 +402,14 @@ private:
     // 0 = no thread pauses; otherwise only the thread whose my_gen matches pause_only_generation_for_test_ pauses
     std::atomic<uint64_t> pause_only_generation_for_test_{0};
 
-    // Time Domain Separation Invariant:
-    // - post_target_qpc_, frozen_timestamp_qpc_, and cooldown_target_qpc_ operate in the real-time
-    //   wall-clock QPC domain (from get_current_qpc()), allowing poll_state() transitions and deadlines
-    //   to function deterministically against live consumer polling.
+    // Time Domain Separation & Claim Atomicity Invariant:
+    // - claimed_timestamp_qpc_, post_target_qpc_, effective_post_window_qpc_, active_source_, and
+    //   report_consumed_ are initialized inside Phase 1 under writer_lock_ immediately after the
+    //   ARMED -> CLAIMED CAS and generation increment, eliminating any unguarded post-claim window
+    //   and ensuring the CLAIMED watchdog has a valid claimed_timestamp_qpc_ from the start.
+    // - claimed_timestamp_qpc_, post_target_qpc_, frozen_timestamp_qpc_, and cooldown_target_qpc_
+    //   operate in the real-time wall-clock QPC domain (from get_current_qpc()), allowing poll_state()
+    //   transitions and deadlines to function deterministically against live consumer polling.
     // - active_trigger_.trigger_timestamp_qpc operates in the ETW/event QPC domain (from EventHeader.TimeStamp),
     //   ensuring snapshot windowing (out_from_qpc, out_to_qpc) and report timestamps preserve the trigger's
     //   original telemetry time base.
@@ -401,6 +424,8 @@ private:
     FixedInFlightTable<RollingFrameStats, 256> pacing_table_;
 
     std::atomic<ReportSeverity> min_report_severity_{ReportSeverity::ALL};
+    std::atomic<double> vblank_override_ms_{0.0};
+    std::atomic<double> present_threshold_override_ms_{0.0};
     std::atomic<uint64_t> filtered_reports_{0};
     std::atomic<uint64_t> filtered_stall_us_{0};
     FilteredEventRing filtered_events_;

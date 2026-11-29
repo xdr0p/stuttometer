@@ -5,6 +5,7 @@
 #include <stuttometer/json_reporter.hpp>
 #include <stuttometer/session_bundle.hpp>
 #include <stuttometer/gui_config.hpp>
+#include <stuttometer/internal/id_remapper.hpp>
 #include "gui_controller.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 
@@ -107,8 +108,9 @@ void copy_selected_report_json(HWND hwnd) {
         json = reporter.to_json_string(*selected_reports[0], redact, 2);
     } else {
         nlohmann::json arr = nlohmann::json::array();
+        IdRemapper remapper;
         for (const DiagnosticReport* report : selected_reports) {
-            arr.push_back(reporter.to_json(*report, redact));
+            arr.push_back(reporter.to_json(*report, redact, redact ? &remapper : nullptr));
         }
         json = arr.dump(2);
     }

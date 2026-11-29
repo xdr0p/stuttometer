@@ -137,11 +137,11 @@ constexpr std::array<HypothesisTagEntry, 15> kHypothesisTagTable = {{
     return ev;
 }
 
-// D5 Coverage-loss policy: etw_events_lost and etw_buffers_lost are cumulative
-// session totals. Any nonzero loss drops software_coverage to 0.0 (halving confidence via
-// 0.5 + 0.5 * coverage). Per-trigger loss delta is deferred if shadow data shows starvation.
+// Per-trigger loss policy: software_coverage() evaluates etw_events_lost_delta and
+// etw_buffers_lost_delta (loss since the preceding report), so a single early hiccup
+// does not permanently halve confidence for the rest of the session.
 [[nodiscard]] inline double software_coverage(const ProviderContext& ctx) noexcept {
-    if (ctx.etw_events_lost > 0 || ctx.etw_buffers_lost > 0) {
+    if (ctx.etw_events_lost_delta > 0 || ctx.etw_buffers_lost_delta > 0) {
         return 0.0;
     }
     int active = 0;
@@ -426,6 +426,8 @@ DiagnosticReport CorrelationEngine::correlate(
         bool     detected{false};
         uint32_t core{0};       // uint32_t ensures numeric streaming into std::stringstream
         uint32_t cap_seconds{0};
+        double   worst_offset_ms{0.0};
+        EtwEventRecord worst_record{};
     } thermal;
 
     std::array<uint64_t, 256> core_cswitch_preempt_us{};
@@ -454,7 +456,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::DWM_GLITCH:
                 ++report.event_counts.dwm_glitch;
-                if (rec.duration_us > 0) {
+                if (rec.duration_us > 0 && !(rec.flags & EventFlags::DWM_GLITCH_DEDUPLICATED)) {
                     dwm_candidates.push_back({ rec, offset_ms });
                 }
                 break;
@@ -527,9 +529,13 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::THERMAL_THROTTLE:
                 ++report.event_counts.thermal_throttle;
-                thermal.detected = true;
-                thermal.core = rec.cpu_index;
-                thermal.cap_seconds = static_cast<uint32_t>(rec.auxiliary_data);
+                if (!thermal.detected || rec.auxiliary_data > thermal.cap_seconds) {
+                    thermal.detected = true;
+                    thermal.core = rec.cpu_index;
+                    thermal.cap_seconds = static_cast<uint32_t>(rec.auxiliary_data);
+                    thermal.worst_offset_ms = offset_ms;
+                    thermal.worst_record = rec;
+                }
                 break;
             case EventCategory::ANTIMALWARE_SCAN:
                 ++report.event_counts.antimalware_scan;
@@ -664,7 +670,10 @@ DiagnosticReport CorrelationEngine::correlate(
         const double duration_severity = detail::severity_linear(preempt_ms, detail::severity::CSWITCH_SCALE_MS);
         const double temporal_proximity = detail::proximity_decay(worst.offset_ms, detail::severity::proximity::CSWITCH_WINDOW_MS);
         const double core_match = detail::core_affinity(worst.record.cpu_index, trigger.cpu_index, (trigger.target_tid != 0 ? 0.5 : 0.4));
-        const double confidence = detail::confidence_weighted(trigger.target_tid != 0 ? 0.40 : 0.35, 0.0, 1.0, 0.30, duration_severity, 0.10, temporal_proximity, 0.05, core_match);
+        double confidence = detail::confidence_weighted(trigger.target_tid != 0 ? 0.40 : 0.35, 0.0, 1.0, 0.30, duration_severity, 0.10, temporal_proximity, 0.05, core_match);
+        if (worst.record.duration_us == 0) {
+            confidence = std::min(confidence, detail::severity::CSWITCH_INITIATION_CAP);
+        }
 
         Diagnosis diag;
         diag.hypothesis = "context_switch_interference";
@@ -911,18 +920,26 @@ DiagnosticReport CorrelationEngine::correlate(
 
     // 8. Thermal Throttle Hypothesis
     if (thermal.detected) {
-        const double cap_severity = detail::severity_linear(static_cast<double>(thermal.cap_seconds), detail::severity::THERMAL_THROTTLE_SCALE_MS);
-        const double confidence = detail::confidence_weighted(0.40, 0.40, 0.80, 0.35, cap_severity);
+        const double cap_severity = detail::severity_linear(static_cast<double>(thermal.cap_seconds), detail::severity::THERMAL_THROTTLE_SCALE_S);
+        const double temporal_proximity = detail::proximity_decay(thermal.worst_offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
+        const double confidence = detail::confidence_weighted(0.30, 0.30, 0.80, 0.25, cap_severity, 0.20, temporal_proximity);
         Diagnosis diag;
         diag.hypothesis = "thermal_throttle";
         diag.confidence = confidence;
-        diag.factors = { cap_severity, 0.0, 1.0 };
+        diag.factors = { cap_severity, 0.0, temporal_proximity };
 
         std::stringstream ss;
         ss << "CPU core " << thermal.core << " was firmware-throttled for "
            << thermal.cap_seconds << " seconds during the capture window. "
            << "Thermal or power budget constraints reduced processor speed, causing increased frame times.";
         diag.summary = ss.str();
+
+        auto ev = base_evidence(thermal.worst_record, thermal.worst_offset_ms, "THERMAL_THROTTLE");
+        ev.driver_module = "ntoskrnl.exe";
+        ev.routine_address = "0x0000000000000000";
+        ev.extra_info = "Core " + std::to_string(thermal.core) + " throttled for " + std::to_string(thermal.cap_seconds) + "s";
+        diag.evidence.push_back(std::move(ev));
+
         hypotheses.push_back(std::move(diag));
     }
 
@@ -1254,6 +1271,15 @@ DiagnosticReport CorrelationEngine::correlate(
         hypotheses[i].rank = static_cast<uint32_t>(i + 1);
     }
 
+    if (trigger.source == TriggerSource::AUDIO_GLITCH &&
+        trigger.audio_origin_pid != 0 &&
+        trigger.audio_origin_pid != trigger.target_pid &&
+        !hypotheses.empty()) {
+        hypotheses[0].summary += " Audio engine glitch originated in PID "
+            + std::to_string(trigger.audio_origin_pid)
+            + " (audio service); attribution to the target process is correlational, not causal.";
+    }
+
     report.diagnoses = std::move(hypotheses);
 
     // 18. Frame Timeline Population
@@ -1267,6 +1293,7 @@ DiagnosticReport CorrelationEngine::correlate(
             if (static_cast<EventCategory>(rec.category) == EventCategory::DXGI &&
                 rec.pid == trigger.target_pid &&
                 rec.duration_us > 0 &&
+                rec.duration_us < PAUSE_CEILING_US &&
                 !(rec.flags & EventFlags::DXGI_DUPLICATE_PRESENT_PATH)) {
                 present_stops.push_back(rec);
             }
@@ -1278,7 +1305,8 @@ DiagnosticReport CorrelationEngine::correlate(
             for (const auto& rec : snapshot) {
                 if (static_cast<EventCategory>(rec.category) == EventCategory::DXGKRNL_MMIOFLIP &&
                     rec.pid == trigger.target_pid &&
-                    rec.duration_us > 0) {
+                    rec.duration_us > 0 &&
+                    rec.duration_us < PAUSE_CEILING_US) {
                     present_stops.push_back(rec);
                 }
             }

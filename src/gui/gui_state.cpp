@@ -1,7 +1,6 @@
 #include "gui_state.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
-#include "stuttometer/privilege_utils.hpp"
 
 #include <shlobj.h>
 #include <fstream>
@@ -66,7 +65,7 @@ uint32_t g_session_audio_count = 0;
 std::wstring g_metrics_text = L"Time: 00:00  |  Stutters: 0  |  Audio: 0";
 
 std::deque<std::wstring> g_engine_logs;
-static std::mutex g_engine_logs_mutex;
+std::mutex g_engine_logs_mutex;
 
 void append_engine_log(std::wstring log_msg) {
     std::lock_guard<std::mutex> lock(g_engine_logs_mutex);

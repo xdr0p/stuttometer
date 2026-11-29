@@ -13,7 +13,7 @@ This document defines standing invariants and operational constraints for automa
   - `RollingFrameStats`: Exactly 384 bytes (6 cache lines, `alignas(64)`).
   - `FlightRecorder::Slot`: Exactly 64 bytes (`alignas(64)`).
   - `EtwEventRecord`: Exactly 56 bytes.
-- **Core headers must NEVER include `<windows.h>`.** Keep platform abstractions and Win32 isolated strictly to implementation (`.cpp`) files or dedicated platform utilities.
+- **Core headers must NEVER include `<windows.h>`**, except `include/stuttometer/etw_session.hpp` (ETW platform boundary, grandfathered for `PEVENT_RECORD` handler signatures). Keep all other platform abstractions and Win32 isolated strictly to implementation (`.cpp`) files or dedicated platform utilities.
 
 ---
 
@@ -46,8 +46,8 @@ This document defines standing invariants and operational constraints for automa
   - `suppressed_transitions` counts loading-screen and state-transition triggers suppressed by transition salience policy (excluded from stutter/minor/hypothesis/tag counts).
   - `total_triggers = stutters_detected + minor_stutters` provides backward-compatible continuity with pre-1.3 benchmark totals.
 - **Shared Constants:** Do not add constants to `constants.hpp` unless they are shared across multiple subsystems. Subsystem-specific constants belong in internal headers or tuning namespaces.
-- **Redaction is serialization-only:** In-memory `DiagnosticReport` instances always carry real PIDs/TIDs and process names. `JsonReporter` deterministically remaps numeric PIDs/TIDs (via `IdRemapper`) and scrubs file paths and usernames at serialization time, preserving driver module names, game process names, and `routine_address` for offline replayability.
-- **NDJSON v2 lossless payload:** `EtwEventRecord::payload` (`payload_u64`) must round-trip losslessly through NDJSON v2 (`"p"`), and `NdjsonWriter` emits `meta` clock/timebase lines (`qpc_freq`, `sync_utc`, `sync_qpc`) at stream start, rotation, and resync.
+- **Redaction is serialization-only:** In-memory `DiagnosticReport` instances always carry real PIDs/TIDs and process names. `JsonReporter` deterministically remaps numeric PIDs/TIDs (via `IdRemapper`) and scrubs file paths and usernames at serialization time, preserving driver module names, game process names, and `routine_address` for offline replayability (opt-in `--redact-addresses` zeroes `routine_address` in JSON). Console summaries (`print_console_summary(..., redact=true)`) additionally mask driver module names and `routine_address` for screen-sharing safety.
+- **NDJSON v3 lossless payload:** `EtwEventRecord::payload` (`payload_u64`) must round-trip losslessly through NDJSON v3 (`"p"`), `op` carries `EventDescriptor.Opcode`, and `NdjsonWriter` emits `meta` clock/timebase lines (`"time_domain":"qpc"`, `qpc_freq`, `sync_utc`, `sync_qpc`) at stream start, rotation, and resync.
 
 ---
 

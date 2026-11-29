@@ -91,7 +91,7 @@ struct GuiConfig {
     double spike_multiplier{2.0};
     double min_spike_delta_ms{4.0};
     bool enable_judder_detection{true};
-    double judder_swing_ratio{0.35};
+    double judder_swing_ratio{0.50};
     uint8_t judder_min_alternations{5};
     bool enable_transition_salience{false};
 

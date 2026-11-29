@@ -305,6 +305,7 @@ def main():
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake build and tests (e.g. for testing version replacement)")
     parser.add_argument("--skip-push", action="store_true", help="Skip git commit, tag, push, and GitHub release publication")
     parser.add_argument("--allow-stray-versions", action="store_true", help="Allow release even if stray old version literals are found")
+    parser.add_argument("--allow-downgrade", action="store_true", help="Allow target version <= current version")
 
     args = parser.parse_args()
 
@@ -320,6 +321,11 @@ def main():
 
     if not re.match(r'^\d+\.\d+\.\d+$', target_ver):
         raise ValueError(f"Version must follow semantic versioning X.Y.Z (got: {target_ver})")
+
+    cur_tuple = tuple(int(p) for p in current_ver.split("."))
+    tgt_tuple = tuple(int(p) for p in target_ver.split("."))
+    if tgt_tuple <= cur_tuple and not args.allow_downgrade:
+        parser.error(f"Target version v{target_ver} is not greater than current v{current_ver} (pass --allow-downgrade to override)")
 
     print(f"[INFO] Target version: v{target_ver} ({'DRY-RUN' if args.dry_run else 'APPLYING'})")
 

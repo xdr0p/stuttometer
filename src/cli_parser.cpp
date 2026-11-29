@@ -41,6 +41,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     uint32_t max_reports = 0;
     std::string provider_tier = "standard";
     bool redact = false;
+    bool redact_addresses = false;
     bool verbose = false;
     bool quiet = false;
     bool print_version = false;
@@ -190,7 +191,9 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     app.add_option("-c,--config", config_path, "Load settings from a JSON config file (CLI options override file values)")
        ->check(CLI::ExistingFile)
        ->group("General");
-    app.add_flag("-r,--redact", redact, "Redact process names, file paths, and user identifiers")
+    app.add_flag("-r,--redact", redact, "Redact paths, usernames, and IDs (console also masks driver/address; JSON preserves them for replay unless --redact-addresses is set)")
+       ->group("General");
+    app.add_flag("--redact-addresses", redact_addresses, "Zero out kernel routine addresses in JSON reports (opt-in; reduces offline replayability)")
        ->group("General");
     auto* opt_verbose = app.add_flag("-v,--verbose", verbose, "Print detailed event stream metrics to console")
        ->group("General");
@@ -678,6 +681,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     out_config.max_reports = max_reports;
     out_config.provider_tier = provider_tier;
     out_config.redact = redact;
+    out_config.redact_addresses = redact_addresses;
     out_config.verbose = verbose;
     out_config.quiet = quiet;
     out_config.print_version = print_version;
@@ -734,6 +738,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         eff["auto_save_mode"] = out_config.auto_save_mode;
         eff["max_reports"] = out_config.max_reports;
         eff["provider_tier"] = out_config.provider_tier;
+        eff["redact_addresses"] = out_config.redact_addresses;
         eff["min_report_severity"] = report_severity_to_string(out_config.min_report_severity);
         eff["osd_min_severity"] = report_severity_to_string(out_config.osd_min_severity);
         eff["dpc_threshold_us"] = out_config.dpc_threshold_us;

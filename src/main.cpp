@@ -171,10 +171,14 @@ int main(int argc, char** argv) {
         if (dump_events_path == "-") {
             ndjson_writer = stuttometer::NdjsonWriter::create_for_stream(stdout);
         } else {
+            const size_t ndjson_ring_cap = (provider_tier == "full")
+                ? stuttometer::NdjsonWriter::FULL_TIER_RING_CAPACITY
+                : stuttometer::NdjsonWriter::DEFAULT_RING_CAPACITY;
             ndjson_writer = stuttometer::NdjsonWriter::create_for_file(
                 dump_events_path,
                 dump_max_mb * 1024 * 1024,
-                dump_max_files
+                dump_max_files,
+                ndjson_ring_cap
             );
             if (!ndjson_writer) {
                 std::cerr << "error: [STUTTOMETER] Failed to create NDJSON output file: " << dump_events_path << "\n";
@@ -314,7 +318,7 @@ int main(int argc, char** argv) {
     stuttometer::CorrelatorThresholds thresholds = stuttometer::session_helpers::make_correlator_thresholds(config);
 
     stuttometer::CorrelationEngine correlator(driver_resolver, thresholds);
-    stuttometer::JsonReporter reporter;
+    stuttometer::JsonReporter reporter(config.redact_addresses);
 
     stuttometer::SessionBundleWriter bundle_writer;
     if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
@@ -360,8 +364,17 @@ int main(int argc, char** argv) {
         callbacks.get_active_pid = [](void* ud) -> uint32_t {
             return static_cast<stuttometer::TriggerEngine*>(ud)->active_target_pid();
         };
-        callbacks.on_attach_success = [](uint32_t pid, std::string_view name, void*) {
+        static std::atomic<bool> s_cli_present_manual{false};
+        s_cli_present_manual.store(config.present_threshold_manual, std::memory_order_release);
+        callbacks.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
             (*g_info_stream) << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
+            stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(pid);
+            if (disp.query_succeeded && disp.vblank_interval_ms > 0.0 && ud) {
+                auto* eng = static_cast<stuttometer::TriggerEngine*>(ud);
+                eng->update_display_timing(
+                    disp.vblank_interval_ms,
+                    !s_cli_present_manual.load(std::memory_order_acquire) ? disp.vblank_interval_ms : 0.0);
+            }
         };
         callbacks.on_detach_success = [](uint32_t, std::string_view name, void*) {
             (*g_info_stream) << "info: [STUTTOMETER] Target process '" << name << "' closed. Waiting for restart...\n";
@@ -371,6 +384,9 @@ int main(int argc, char** argv) {
 
     std::vector<stuttometer::EtwEventRecord> snapshot_buffer;
     snapshot_buffer.reserve(4096);
+    uint32_t last_report_events_lost = 0;
+    uint32_t last_report_buffers_lost = 0;
+    auto last_refresh_query_tp = std::chrono::steady_clock::now();
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
         const uint64_t current_qpc = stuttometer::get_current_qpc();
@@ -379,6 +395,21 @@ int main(int argc, char** argv) {
         uint64_t to_qpc = 0;
 
         ++loop_counter;
+
+        // Periodic ~10s display refresh re-query when a target is attached (catches monitor drags)
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp - last_refresh_query_tp >= std::chrono::seconds(10)) {
+            last_refresh_query_tp = now_tp;
+            const uint32_t active_pid = trigger_engine.active_target_pid();
+            if (active_pid != 0) {
+                stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(active_pid);
+                if (disp.query_succeeded && disp.vblank_interval_ms > 0.0) {
+                    trigger_engine.update_display_timing(
+                        disp.vblank_interval_ms,
+                        !config.present_threshold_manual ? disp.vblank_interval_ms : 0.0);
+                }
+            }
+        }
 
         if (verbose && loop_counter % stuttometer::gui_constants::VERBOSE_LOG_INTERVAL_LOOPS == 0) {
             info << "[VERBOSE] Head: " << flight_recorder.current_head() 
@@ -406,6 +437,14 @@ int main(int argc, char** argv) {
                 stuttometer::session_helpers::capture_trigger_snapshot(session_mgr, flight_recorder, from_qpc, to_qpc, snapshot_buffer, drops);
 
                 stuttometer::ProviderContext p_ctx = stuttometer::session_helpers::build_provider_context(session_mgr, etw_config);
+                p_ctx.etw_events_lost_delta = (p_ctx.etw_events_lost >= last_report_events_lost)
+                    ? (p_ctx.etw_events_lost - last_report_events_lost)
+                    : p_ctx.etw_events_lost;
+                p_ctx.etw_buffers_lost_delta = (p_ctx.etw_buffers_lost >= last_report_buffers_lost)
+                    ? (p_ctx.etw_buffers_lost - last_report_buffers_lost)
+                    : p_ctx.etw_buffers_lost;
+                last_report_events_lost = p_ctx.etw_events_lost;
+                last_report_buffers_lost = p_ctx.etw_buffers_lost;
 
                 uint64_t unpaired_evicts = session_mgr.unpaired_evictions();
                 uint64_t ins_failures = session_mgr.insertion_failures();
@@ -417,8 +456,8 @@ int main(int argc, char** argv) {
                 stuttometer::CorrelateOptions correlate_opts{
                     .window_pre_ms = window_pre_ms,
                     .window_post_ms = effective_post_ms,
-                    .present_threshold_ms = present_threshold_ms,
-                    .hardware_vblank_ms = trig_config.vblank_interval_ms,
+                    .present_threshold_ms = trigger_engine.present_threshold_ms(),
+                    .hardware_vblank_ms = trigger_engine.vblank_interval_ms(),
                     .provider_tier = provider_tier,
                     .redact = redact,
                     .judder_swing_ratio = judder_swing_ratio,
@@ -475,7 +514,11 @@ int main(int argc, char** argv) {
         stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer);
         ndjson_writer->stop();
         info << "info: [STUTTOMETER] NDJSON writer: " << ndjson_writer->written_records()
-             << " written, " << ndjson_writer->dropped_records() << " dropped.\n";
+             << " written, " << ndjson_writer->dropped_records() << " dropped";
+        if (ndjson_writer->io_errors() > 0) {
+            info << ", " << ndjson_writer->io_errors() << " I/O error(s)";
+        }
+        info << ".\n";
     }
     info << "info: [STUTTOMETER] Done. Total reports generated: " << report_count << "\n";
 

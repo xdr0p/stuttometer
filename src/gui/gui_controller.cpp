@@ -181,6 +181,7 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
     };
     cb.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
         auto* self = static_cast<GuiController*>(ud);
+        self->refresh_display_timing_for_pid(pid);
         std::string log_msg = "[WATCHER] Attached to " + std::string(name) + " (PID " + std::to_string(pid) + ")";
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
             auto* p_msg = new std::string(std::move(log_msg));
@@ -276,6 +277,29 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
         watcher_.stop();
     } else if (should_start_watcher) {
         watcher_.start(process_name, make_watcher_callbacks(), /* exact_match_only= */ true);
+    } else if (pid != 0) {
+        refresh_display_timing_for_pid(pid);
+    }
+}
+
+void GuiController::refresh_display_timing_for_pid(uint32_t pid) noexcept {
+    if (pid == 0) return;
+    const DisplayRefreshInfo disp = query_display_refresh_info(pid);
+    if (!disp.query_succeeded || disp.vblank_interval_ms <= 0.0) return;
+
+    const bool auto_thresh = !present_threshold_manual_.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+    if (active_trigger_engine_) {
+        active_trigger_engine_->update_display_timing(
+            disp.vblank_interval_ms,
+            auto_thresh ? disp.vblank_interval_ms : 0.0);
+    }
+    if (auto_thresh && session_benchmark_) {
+        session_benchmark_->set_pacing_context(
+            active_pacing_profile_,
+            disp.vblank_interval_ms,
+            active_spike_multiplier_,
+            active_min_spike_delta_ms_);
     }
 }
 
@@ -338,8 +362,12 @@ void GuiController::session_worker_loop(GuiConfig config) {
             }
         }
         TriggerEngine* engine_ptr = trigger_engine.get();
+        present_threshold_manual_.store(config.present_threshold_manual, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+            active_pacing_profile_ = config.pacing_profile;
+            active_spike_multiplier_ = config.spike_multiplier;
+            active_min_spike_delta_ms_ = config.min_spike_delta_ms;
             active_trigger_engine_ = std::move(trigger_engine);
         }
 
@@ -420,12 +448,31 @@ void GuiController::session_worker_loop(GuiConfig config) {
     uint32_t loop_counter = 0;
     std::vector<EtwEventRecord> snapshot_buffer;
     snapshot_buffer.reserve(4096);
+    uint32_t last_report_events_lost = 0;
+    uint32_t last_report_buffers_lost = 0;
+    auto last_refresh_query_tp = std::chrono::steady_clock::now();
 
     while (!stop_worker_requested_.load(std::memory_order_relaxed)) {
         const uint64_t current_qpc = get_current_qpc();
         TriggerInfo trigger_info;
         uint64_t from_qpc = 0;
         uint64_t to_qpc = 0;
+
+        // Periodic ~10s display refresh re-query when a target is attached (catches monitor drags)
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp - last_refresh_query_tp >= std::chrono::seconds(10)) {
+            last_refresh_query_tp = now_tp;
+            uint32_t attached_pid = 0;
+            {
+                std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+                if (active_trigger_engine_) {
+                    attached_pid = active_trigger_engine_->active_target_pid();
+                }
+            }
+            if (attached_pid != 0) {
+                refresh_display_timing_for_pid(attached_pid);
+            }
+        }
 
         // Live metrics update (every ~200ms)
         if (++loop_counter % gui_constants::METRICS_UPDATE_INTERVAL_LOOPS == 0 && hwnd_ && IsWindow(hwnd_)) {
@@ -489,6 +536,14 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 session_helpers::capture_trigger_snapshot(*session_mgr, flight_recorder, from_qpc, to_qpc, snapshot_buffer, drops);
 
                 ProviderContext p_ctx = session_helpers::build_provider_context(*session_mgr, etw_config);
+                p_ctx.etw_events_lost_delta = (p_ctx.etw_events_lost >= last_report_events_lost)
+                    ? (p_ctx.etw_events_lost - last_report_events_lost)
+                    : p_ctx.etw_events_lost;
+                p_ctx.etw_buffers_lost_delta = (p_ctx.etw_buffers_lost >= last_report_buffers_lost)
+                    ? (p_ctx.etw_buffers_lost - last_report_buffers_lost)
+                    : p_ctx.etw_buffers_lost;
+                last_report_events_lost = p_ctx.etw_events_lost;
+                last_report_buffers_lost = p_ctx.etw_buffers_lost;
 
                 uint64_t unpaired_evicts = session_mgr->unpaired_evictions();
                 uint64_t ins_failures = session_mgr->insertion_failures();
@@ -497,11 +552,21 @@ void GuiController::session_worker_loop(GuiConfig config) {
                     ? qpc_delta_to_ms(to_qpc - trigger_info.trigger_timestamp_qpc, qpc_freq)
                     : config.window_post_ms;
 
+                double live_present_thresh = trig_config.present_threshold_ms;
+                double live_vblank_ms = trig_config.vblank_interval_ms;
+                {
+                    std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+                    if (active_trigger_engine_) {
+                        live_present_thresh = active_trigger_engine_->present_threshold_ms();
+                        live_vblank_ms = active_trigger_engine_->vblank_interval_ms();
+                    }
+                }
+
                 CorrelateOptions correlate_opts{
                     .window_pre_ms = config.window_pre_ms,
                     .window_post_ms = effective_post_ms,
-                    .present_threshold_ms = trig_config.present_threshold_ms,
-                    .hardware_vblank_ms = trig_config.vblank_interval_ms,
+                    .present_threshold_ms = live_present_thresh,
+                    .hardware_vblank_ms = live_vblank_ms,
                     .provider_tier = config.provider_tier,
                     .redact = config.redact,
                     .judder_swing_ratio = config.judder_swing_ratio,

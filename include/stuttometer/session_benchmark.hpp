@@ -95,9 +95,8 @@ struct BenchmarkSummary {
     double   worst_judder_span_ms{0.0};
     bool redacted{false};
 
-    // is_monitor_all: true when no target process is configured. In the current GUI,
-    // this is equivalent to (target_pid == 0) because waiting-by-name mode is CLI-only.
-    // Revisit if GUI waiting mode is added in the future.
+    // is_monitor_all: true when no target PID is currently attached (target_pid == 0),
+    // which covers both true Monitor-All mode and waiting-by-name mode before target launch.
     bool is_monitor_all{false};
     PacingProfile pacing_profile{PacingProfile::AUTO_ADAPTIVE};
     double rolling_baseline_ms{0.0};

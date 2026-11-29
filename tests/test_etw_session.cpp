@@ -4,6 +4,7 @@
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/ndjson_writer.hpp"
+#include "stuttometer/internal/timebase.hpp"
 #include <unordered_set>
 #include <vector>
 #include <filesystem>
@@ -1139,12 +1140,14 @@ static void test_etw_session_ndjson_streaming() {
     STUTTO_ASSERT(lines.size() == 5);
 
     // Line 0: initial meta line emitted when wired to EtwSessionManager
-    STUTTO_ASSERT(lines[0].find("\"v\":2") != std::string::npos);
+    STUTTO_ASSERT(lines[0].find("\"v\":3") != std::string::npos);
     STUTTO_ASSERT(lines[0].find("\"type\":\"meta\"") != std::string::npos);
+    STUTTO_ASSERT(lines[0].find("\"time_domain\":\"qpc\"") != std::string::npos);
     STUTTO_ASSERT(lines[0].find("\"qpc_freq\":") != std::string::npos);
 
     // Check Audio Glitch line
-    STUTTO_ASSERT(lines[1].find("\"v\":2") != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"v\":3") != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"op\":") != std::string::npos);
     STUTTO_ASSERT(lines[1].find("\"cat\":\"AUDIO\"") != std::string::npos);
     STUTTO_ASSERT(lines[1].find("\"flags\":" + std::to_string(EventFlags::AUDIO_BUFFER_UNDERRUN)) != std::string::npos);
     STUTTO_ASSERT(lines[1].find("\"aux\":7") != std::string::npos); // glitch_count = 7
@@ -1738,12 +1741,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.5, qpc_freq); // exactly 2500 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(2.499, qpc_freq); // 2499 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7b. Floor boundary (360 Hz -> clamped to 2000 us)
@@ -1751,12 +1754,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq); // exactly 2000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.78);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.78, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(1.999, qpc_freq); // 1999 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.78);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.78, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7c. Ceiling boundary (60 Hz -> clamped to 3000 us)
@@ -1764,12 +1767,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(3.0, qpc_freq); // exactly 3000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 16.67);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 16.67, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(2.999, qpc_freq); // 2999 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 16.67);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 16.67, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7d. Ceiling boundary (144 Hz -> clamped to 3000 us)
@@ -1777,12 +1780,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(3.0, qpc_freq); // exactly 3000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 6.94);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 6.94, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(2.999, qpc_freq); // 2999 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 6.94);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 6.94, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7e. Interior boundary (240 Hz -> 2085 us)
@@ -1790,12 +1793,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.085, qpc_freq); // exactly 2085 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 4.17);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 4.17, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(2.084, qpc_freq); // 2084 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 4.17);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 4.17, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7f. Defensive fallback boundary (0.0 ms -> fallback to 2000 us)
@@ -1803,12 +1806,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq); // exactly 2000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(1.999, qpc_freq); // 1999 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7g. Default parameter fallback boundary (omitted vblank_interval_ms argument)
@@ -1816,12 +1819,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq); // exactly 2000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(1.999, qpc_freq); // 1999 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7h. Negative vblank input guard (e.g. -5.0 ms -> defensive fallback to 2000 us)
@@ -1829,12 +1832,12 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq); // exactly 2000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, -5.0);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, -5.0, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
 
         const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(1.999, qpc_freq); // 1999 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, -5.0);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, -5.0, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
     // 7i. Domain scenario: Uncapped 120 FPS (8.333 ms = 8333 us) on 60 Hz display (16.67 ms vblank)
@@ -1843,7 +1846,7 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(8.333, qpc_freq);
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 16.67);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 16.67, 56, 43);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
     }
     // 7j. Domain scenario: MPO driver artifact (~1.7 ms) on 360 Hz display (2.78 ms vblank)
@@ -1852,7 +1855,7 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(1.7, qpc_freq); // 1700 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.78);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.78, 56, 43);
         STUTTO_ASSERT(res.is_duplicate_present_path);
     }
     // 7k. Domain scenario: MPO driver artifact (~1.7 ms) on 500 Hz display (2.0 ms vblank)
@@ -1861,8 +1864,32 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
         const uint64_t t1 = 1000000;
         const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(1.7, qpc_freq); // 1700 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.0);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 2.0, 56, 43);
         STUTTO_ASSERT(res.is_duplicate_present_path);
+    }
+    // 7l. Cross-path Stop-ID evidence matrix (A3):
+    //     Same-path high-FPS (43->43 @ 1.5 ms = 667 FPS) and unknown IDs (0->0 @ 1.5 ms) must NOT be flagged.
+    //     Cross-path (43->56 @ 1.5 ms) MUST be flagged; cross-path above threshold (43->56 @ 10 ms) must NOT.
+    {
+        const uint64_t t1 = 1000000;
+        const uint64_t t_fast = t1 + stuttometer::ms_to_qpc_delta(1.5, qpc_freq);
+        const uint64_t t_slow = t1 + stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+
+        auto res_same = stuttometer::calculate_effective_present_duration(
+            t_fast, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0, 43, 43);
+        STUTTO_ASSERT(!res_same.is_duplicate_present_path);
+
+        auto res_cross_fast = stuttometer::calculate_effective_present_duration(
+            t_fast, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0, 56, 43);
+        STUTTO_ASSERT(res_cross_fast.is_duplicate_present_path);
+
+        auto res_cross_slow = stuttometer::calculate_effective_present_duration(
+            t_slow, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0, 56, 43);
+        STUTTO_ASSERT(!res_cross_slow.is_duplicate_present_path);
+
+        auto res_unknown = stuttometer::calculate_effective_present_duration(
+            t_fast, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 5.0, 0, 0);
+        STUTTO_ASSERT(!res_unknown.is_duplicate_present_path);
     }
 
     // 8. End-to-End Caller Path: synthesize 42/43 + 55/56 through EtwSessionManager
@@ -2181,18 +2208,16 @@ static void test_dpc_cross_domain_timestamp_translation() {
     mgr.set_running_for_test(false);
 
     uint64_t drops = 0;
-    auto snap = recorder.snapshot(ev_ft - 100, ev_ft + 100, &drops);
+    auto snap = recorder.snapshot(event_qpc - 100, event_qpc + 100, &drops);
     STUTTO_ASSERT(snap.size() == 1);
 
     const auto& rec = snap[0];
     STUTTO_ASSERT(rec.category == static_cast<uint16_t>(EventCategory::DPC));
 
-    // CRITICAL: rec.qpc_timestamp MUST remain in the FILETIME domain (== ctx.timestamp),
-    // not be overwritten with event_qpc. All other events in the flight recorder
-    // (DXGI, CSWITCH, DISK) carry FILETIME timestamps, and FlightRecorder::snapshot
-    // compares them against the trigger window in the same domain. Translating this
-    // field to QPC would silently exclude every DPC from every snapshot.
-    STUTTO_ASSERT(rec.qpc_timestamp == ev_ft);
+    // Phase 1 single-domain invariant: on_event_record normalizes any FILETIME header
+    // timestamp into QPC at ingestion so FlightRecorder, TriggerEngine, and tables
+    // all operate in one QPC domain.
+    STUTTO_ASSERT(rec.qpc_timestamp == event_qpc);
 
     // Duration is accurately translated across time domains
     STUTTO_ASSERT(rec.duration_us == expected_dur_us);
@@ -2254,10 +2279,10 @@ static void test_dpc_pre_sync_underflow_guard() {
     mgr.set_running_for_test(false);
 
     uint64_t drops = 0;
-    auto snap = recorder.snapshot(ev_ft - 100, ev_ft + 100, &drops);
+    auto snap = recorder.snapshot(event_qpc - 100, event_qpc + 100, &drops);
     STUTTO_ASSERT(snap.size() == 1);
     STUTTO_ASSERT(snap[0].duration_us == expected_dur_us);
-    STUTTO_ASSERT(snap[0].qpc_timestamp == ev_ft);
+    STUTTO_ASSERT(snap[0].qpc_timestamp == event_qpc);
 
     std::cout << "  -> Pre-sync DPC underflow guard PASSED.\n";
 }
@@ -2308,21 +2333,22 @@ static void test_page_fault_all_domain_translations() {
         EtwSessionManager::on_event_record(&ev);
     };
 
-    // --- Sub-case 1: Domain 1 (FILETIME header + FILETIME payload) ---
+    // --- Sub-case 1: Domain 4 after ingestion normalization (FILETIME header -> QPC + FILETIME payload) ---
     // Delta = 50,000 100ns ticks = 5,000 us = 5 ms
     const uint64_t d1_init_ft = sync_utc + 10000ULL;
     const uint64_t d1_end_ft  = d1_init_ft + 50000ULL;
+    const uint64_t d1_end_qpc = filetime_to_qpc(d1_end_ft, sync_utc, sync_qpc, qpc_freq);
     emit_fault_event(d1_end_ft, static_cast<int64_t>(d1_init_ft));
 
     uint64_t drops = 0;
-    auto snap1 = recorder.snapshot(d1_end_ft - 10, d1_end_ft + 10, &drops);
+    auto snap1 = recorder.snapshot(d1_end_qpc - 10, d1_end_qpc + 10, &drops);
     STUTTO_ASSERT(snap1.size() == 1);
     STUTTO_ASSERT(snap1[0].category == static_cast<uint16_t>(EventCategory::PAGE_FAULT));
-    STUTTO_ASSERT(snap1[0].qpc_timestamp == d1_end_ft);
+    STUTTO_ASSERT(snap1[0].qpc_timestamp == d1_end_qpc);
     STUTTO_ASSERT(snap1[0].duration_us == 5000);
     STUTTO_ASSERT(snap1[0].auxiliary_data == 8192);
 
-    // --- Sub-case 2: Domain 2 (FILETIME header + QPC payload via sync translation) ---
+    // --- Sub-case 2: Domain 3 after ingestion normalization (FILETIME header -> QPC + QPC payload) ---
     // Event is 70,000 FT ticks (7 ms) after sync. Expected fault duration = 400 us.
     const uint64_t d2_delta_ft = 70000ULL;
     const uint64_t d2_end_ft = sync_utc + d2_delta_ft;
@@ -2333,28 +2359,30 @@ static void test_page_fault_all_domain_translations() {
     const uint64_t d2_init_qpc = d2_event_qpc - d2_dur_ticks;
     emit_fault_event(d2_end_ft, static_cast<int64_t>(d2_init_qpc));
 
-    auto snap2 = recorder.snapshot(d2_end_ft - 10, d2_end_ft + 10, &drops);
+    auto snap2 = recorder.snapshot(d2_event_qpc - 10, d2_event_qpc + 10, &drops);
     STUTTO_ASSERT(snap2.size() == 1);
     STUTTO_ASSERT(snap2[0].category == static_cast<uint16_t>(EventCategory::PAGE_FAULT));
-    STUTTO_ASSERT(snap2[0].qpc_timestamp == d2_end_ft);
+    STUTTO_ASSERT(snap2[0].qpc_timestamp == d2_event_qpc);
     const uint64_t expected_d2_dur = static_cast<uint64_t>(qpc_delta_to_us(d2_dur_ticks, qpc_freq));
     STUTTO_ASSERT(snap2[0].duration_us == expected_d2_dur);
 
-    // --- Sub-case 3: Timestamp Inversion Protection (end < start -> 0) in FILETIME domain ---
+    // --- Sub-case 3: Timestamp Inversion Protection (end < start -> 0) ---
     const uint64_t d3_init_ft = sync_utc + 120000ULL;
     const uint64_t d3_end_ft  = sync_utc + 90000ULL; // Inverted: initial_time > event_ts
+    const uint64_t d3_end_qpc = filetime_to_qpc(d3_end_ft, sync_utc, sync_qpc, qpc_freq);
     emit_fault_event(d3_end_ft, static_cast<int64_t>(d3_init_ft));
 
-    auto snap3 = recorder.snapshot(d3_end_ft - 10, d3_end_ft + 10, &drops);
+    auto snap3 = recorder.snapshot(d3_end_qpc - 10, d3_end_qpc + 10, &drops);
     STUTTO_ASSERT(snap3.size() == 1);
     STUTTO_ASSERT(snap3[0].duration_us == 0);
 
-    // --- Sub-case 4: Duration Cap Protection (> 10s ceiling -> 0) in FILETIME domain ---
+    // --- Sub-case 4: Duration Cap Protection (> 10s ceiling -> 0) ---
     const uint64_t d4_init_ft = sync_utc + 100000ULL;
     const uint64_t d4_end_ft  = d4_init_ft + 105000000ULL; // 10.5 seconds in 100ns ticks
+    const uint64_t d4_end_qpc = filetime_to_qpc(d4_end_ft, sync_utc, sync_qpc, qpc_freq);
     emit_fault_event(d4_end_ft, static_cast<int64_t>(d4_init_ft));
 
-    auto snap4 = recorder.snapshot(d4_end_ft - 10, d4_end_ft + 10, &drops);
+    auto snap4 = recorder.snapshot(d4_end_qpc - 10, d4_end_qpc + 10, &drops);
     STUTTO_ASSERT(snap4.size() == 1);
     STUTTO_ASSERT(snap4[0].duration_us == 0);
 
@@ -2410,6 +2438,65 @@ static void test_page_fault_all_domain_translations() {
     std::cout << "  -> Multi-domain PageFault_HardFault translations PASSED.\n";
 }
 
+static void test_hardfault_qpc_header_filetime_payload() {
+    std::cout << "[TEST] Validating PageFault_HardFault Domain 4 (QPC header + FILETIME payload)...\n";
+
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig cfg;
+    cfg.enable_kernel_pagefault = true;
+
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    constexpr uint64_t sync_utc = 134358865120687882ULL;
+    const uint64_t sync_qpc = 339191978391ULL;
+    mgr.update_sync_time_for_test(sync_utc, sync_qpc);
+
+    // Fault started 2.0 ms after sync (in FILETIME) and completed 3.5 ms after sync (in QPC):
+    // expected duration = 1,500 us.
+    constexpr uint64_t FILETIME_TICKS_PER_SEC = 10000000ULL;
+    const uint64_t init_ft = sync_utc + 20000ULL; // +2.0 ms
+    const uint64_t end_delta_qpc = (35000ULL * qpc_freq) / FILETIME_TICKS_PER_SEC; // +3.5 ms
+    const uint64_t end_qpc = sync_qpc + end_delta_qpc;
+
+    #pragma pack(push, 1)
+    struct HardFaultPayload {
+        int64_t  initial_time;
+        uint64_t read_offset;
+        uint64_t virtual_address;
+        uint64_t file_object;
+        uint32_t t_thread_id;
+        uint32_t byte_count;
+    } pf{};
+    #pragma pack(pop)
+    pf.initial_time = static_cast<int64_t>(init_ft);
+    pf.file_object = 0xFFFF918ED4ECA520ULL;
+    pf.byte_count = 65536;
+
+    EVENT_RECORD ev{};
+    ev.UserContext = &mgr;
+    ev.EventHeader.ProviderId = PAGE_FAULT_GUID;
+    ev.EventHeader.EventDescriptor.Opcode = 32; // KERNEL_OPCODE_HARDFAULT
+    ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(end_qpc);
+    ev.UserData = &pf;
+    ev.UserDataLength = sizeof(pf);
+
+    EtwSessionManager::on_event_record(&ev);
+    mgr.set_running_for_test(false);
+
+    uint64_t drops = 0;
+    auto snap = recorder.snapshot(end_qpc - 10, end_qpc + 10, &drops);
+    STUTTO_ASSERT(snap.size() == 1);
+    STUTTO_ASSERT(snap[0].category == static_cast<uint16_t>(EventCategory::PAGE_FAULT));
+    STUTTO_ASSERT(snap[0].qpc_timestamp == end_qpc);
+    STUTTO_ASSERT(snap[0].duration_us == 1500);
+
+    std::cout << "  -> Domain 4 PageFault_HardFault (QPC header + FT payload -> 1500us) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -2448,6 +2535,7 @@ int main() {
         test_dpc_cross_domain_timestamp_translation();
         test_dpc_pre_sync_underflow_guard();
         test_page_fault_all_domain_translations();
+        test_hardfault_qpc_header_filetime_payload();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

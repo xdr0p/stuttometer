@@ -42,6 +42,7 @@ struct CliConfig {
     uint32_t max_reports{0};
     std::string provider_tier{"standard"};
     bool redact{false};
+    bool redact_addresses{false};
     bool verbose{false};
     bool quiet{false};
     bool print_version{false};

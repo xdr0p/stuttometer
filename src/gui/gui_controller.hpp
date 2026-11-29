@@ -128,6 +128,7 @@ public:
 private:
     void session_worker_loop(GuiConfig config);
     void finish_session_idle(bool stop_watcher = false) noexcept;
+    void refresh_display_timing_for_pid(uint32_t pid) noexcept;
 
     HWND hwnd_{nullptr};
     std::atomic<GuiSessionState> state_{GuiSessionState::IDLE};
@@ -146,6 +147,10 @@ private:
     std::shared_ptr<SessionBenchmark> session_benchmark_;
     std::unique_ptr<TriggerEngine> active_trigger_engine_;
     std::mutex trigger_engine_mutex_;
+    std::atomic<bool> present_threshold_manual_{false};
+    PacingProfile active_pacing_profile_{PacingProfile::AUTO_ADAPTIVE};
+    double active_spike_multiplier_{2.0};
+    double active_min_spike_delta_ms_{4.0};
 };
 
 } // namespace stuttometer::gui

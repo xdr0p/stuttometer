@@ -23,7 +23,11 @@ inline void cpu_pause() noexcept {
 #endif
 }
 
-// Lock-free, zero-allocation, pre-allocated open-addressing table with spin-wait & eviction
+// Lock-free, zero-allocation, pre-allocated open-addressing table with spin-wait & eviction.
+// Concurrency note (Seqlock over POD): slots store trivially-copyable Value payloads guarded by
+// odd/even sequence numbers and explicit acquire/release fences. While non-atomic struct reads
+// under a seqlock are formally flagged by ThreadSanitizer (TSan) under the C++ memory model, the
+// fence discipline + post-read sequence validation guarantees torn-read rejection on x64/ARM64.
 template <typename Value, size_t Capacity = 2048>
 class FixedInFlightTable {
     static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of 2");

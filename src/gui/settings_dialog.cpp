@@ -1826,7 +1826,12 @@ void ShowSettingsDialog(HWND hParent) {
         hParent, NULL, hInstance, NULL
     );
 
-    if (!hSettingsDlg) return;
+    if (!hSettingsDlg) {
+        if (!RegisterHotKey(hParent, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
+            append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
+        }
+        return;
+    }
     g_h_settings_dlg = hSettingsDlg;
 
     const auto quit_code = run_modal_message_loop(hSettingsDlg, hParent);

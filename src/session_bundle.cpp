@@ -11,6 +11,11 @@
 #include <iomanip>
 #include <sstream>
 #include <system_error>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace stuttometer {
 
@@ -79,7 +84,12 @@ SessionBundleWriter::~SessionBundleWriter() {
 }
 
 std::filesystem::path SessionBundleWriter::make_session_filename(const std::filesystem::path& dir) {
-    const std::string name = "stutto_session_" + format_utc_filename_stamp() + ".jsonl";
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    const std::string name = "stutto_session_" + format_utc_filename_stamp() + "_" + std::to_string(pid) + ".jsonl";
     return dir / name;
 }
 
@@ -267,6 +277,7 @@ nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, I
         {"ts_qpc", rec.qpc_timestamp},
         {"cat", cat_sv},
         {"id", rec.event_id},
+        {"op", rec.opcode},
         {"pid", pid},
         {"tid", tid},
         {"cpu", rec.cpu_index},

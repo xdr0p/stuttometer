@@ -51,7 +51,8 @@ static void test_ndjson_line_schema() {
 
     auto j = nlohmann::json::parse(line);
     STUTTO_ASSERT(j["v"] == stuttometer::NDJSON_LINE_SCHEMA_VERSION);
-    STUTTO_ASSERT(j["v"] == 2);
+    STUTTO_ASSERT(j["v"] == 3);
+    STUTTO_ASSERT(j.contains("op"));
     STUTTO_ASSERT(j["ts_qpc"] == 9876543210ULL);
     STUTTO_ASSERT(j["cat"] == "DXGI");
     STUTTO_ASSERT(j["id"] == 43);
@@ -443,7 +444,7 @@ static void test_ndjson_trigger_filtered_category() {
     in.close();
 
     auto j = nlohmann::json::parse(line);
-    STUTTO_ASSERT(j["v"] == 2);
+    STUTTO_ASSERT(j["v"] == 3);
     STUTTO_ASSERT(j["cat"] == "TRIGGER_FILTERED");
     STUTTO_ASSERT(j["id"] == static_cast<int>(stuttometer::TriggerReason::RELATIVE_SPIKE));
     STUTTO_ASSERT(j["flags"] == static_cast<int>(stuttometer::TriggerSource::DXGI_PRESENT_STUTTER));
@@ -505,8 +506,9 @@ static void test_v2_payload_variants_and_meta_rotation() {
     std::string first_line;
     STUTTO_ASSERT(std::getline(in, first_line));
     auto meta = nlohmann::json::parse(first_line);
-    STUTTO_ASSERT(meta["v"] == 2);
+    STUTTO_ASSERT(meta["v"] == 3);
     STUTTO_ASSERT(meta["type"] == "meta");
+    STUTTO_ASSERT(meta["time_domain"] == "qpc");
     STUTTO_ASSERT(meta["qpc_freq"] == 10000000ULL);
     STUTTO_ASSERT(meta["sync_utc"] == 133000000000000000ULL);
     STUTTO_ASSERT(meta["sync_qpc"] == 500000000ULL);

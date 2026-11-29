@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stuttometer/correlator.hpp"
+#include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/id_remapper.hpp"
 
 #include <string>
@@ -9,38 +10,7 @@
 #include <cctype>
 #include <algorithm>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace stuttometer {
-
-inline std::string get_current_username() {
-#ifdef _WIN32
-    static const std::string cached_user = []() -> std::string {
-        wchar_t buf[256]{};
-        DWORD size = 256;
-        if (GetUserNameW(buf, &size) && size > 1) {
-            int needed = WideCharToMultiByte(CP_UTF8, 0, buf, size - 1, nullptr, 0, nullptr, nullptr);
-            if (needed > 0) {
-                std::string u(needed, 0);
-                WideCharToMultiByte(CP_UTF8, 0, buf, size - 1, u.data(), needed, nullptr, nullptr);
-                return u;
-            }
-        }
-        return {};
-    }();
-    return cached_user;
-#else
-    return {};
-#endif
-}
 
 inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
     if (text.empty()) return {};
@@ -179,28 +149,12 @@ inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
 
 inline std::string redact_id_in_text(std::string_view text, uint32_t id) {
     if (id == 0 || text.empty()) return std::string(text);
-    const std::string id_str = std::to_string(id);
-    std::string result;
-    result.reserve(text.size());
-
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t match_pos = text.find(id_str, pos);
-        if (match_pos == std::string_view::npos) {
-            result.append(text.substr(pos));
-            break;
+    return replace_marker_adjacent_ids(text, [id](uint32_t val) -> std::optional<std::string> {
+        if (val == id) {
+            return std::string("REDACTED");
         }
-
-        if (is_id_boundary_match(text, match_pos, id_str.size())) {
-            result.append(text.substr(pos, match_pos - pos));
-            result.append("REDACTED");
-            pos = match_pos + id_str.size();
-        } else {
-            result.append(text.substr(pos, (match_pos + 1) - pos));
-            pos = match_pos + 1;
-        }
-    }
-    return result;
+        return std::nullopt;
+    });
 }
 
 inline std::string get_redacted_module_name(std::string_view module_name, bool redact) {

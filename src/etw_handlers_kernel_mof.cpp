@@ -21,8 +21,20 @@ namespace {
     // On x64 with ClientContext=1, ctx.timestamp is a full 64-bit QPC value, so
     // zero-extending the truncated field produces a garbage delta and silently
     // yields duration_us = 0 after the cap check. Modern Win10/11 (19041+) emits the
-    // 16-byte form. Reject payloads < 16 bytes rather than misparsing them.
-    if (!ev->UserData || ev->UserDataLength < 16) return false;
+    // 16-byte form. Reject payloads < 16 bytes rather than misparsing them, and log once.
+    if (!ev->UserData || ev->UserDataLength < 16) {
+        if (ev->UserDataLength > 0 && ev->UserDataLength < 16) {
+            static std::atomic<bool> short_dpc_logged{false};
+            bool expected = false;
+            if (short_dpc_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+                std::cerr << "[ETW] Warning: DPC/ISR event opcode="
+                          << static_cast<unsigned>(ev->EventHeader.EventDescriptor.Opcode)
+                          << " UserDataLength=" << ev->UserDataLength
+                          << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
+            }
+        }
+        return false;
+    }
     const auto* raw = static_cast<const uint8_t*>(ev->UserData);
     std::memcpy(&out_initial_time, raw, sizeof(uint64_t));
     std::memcpy(&out_routine, raw + 8, sizeof(uint64_t));
@@ -61,22 +73,20 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
             rec.auxiliary_data = routine;
 
             if (ctx.timestamp >= MIN_VALID_FILETIME) {
-                // NT Kernel Logger emits EventHeader.TimeStamp in FILETIME (100ns since 1601)
-                // regardless of Wnode.ClientContext=1, while the MOF payload's InitialTime is
-                // QPC ticks. Translate ctx.timestamp into the QPC domain via the periodic sync
-                // pair before subtracting.
+                // Fallback for synthetic FILETIME-domain test inputs or pre-normalization
+                // records: translate ctx.timestamp into QPC via the periodic sync pair before
+                // subtracting the QPC-domain InitialTime payload.
                 uint64_t sync_utc = 0, sync_qpc = 0;
                 read_sync_time(sync_utc, sync_qpc);
                 const uint64_t event_qpc = filetime_to_qpc(ctx.timestamp, sync_utc, sync_qpc, qpc_freq_);
                 if (event_qpc > 0) {
-                    // rec.qpc_timestamp stays as ctx.timestamp (FILETIME domain, matching all other events)
                     rec.duration_us = clamped_qpc_delta_us(
                         event_qpc, initial_time, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
                 } else {
                     rec.duration_us = 0;
                 }
             } else {
-                // Synthetic / direct QPC timestamp (unit tests or custom providers)
+                // Production path (RAW_TIMESTAMP + QPC normalization) and direct-QPC tests
                 rec.duration_us = clamped_qpc_delta_us(
                     ctx.timestamp, initial_time, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
             }
@@ -262,12 +272,19 @@ void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRec
                 } else {
                     rec.duration_us = 0;
                 }
+            } else if (!ctx_is_ft && init_is_ft) {
+                // Domain 4 (Production RAW_TIMESTAMP path): Header timestamp is QPC, while
+                // PageFault_HardFault.InitialTime is wmi:DateTime (FILETIME). Convert payload
+                // FILETIME into QPC via the precise sync pair before subtracting.
+                uint64_t sync_utc = 0, sync_qpc = 0;
+                read_sync_time(sync_utc, sync_qpc);
+                const uint64_t init_qpc = filetime_to_qpc(initial_time_ft, sync_utc, sync_qpc, qpc_freq_);
+                rec.duration_us = (init_qpc > 0)
+                    ? clamped_qpc_delta_us(ctx.timestamp, init_qpc, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US)
+                    : 0;
             } else {
                 // Domain 3: Both timestamps are in QPC domain (synthetic unit test traces,
                 // ClientContext=1 user providers, or custom mock feeds).
-                // Note: The theoretical 4th combination (!ctx_is_ft && init_is_ft: QPC header with
-                // FILETIME payload) also lands here; clamped_qpc_delta_us safely sees end < start
-                // and fails closed by returning 0.
                 rec.duration_us = clamped_qpc_delta_us(
                     ctx.timestamp, initial_time_ft, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
             }

@@ -172,6 +172,8 @@ struct LastPresentEntry {
     uint64_t last_present_qpc{0};
     uint32_t pid{0};
     uint32_t tid{0};
+    uint16_t last_stop_event_id{0};
+    uint8_t  _pad[6]{};
 };
 
 struct LastFlipEntry {
@@ -189,7 +191,7 @@ static_assert(sizeof(ThreadSwitchOut) == 16, "ThreadSwitchOut must be 16 bytes")
 static_assert(std::is_trivially_copyable_v<ThreadSwitchOut>, "ThreadSwitchOut must be trivially copyable");
 static_assert(sizeof(TidPidEntry) == 16, "TidPidEntry must be 16 bytes");
 static_assert(std::is_trivially_copyable_v<TidPidEntry>, "TidPidEntry must be trivially copyable");
-static_assert(sizeof(LastPresentEntry) == 16, "LastPresentEntry must be 16 bytes");
+static_assert(sizeof(LastPresentEntry) == 24, "LastPresentEntry must be 24 bytes");
 static_assert(std::is_trivially_copyable_v<LastPresentEntry>, "LastPresentEntry must be trivially copyable");
 static_assert(sizeof(LastFlipEntry) == 16, "LastFlipEntry must be 16 bytes");
 static_assert(std::is_trivially_copyable_v<LastFlipEntry>, "LastFlipEntry must be trivially copyable");
@@ -197,7 +199,7 @@ static_assert(std::is_trivially_copyable_v<LastFlipEntry>, "LastFlipEntry must b
 struct PresentDeltaResult {
     uint64_t effective_dur_us{0};
     bool is_baseline_reset{false};
-    bool is_duplicate_present_path{false}; // True when frametime_us is below dynamic threshold (clamped [2ms, 3ms] vblank fraction): duplicate present path artifact
+    bool is_duplicate_present_path{false}; // True when frametime_us < dynamic threshold AND cross-path Stop IDs (43<->56) observed: duplicate present path artifact
 };
 
 static inline PresentDeltaResult calculate_effective_present_duration(
@@ -206,7 +208,9 @@ static inline PresentDeltaResult calculate_effective_present_duration(
     uint64_t present_start_qpc,
     uint64_t qpc_freq,
     uint64_t max_pause_ceiling_us = PAUSE_CEILING_US,
-    double vblank_interval_ms = 0.0
+    double vblank_interval_ms = 0.0,
+    uint16_t current_stop_event_id = 0,
+    uint16_t previous_stop_event_id = 0
 ) noexcept {
     PresentDeltaResult result{};
     uint64_t api_dur_us = 0;
@@ -243,11 +247,13 @@ static inline PresentDeltaResult calculate_effective_present_duration(
     result.effective_dur_us = (frametime_us > api_dur_us) ? frametime_us : api_dur_us;
     result.is_baseline_reset = false;
 
-    // Temporal deduplication: an inter-frame delta below the dynamic vblank-derived threshold
+    // Evidence-based deduplication: an inter-frame delta below the dynamic vblank-derived threshold
     // (clamped to [DUPLICATE_PRESENT_PATH_FLOOR_US, DUPLICATE_PRESENT_PATH_CEILING_US]) on the same
-    // swapchain indicates a duplicate present path artifact — e.g. a DX12 title emitting both
-    // standard DXGI (42/43) and MPO (55/56) Stop events for the same rendered frame. The event is recorded
-    // faithfully in the flight recorder and NDJSON stream (data fidelity); only pacing baseline ingestion is skipped.
+    // swapchain AND across different Stop event IDs (43 <-> 56) indicates a duplicate present path
+    // artifact — e.g. a DX12 title emitting both standard DXGI (42/43) and MPO (55/56) Stop events
+    // for the same rendered frame. Same-path high-FPS frames (e.g. 43->43 above 333-500 FPS) are
+    // never flagged. The event is recorded faithfully in the flight recorder and NDJSON stream
+    // (data fidelity); only pacing baseline ingestion is skipped.
     uint64_t dup_max_us;
     if (vblank_interval_ms > 0.0) {
         const uint64_t vblank_us = static_cast<uint64_t>(vblank_interval_ms * 1000.0);
@@ -264,7 +270,12 @@ static inline PresentDeltaResult calculate_effective_present_duration(
         dup_max_us = DUPLICATE_PRESENT_PATH_DEFAULT_US;
     }
 
-    if (frametime_us > 0 && frametime_us < dup_max_us) {
+    const bool both_known_stops =
+        (current_stop_event_id == 43 || current_stop_event_id == 56) &&
+        (previous_stop_event_id == 43 || previous_stop_event_id == 56);
+    const bool cross_path = both_known_stops && (current_stop_event_id != previous_stop_event_id);
+
+    if (frametime_us > 0 && frametime_us < dup_max_us && cross_path) {
         result.is_duplicate_present_path = true;
     }
 

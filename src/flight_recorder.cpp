@@ -6,6 +6,10 @@
 
 namespace stuttometer {
 
+// Concurrency note (Seqlock over POD): FlightRecorder::Slot stores trivially-copyable EtwEventRecord
+// payloads guarded by odd/even sequence numbers and explicit acquire/release fences. Non-atomic
+// memcpy/copy under a seqlock can trigger ThreadSanitizer (TSan) reports under the formal C++
+// memory model, but the fence ordering and seq1 == seq2 re-check prevent torn reads in practice.
 FlightRecorder::FlightRecorder(size_t capacity, uint64_t qpc_freq)
     : capacity_([capacity]() {
           size_t cap = 1;

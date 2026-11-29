@@ -134,11 +134,16 @@ static void update_inspector(int selected_index) {
         std::wostringstream oss;
         oss << L"\r\n  No stutter event selected.\r\n\r\n";
         oss << L"  Select an entry from the list above to inspect root-cause analysis, confidence factors, and supporting evidence timeline.\r\n";
-        if (!g_engine_logs.empty()) {
+        std::deque<std::wstring> logs_copy;
+        {
+            std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
+            logs_copy = g_engine_logs;
+        }
+        if (!logs_copy.empty()) {
             oss << L"\r\n  ------------------------------------------------------------------------------\r\n";
             oss << L"   ENGINE LOGS & DIAGNOSTIC MESSAGES:\r\n";
             oss << L"  ------------------------------------------------------------------------------\r\n";
-            for (const auto& log : g_engine_logs) {
+            for (const auto& log : logs_copy) {
                 oss << L"   " << log << L"\r\n";
             }
         }
@@ -450,7 +455,12 @@ static void handle_new_report(
 
 static void update_clear_button_state() {
     bool is_idle = (g_current_session_state == GuiSessionState::IDLE);
-    bool has_data = g_has_received_data || !g_stutters.empty() || !g_engine_logs.empty();
+    bool has_logs = false;
+    {
+        std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
+        has_logs = !g_engine_logs.empty();
+    }
+    bool has_data = g_has_received_data || !g_stutters.empty() || has_logs;
     EnableWindow(g_h_btn_clear, (is_idle && has_data) ? TRUE : FALSE);
     BOOL has_stutters = !g_stutters.empty() ? TRUE : FALSE;
     if (g_h_btn_export) EnableWindow(g_h_btn_export, has_stutters);
@@ -461,7 +471,10 @@ static void update_clear_button_state() {
 static void clear_stutter_history() {
     ListView_DeleteAllItems(g_h_list_stutters);
     g_stutters.clear();
-    g_engine_logs.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
+        g_engine_logs.clear();
+    }
     g_has_received_data = false;
     g_selected_stutter_index = -1;
     g_next_stutter_id = 1;
@@ -1874,7 +1887,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
             g_controller.reset();
             g_stutters.clear();
-            g_engine_logs.clear();
+            {
+                std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
+                g_engine_logs.clear();
+            }
 
             PostQuitMessage(0);
             return 0;
