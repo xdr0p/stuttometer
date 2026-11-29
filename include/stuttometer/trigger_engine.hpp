@@ -169,7 +169,6 @@ public:
     uint64_t filtered_stall_ms() const noexcept {
         return filtered_stall_us_.load(std::memory_order_relaxed) / 1000;
     }
-    // Total filtered events dropped across producer saturation/contention and reader torn/lapped reads.
     uint64_t filtered_events_dropped() const noexcept {
         return filtered_events_.dropped_filtered();
     }
