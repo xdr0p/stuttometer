@@ -150,7 +150,7 @@ Stuttometer includes a standalone native Win32 GUI built on Common Controls v6 w
 - **Process Picker:** Discovers running graphical games and applications via `EnumWindows`.
 - **Global Hotkey:** `Ctrl+F11` toggles background trace capture on and off on demand during active gameplay.
 - **Stutter Event List & Diagnostic Inspector:** Chronological list of detected stutters with severity, duration, trigger reason, and top hypothesis; the inspector shows full evidence timeline and engine diagnostics.
-- **Export & Privacy:** One-click JSON feedback bundle export (`Export JSON`, with an optional annotation modal for context/verdict/notes) and clipboard copying. When `--redact` (or GUI Redact) is enabled, file paths and Windows usernames are scrubbed and numeric PIDs/TIDs are deterministically remapped (`1, 2, 3...`) for offline replayability, while driver module names (`nvlddmkm.sys`, etc.), game executable names, and kernel addresses are preserved. Unquoted path redaction operates conservatively: it scans without an arbitrary length bound until a delimiter (`\n`, `\r`, `\t`, `"`, `'`, `` ` ``, `,`, `;`, `]`, `}`, `>`, `<`) or end of string; trailing unquoted prose without an intervening delimiter is conservatively over-redacted into `[PATH_REDACTED]`; and exotic pathnames containing unquoted commas or brackets should be enclosed in quotes.
+- **Export & Privacy:** One-click JSON session bundle export (`Export JSON`) and clipboard copying. When `--redact` (or **Redact** in Settings) is enabled, file paths and Windows usernames are scrubbed and numeric PIDs/TIDs are deterministically remapped (`1, 2, 3...`) for offline replayability, while driver module names (`nvlddmkm.sys`, etc.), game executable names, and kernel addresses are preserved. Unquoted path redaction operates conservatively: it scans without an arbitrary length bound until a delimiter (`\n`, `\r`, `\t`, `"`, `'`, `` ` ``, `,`, `;`, `]`, `}`, `>`, `<`) or end of string; trailing unquoted prose without an intervening delimiter is conservatively over-redacted into `[PATH_REDACTED]`; and exotic pathnames containing unquoted commas or brackets should be enclosed in quotes.
 
 ```powershell
 .\build\Release\stuttometer_gui.exe
@@ -308,11 +308,11 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 Because games, GPUs, and monitor setups vary widely, real-world feedback bundles are the fastest way to improve detection accuracy:
 
 1. **Capture:** Run `stuttometer_gui.exe` while playing your game.
-2. **Export:** Click **Export JSON** in the app. A quick popup asks what was on screen (`Loading`, `Menu`, `Gameplay`, etc.) and whether Stuttometer was right or wrong (you can also click **Skip**). This saves a `stutto_feedback_*.json` file with personal paths/usernames scrubbed and process IDs anonymized.
+2. **Export:** Click **Export JSON** in the app to save your `stutto_session_*.json` bundle (turn on **Redact** in Settings first if you want your Windows username/paths scrubbed before sharing).
 3. **Send it on GitHub:**
    - Open the [**New Issue page**](https://github.com/xdr0p/stuttometer/issues/new/choose) (or go to the **Issues** tab at the top of the repo → **New issue**).
    - Pick **False Positive (Menu / Loading)**, **Missed Stutter**, or **ETW Error / Crash**.
-   - **Drag and drop** your `stutto_feedback_*.json` file into the comment box and submit. *(If attaching a `--dump-events` `.ndjson` log, zip it or rename `.ndjson` to `.txt` so GitHub accepts the upload.)*
+   - **Drag and drop** your `stutto_session_*.json` file into the comment box and mention which stutter(s) were wrong (e.g., *"Stutter #2 and #3 were opening the map"*). *(If attaching a `--dump-events` `.ndjson` log, zip it or rename `.ndjson` to `.txt` so GitHub accepts the upload.)*
 - When `--output <path>` or `--export-csv <path>` is specified without `--output-dir` (and `--max-reports` is not 1), Stuttometer emits an overwrite notice to `stderr`, warning that the file will be overwritten with the latest report or timeline on each subsequent trigger.
 
 ### Exit Codes
