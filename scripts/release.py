@@ -13,14 +13,17 @@ Examples:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -206,7 +209,147 @@ def package_release_zip(version):
     return zip_path
 
 
-def publish_github_release(version, title, body_text):
+def compute_sha256(fpath):
+    """Computes lowercase hex SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with open(fpath, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _vt_request(url, api_key, method="GET", data=None, content_type=None, timeout=30):
+    """Executes a VirusTotal v3 API request and returns (status_code, parsed_json_or_none)."""
+    headers = {
+        "x-apikey": api_key,
+        "Accept": "application/json",
+        "User-Agent": "Stuttometer-Release-Script",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return 404, None
+        body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"VirusTotal API HTTP {e.code}: {body}")
+
+
+def _vt_upload_file(fpath, aname, api_key):
+    """Uploads a file (<= 32 MB) to VirusTotal v3 and returns the analysis ID."""
+    boundary = f"----StuttometerVT{uuid.uuid4().hex}"
+    with open(fpath, "rb") as f:
+        file_bytes = f.read()
+
+    parts = [
+        f"--{boundary}\r\n".encode("utf-8"),
+        f'Content-Disposition: form-data; name="file"; filename="{aname}"\r\n'.encode("utf-8"),
+        b"Content-Type: application/octet-stream\r\n\r\n",
+        file_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(parts)
+    _, resp_json = _vt_request(
+        "https://www.virustotal.com/api/v3/files",
+        api_key,
+        method="POST",
+        data=body,
+        content_type=f"multipart/form-data; boundary={boundary}",
+        timeout=60,
+    )
+    return resp_json["data"]["id"]
+
+
+def _format_vt_stats(stats):
+    """Formats VirusTotal last_analysis_stats/stats dict as 'M/Total'."""
+    malicious = stats.get("malicious", 0)
+    suspicious = stats.get("suspicious", 0)
+    undetected = stats.get("undetected", 0)
+    harmless = stats.get("harmless", 0)
+    total = malicious + suspicious + undetected + harmless
+    if total == 0:
+        return "Pending"
+    return f"{malicious}/{total}"
+
+
+def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
+    """Computes SHA-256 for release assets and optionally scans them via VirusTotal v3 API."""
+    use_vt = bool(vt_api_key) and not skip_vt
+    if not skip_vt and not vt_api_key:
+        print("\n[VT] VT_API_KEY not set; skipping automated VirusTotal upload (links will still be included).")
+    elif use_vt:
+        print("\n=== VirusTotal Scan (VT_API_KEY detected) ===")
+
+    last_call = 0.0
+    min_interval = 16.0  # Stay safely under VirusTotal free tier limit (4 requests/min)
+
+    def rate_limit_wait():
+        nonlocal last_call
+        if last_call > 0.0:
+            elapsed = time.monotonic() - last_call
+            if elapsed < min_interval:
+                wait_s = min_interval - elapsed
+                print(f"  [VT] Rate-limit pause ({wait_s:.1f}s)...")
+                time.sleep(wait_s)
+        last_call = time.monotonic()
+
+    rows = []
+    for fpath, aname, _ in assets:
+        if not os.path.exists(fpath):
+            continue
+        sha256 = compute_sha256(fpath)
+        vt_url = f"https://www.virustotal.com/gui/file/{sha256}"
+        vt_label = "Check on VirusTotal"
+
+        if use_vt:
+            try:
+                rate_limit_wait()
+                status, data = _vt_request(f"https://www.virustotal.com/api/v3/files/{sha256}", vt_api_key)
+                if status == 200 and data:
+                    stats = data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+                    if stats:
+                        vt_label = _format_vt_stats(stats)
+                        print(f"  [VT] {aname}: existing report {vt_label} ({sha256[:12]}...)")
+                else:
+                    print(f"  [VT] Uploading {aname} ({os.path.getsize(fpath)} bytes)...")
+                    rate_limit_wait()
+                    analysis_id = _vt_upload_file(fpath, aname, vt_api_key)
+                    for attempt in range(1, 13):
+                        rate_limit_wait()
+                        _, a_data = _vt_request(
+                            f"https://www.virustotal.com/api/v3/analyses/{analysis_id}",
+                            vt_api_key,
+                        )
+                        attrs = a_data.get("data", {}).get("attributes", {})
+                        if attrs.get("status") == "completed":
+                            vt_label = _format_vt_stats(attrs.get("stats", {}))
+                            print(f"  [VT] {aname}: scan complete -> {vt_label}")
+                            break
+                        print(f"  [VT] {aname}: waiting for analysis ({attempt}/12)...")
+            except Exception as exc:
+                print(f"  [VT WARNING] {aname}: scan failed ({exc}); falling back to link.")
+
+        rows.append(f"| `{aname}` | `{sha256}` | [{vt_label}]({vt_url}) |")
+
+    if not rows:
+        return ""
+
+    lines = [
+        "### Checksums & VirusTotal",
+        "",
+        "Unsigned MSVC builds compiled from public source (1–3 minor heuristic false positives can occur on fresh binaries).",
+        "",
+        "| Asset | SHA-256 | VirusTotal |",
+        "| :--- | :--- | :--- |",
+        *rows,
+    ]
+    return "\n".join(lines)
+
+
+def publish_github_release(version, title, body_text, skip_vt=False):
     """Publishes release and uploads assets to GitHub via REST API."""
     token = get_github_token()
     headers = {
@@ -224,11 +367,25 @@ def publish_github_release(version, title, body_text):
     tag_name = f"v{version}"
     release_name = f"Stuttometer {tag_name}" if not title else f"Stuttometer {tag_name} - {title}"
 
+    zip_path = os.path.join(ROOT_DIR, "build", "Release", f"stuttometer-v{version}-windows-x64.zip")
+    assets = [
+        (zip_path, f"stuttometer-v{version}-windows-x64.zip", "application/zip"),
+        (os.path.join(ROOT_DIR, "build", "Release", "stuttometer.exe"), "stuttometer.exe", "application/octet-stream"),
+        (os.path.join(ROOT_DIR, "build", "Release", "stuttometer_gui.exe"), "stuttometer_gui.exe", "application/octet-stream")
+    ]
+
+    vt_api_key = os.environ.get("VT_API_KEY", "").strip()
+    vt_section = build_checksums_and_vt_section(assets, vt_api_key=vt_api_key, skip_vt=skip_vt)
+
+    release_body = body_text or f"## {release_name}\n\nAutomated release for {tag_name}."
+    if vt_section:
+        release_body = f"{release_body.rstrip()}\n\n{vt_section}"
+
     payload = {
         "tag_name": tag_name,
         "target_commitish": "main",
         "name": release_name,
-        "body": body_text or f"## {release_name}\n\nAutomated release for {tag_name}.",
+        "body": release_body,
         "draft": False,
         "prerelease": False
     }
@@ -260,13 +417,6 @@ def publish_github_release(version, title, body_text):
     upload_url_base = rel_data["upload_url"].split("{")[0]
     html_url = rel_data["html_url"]
     print(f"  -> GitHub Release: {html_url}")
-
-    zip_path = os.path.join(ROOT_DIR, "build", "Release", f"stuttometer-v{version}-windows-x64.zip")
-    assets = [
-        (zip_path, f"stuttometer-v{version}-windows-x64.zip", "application/zip"),
-        (os.path.join(ROOT_DIR, "build", "Release", "stuttometer.exe"), "stuttometer.exe", "application/octet-stream"),
-        (os.path.join(ROOT_DIR, "build", "Release", "stuttometer_gui.exe"), "stuttometer_gui.exe", "application/octet-stream")
-    ]
 
     for fpath, aname, ctype in assets:
         if not os.path.exists(fpath):
@@ -306,6 +456,7 @@ def main():
     parser.add_argument("--skip-push", action="store_true", help="Skip git commit, tag, push, and GitHub release publication")
     parser.add_argument("--allow-stray-versions", action="store_true", help="Allow release even if stray old version literals are found")
     parser.add_argument("--allow-downgrade", action="store_true", help="Allow target version <= current version")
+    parser.add_argument("--skip-vt", action="store_true", help="Skip VirusTotal API upload/scan (still includes SHA-256 checksums and VT links)")
 
     args = parser.parse_args()
 
@@ -379,7 +530,7 @@ def main():
         with open(notes, "r", encoding="utf-8") as f:
             notes = f.read()
 
-    publish_github_release(target_ver, args.title, notes)
+    publish_github_release(target_ver, args.title, notes, skip_vt=args.skip_vt)
 
 
 if __name__ == "__main__":
