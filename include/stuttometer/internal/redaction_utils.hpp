@@ -47,7 +47,34 @@ inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
             }
         }
 
-        if (is_drive_path || is_unc_path) {
+        // Check for NT device / object-namespace paths, e.g. "\Device\HarddiskVolume3\...", "\??\...", "\SystemRoot\..."
+        bool is_nt_path = false;
+        size_t nt_min_end = 0;
+        if (i < text.size() && text[i] == '\\' &&
+            (i == 0 || (!std::isalnum(static_cast<unsigned char>(text[i - 1])) && text[i - 1] != '\\'))) {
+            auto starts_with_ci = [&](std::string_view pfx) {
+                if (i + pfx.size() > text.size()) return false;
+                for (size_t k = 0; k < pfx.size(); ++k) {
+                    if (std::tolower(static_cast<unsigned char>(text[i + k])) !=
+                        std::tolower(static_cast<unsigned char>(pfx[k]))) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (starts_with_ci("\\Device\\")) {
+                is_nt_path = true;
+                nt_min_end = i + 8;
+            } else if (starts_with_ci("\\??\\")) {
+                is_nt_path = true;
+                nt_min_end = i + 4;
+            } else if (starts_with_ci("\\SystemRoot\\")) {
+                is_nt_path = true;
+                nt_min_end = i + 12;
+            }
+        }
+
+        if (is_drive_path || is_unc_path || is_nt_path) {
             char quote_char = 0;
             if (i > 0 && (text[i - 1] == '"' || text[i - 1] == '\'' || text[i - 1] == '`')) {
                 if (text[i - 1] != '\'' || i == 1 || !std::isalnum(static_cast<unsigned char>(text[i - 2]))) {
@@ -80,7 +107,7 @@ inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
             }
 
             // Unquoted Path: scan until hard delimiter with balanced paren tracking
-            const size_t min_end = is_drive_path ? (i + 3) : (unc_slash_pos + 1);
+            const size_t min_end = is_drive_path ? (i + 3) : (is_unc_path ? (unc_slash_pos + 1) : nt_min_end);
             size_t end = min_end;
             int paren_depth = 0;
             while (end < text.size()) {

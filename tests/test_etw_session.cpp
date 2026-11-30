@@ -2497,6 +2497,127 @@ static void test_hardfault_qpc_header_filetime_payload() {
     std::cout << "  -> Domain 4 PageFault_HardFault (QPC header + FT payload -> 1500us) PASSED.\n";
 }
 
+static void test_antimalware_userdata_path_extraction() {
+    std::cout << "[TEST] Verifying Defender Antimalware Stop UserData path extraction & bounds...\n";
+
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg;
+    TriggerEngine trig(trig_cfg, qpc_freq);
+    EtwSessionConfig cfg;
+    cfg.enable_antimalware = true;
+    EtwSessionManager mgr(recorder, trig, cfg);
+    mgr.set_running_for_test(true);
+
+    const GUID act1 = { 0x11111111, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB } };
+    const GUID act2 = { 0x22222222, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xCC } };
+    const GUID act3 = { 0x33333333, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xDD } };
+    const GUID act4 = { 0x44444444, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xEE } };
+
+    auto emit_am = [&](const GUID& act, uint16_t id, uint8_t ver, uint8_t opcode, uint64_t qpc,
+                       const void* ud, USHORT ud_len) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = ANTIMALWARE_ENGINE_GUID;
+        ev.EventHeader.ActivityId = act;
+        ev.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.EventDescriptor.Version = ver;
+        ev.EventHeader.EventDescriptor.Opcode = opcode;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        ev.EventHeader.ProcessId = 4444;
+        ev.EventHeader.ThreadId = 5555;
+        ev.UserData = const_cast<void*>(ud);
+        ev.UserDataLength = ud_len;
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    // Case A: Event ID 6 (StreamScanRequestTask v1) with NT device path
+    {
+        std::vector<uint8_t> buf(4, 0);
+        const std::wstring path = L"\\Device\\HarddiskVolume3\\Games\\shader.bin";
+        const auto* p = reinterpret_cast<const uint8_t*>(path.c_str());
+        buf.insert(buf.end(), p, p + (path.size() + 1) * sizeof(wchar_t));
+        emit_am(act1, 5, 1, 1, 1000000ULL, nullptr, 0);
+        emit_am(act1, 6, 1, 2, 1050000ULL, buf.data(), static_cast<USHORT>(buf.size()));
+    }
+
+    // Case B: Event ID 2 (ScanRequestTask v2)
+    {
+        std::vector<uint8_t> buf;
+        buf.resize(8, 0); // EngineId (8B)
+        buf.push_back(1); // Id (1B)
+        const char type_str[] = "File";
+        buf.insert(buf.end(), type_str, type_str + sizeof(type_str));
+        buf.resize(buf.size() + 12, 0); // Flags + ScanSource + ResourceCount (12B)
+        const std::wstring res_type = L"File";
+        const auto* rt = reinterpret_cast<const uint8_t*>(res_type.c_str());
+        buf.insert(buf.end(), rt, rt + (res_type.size() + 1) * sizeof(wchar_t));
+        const std::wstring res_path = L"C:\\Users\\Alice\\AppData\\Local\\cache.bin";
+        const auto* rp = reinterpret_cast<const uint8_t*>(res_path.c_str());
+        buf.insert(buf.end(), rp, rp + (res_path.size() + 1) * sizeof(wchar_t));
+
+        emit_am(act2, 1, 2, 1, 2000000ULL, nullptr, 0);
+        emit_am(act2, 2, 2, 2, 2050000ULL, buf.data(), static_cast<USHORT>(buf.size()));
+    }
+
+    // Case C: Event ID 31 (UfsScanFileTask v2) with >259 wchar path -> root-prefix-preserving ellipsis
+    {
+        std::vector<uint8_t> buf(8, 0); // EngineId (8B)
+        std::wstring long_path = L"\\Device\\HarddiskVolume3\\";
+        long_path.append(280, L'a');
+        long_path += L"\\deep_shader.dxil";
+        const auto* lp = reinterpret_cast<const uint8_t*>(long_path.c_str());
+        buf.insert(buf.end(), lp, lp + (long_path.size() + 1) * sizeof(wchar_t));
+
+        emit_am(act3, 30, 2, 1, 3000000ULL, nullptr, 0);
+        emit_am(act3, 31, 2, 2, 3050000ULL, buf.data(), static_cast<USHORT>(buf.size()));
+    }
+
+    // Case D: Truncated / non-null-terminated Event ID 6 -> duration recorded, payload_u64 == 0
+    {
+        std::vector<uint8_t> bad_buf(4, 0);
+        const wchar_t raw_no_null[] = { L'C', L':', L'\\', L'x' };
+        const auto* bp = reinterpret_cast<const uint8_t*>(raw_no_null);
+        bad_buf.insert(bad_buf.end(), bp, bp + sizeof(raw_no_null));
+
+        emit_am(act4, 5, 1, 1, 4000000ULL, nullptr, 0);
+        emit_am(act4, 6, 1, 2, 4050000ULL, bad_buf.data(), static_cast<USHORT>(bad_buf.size()));
+    }
+
+    mgr.set_running_for_test(false);
+
+    uint64_t drops = 0;
+    auto snap = recorder.snapshot(1000000ULL, 5000000ULL, &drops);
+    STUTTO_ASSERT(snap.size() == 4);
+
+    wchar_t out_path[260]{};
+    // Case A check + exact-QPC freshness guard
+    STUTTO_ASSERT(snap[0].payload.payload_u64 != 0);
+    STUTTO_ASSERT(mgr.resolve(snap[0].payload.payload_u64, snap[0].qpc_timestamp, out_path));
+    STUTTO_ASSERT(std::wstring_view(out_path) == L"\\Device\\HarddiskVolume3\\Games\\shader.bin");
+    STUTTO_ASSERT(!mgr.resolve(snap[0].payload.payload_u64, snap[0].qpc_timestamp + 1, out_path));
+
+    // Case B check
+    STUTTO_ASSERT(snap[1].payload.payload_u64 != 0);
+    STUTTO_ASSERT(mgr.resolve(snap[1].payload.payload_u64, snap[1].qpc_timestamp, out_path));
+    STUTTO_ASSERT(std::wstring_view(out_path) == L"C:\\Users\\Alice\\AppData\\Local\\cache.bin");
+
+    // Case C check (root prefix + U+2026 ellipsis + tail)
+    STUTTO_ASSERT(snap[2].payload.payload_u64 != 0);
+    STUTTO_ASSERT(mgr.resolve(snap[2].payload.payload_u64, snap[2].qpc_timestamp, out_path));
+    std::wstring_view trunc_sv(out_path);
+    STUTTO_ASSERT(trunc_sv.size() == 259);
+    STUTTO_ASSERT(trunc_sv.starts_with(L"\\Device\\HarddiskVolume3\\\u2026\\"));
+    STUTTO_ASSERT(trunc_sv.ends_with(L"\\deep_shader.dxil"));
+
+    // Case D check (safe fallback)
+    STUTTO_ASSERT(snap[3].duration_us > 0);
+    STUTTO_ASSERT(snap[3].payload.payload_u64 == 0);
+
+    std::cout << "  -> Defender Antimalware Stop UserData path extraction & bounds PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -2536,6 +2657,7 @@ int main() {
         test_dpc_pre_sync_underflow_guard();
         test_page_fault_all_domain_translations();
         test_hardfault_qpc_header_filetime_payload();
+        test_antimalware_userdata_path_extraction();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

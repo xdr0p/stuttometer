@@ -80,7 +80,7 @@ void draw_table(HDC hdc, const RECT& table_rc, int dpi,
                 HBRUSH br_alt_row, HPEN pen_divider,
                 const wchar_t* empty_msg = nullptr)
 {
-    auto scale = [dpi](int px) { return MulDiv(px, dpi, 96); };
+    auto scale = [dpi](int px) { return scale_px(px, static_cast<UINT>(dpi)); };
 
     const int pad      = scale(10);
     const int row_h    = scale(26);
@@ -189,7 +189,7 @@ static void update_fonts(BenchmarkViewState* state, int dpi) {
     if (state->font_small) DeleteObject(state->font_small);
 
     auto make_font = [dpi](int pt, int weight) {
-        int height = -MulDiv(pt, dpi, 72);
+        int height = -static_cast<int>(std::lround(MulDiv(pt, dpi, 72) * g_ui_scale));
         return CreateFontW(height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -271,7 +271,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             int width = LOWORD(lParam);
             int height = HIWORD(lParam);
             int dpi = state->dpi;
-            auto scale = [dpi](int val) { return MulDiv(val, dpi, 96); };
+            auto scale = [dpi](int val) { return scale_px(val, static_cast<UINT>(dpi)); };
 
             int margin = scale(16);
             int btn_h = scale(34); // Standard 34px dialog action button height matching Settings dialog
@@ -342,7 +342,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             const auto pal = resolve_button_palette(style, is_disabled, is_pressed, is_hovered);
 
             int dpi = state->dpi;
-            int radius_px = MulDiv(12, dpi, 96); // True 6px radius via 12px diameter, matching main_gui.cpp
+            int radius_px = scale_px(12, static_cast<UINT>(dpi)); // True 6px radius via 12px diameter, matching main_gui.cpp
             HGDIOBJ old_br = SelectObject(hdc, pal.brush);
             HGDIOBJ old_pen = SelectObject(hdc, pal.pen);
             RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius_px, radius_px);
@@ -438,7 +438,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             DeleteObject(bg_br);
 
             int dpi = state->dpi;
-            auto scale = [dpi](int val) { return MulDiv(val, dpi, 96); };
+            auto scale = [dpi](int val) { return scale_px(val, static_cast<UINT>(dpi)); };
             int margin = scale(16);
 
             if (!state->summary_valid) {

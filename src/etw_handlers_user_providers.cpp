@@ -100,6 +100,122 @@ void EtwSessionManager::handle_power_event(PEVENT_RECORD p_event, EtwEventRecord
     }
 }
 
+namespace {
+
+// Computes a recognizable root prefix length for tail-truncating long paths while preserving redaction prefixes.
+size_t find_root_prefix_len(const wchar_t* ws, size_t wlen) noexcept {
+    // DOS drive prefix: "X:\"
+    if (wlen >= 3 && ((ws[0] >= L'A' && ws[0] <= L'Z') || (ws[0] >= L'a' && ws[0] <= L'z')) &&
+        ws[1] == L':' && ws[2] == L'\\') {
+        return 3;
+    }
+    // NT device prefix: "\Device\<vol>\"
+    constexpr const wchar_t kDev[] = L"\\Device\\";
+    constexpr size_t kDevLen = 8;
+    if (wlen > kDevLen && std::memcmp(ws, kDev, kDevLen * sizeof(wchar_t)) == 0) {
+        for (size_t i = kDevLen; i < wlen && i < 64; ++i) {
+            if (ws[i] == L'\\') return i + 1;
+        }
+        return kDevLen;
+    }
+    // UNC prefix: "\\server\share\"
+    if (wlen >= 5 && ws[0] == L'\\' && ws[1] == L'\\') {
+        int slashes = 0;
+        for (size_t i = 2; i < wlen && i < 128; ++i) {
+            if (ws[i] == L'\\') {
+                ++slashes;
+                if (slashes == 2) return i + 1;
+            }
+        }
+        return 2;
+    }
+    return 0;
+}
+
+// Defensive, zero-alloc extraction of the scanned resource/file path from confirmed Microsoft-Antimalware-Engine Stop events.
+bool extract_antimalware_stop_path(PEVENT_RECORD p_event, uint16_t event_id, wchar_t (&out_path)[260]) noexcept {
+    if (!p_event || !p_event->UserData || p_event->UserDataLength == 0) return false;
+    const uint8_t* data = static_cast<const uint8_t*>(p_event->UserData);
+    const size_t len = p_event->UserDataLength;
+    const uint8_t ver = p_event->EventHeader.EventDescriptor.Version;
+    const size_t ptr_size = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) ? 8 : 4;
+
+    size_t path_byte_offset = SIZE_MAX;
+    if (event_id == 6) {
+        // StreamScanRequestTask Stop (v1): Id (4B), Path (UnicodeString)
+        if (len >= 4 + sizeof(wchar_t)) path_byte_offset = 4;
+    } else if (event_id == 31 || event_id == 33) {
+        // UfsScanFileTask / UfsScanProcTask Stop (v2/v3): EngineId (Pointer), FilePath (UnicodeString)
+        if (ver >= 2 && len >= ptr_size + sizeof(wchar_t)) path_byte_offset = ptr_size;
+    } else if (event_id == 2) {
+        // ScanRequestTask Stop (v1/v2/v3):
+        // [EngineId (ptr, v2+)], Id (1B), Type (AnsiString), Flags/Source/Count (12B), FirstResourceType (UnicodeString), FirstResourcePath (UnicodeString)
+        size_t off = (ver >= 2) ? ptr_size : 0;
+        if (off + 1 > len) return false;
+        off += 1; // Id
+        while (off < len && data[off] != 0) ++off;
+        if (off >= len) return false;
+        ++off; // null terminator of Type
+        if (off + 12 > len) return false;
+        off += 12; // Flags + Scan Source + Resource Count
+        bool found_res_type = false;
+        while (off + sizeof(wchar_t) <= len) {
+            wchar_t wc = 0;
+            std::memcpy(&wc, data + off, sizeof(wchar_t));
+            off += sizeof(wchar_t);
+            if (wc == L'\0') { found_res_type = true; break; }
+        }
+        if (!found_res_type) return false;
+        path_byte_offset = off;
+    }
+
+    if (path_byte_offset == SIZE_MAX || path_byte_offset + sizeof(wchar_t) > len) return false;
+
+    const size_t max_wchars = (len - path_byte_offset) / sizeof(wchar_t);
+    constexpr size_t kMaxScanWchars = 4096;
+    const size_t scan_limit = (max_wchars < kMaxScanWchars) ? max_wchars : kMaxScanWchars;
+
+    size_t wlen = 0;
+    bool null_terminated = false;
+    bool valid_chars = true;
+    while (wlen < scan_limit) {
+        wchar_t wc = 0;
+        std::memcpy(&wc, data + path_byte_offset + wlen * sizeof(wchar_t), sizeof(wchar_t));
+        if (wc == L'\0') { null_terminated = true; break; }
+        if ((wc < 0x20 && wc != L'\t') || wc == 0x7F) { valid_chars = false; break; }
+        ++wlen;
+    }
+    if (!null_terminated || !valid_chars || wlen == 0) return false;
+
+    const uint8_t* path_bytes = data + path_byte_offset;
+    if (wlen <= 259) {
+        std::memcpy(out_path, path_bytes, wlen * sizeof(wchar_t));
+        out_path[wlen] = L'\0';
+        return true;
+    }
+
+    // Tail-preserving truncation with root prefix + U+2026 ellipsis sentinel
+    wchar_t prefix_probe[128]{};
+    const size_t probe_len = (wlen < 128) ? wlen : 128;
+    std::memcpy(prefix_probe, path_bytes, probe_len * sizeof(wchar_t));
+    size_t root_len = find_root_prefix_len(prefix_probe, probe_len);
+    if (root_len > 64) root_len = 0;
+
+    size_t out_pos = 0;
+    if (root_len > 0) {
+        std::memcpy(out_path, prefix_probe, root_len * sizeof(wchar_t));
+        out_pos = root_len;
+    }
+    out_path[out_pos++] = L'\u2026';
+    out_path[out_pos++] = L'\\';
+    const size_t tail_len = 259 - out_pos;
+    std::memcpy(out_path + out_pos, path_bytes + (wlen - tail_len) * sizeof(wchar_t), tail_len * sizeof(wchar_t));
+    out_path[259] = L'\0';
+    return true;
+}
+
+} // namespace
+
 void EtwSessionManager::handle_antimalware_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::ANTIMALWARE_SCAN);
 
@@ -125,6 +241,17 @@ void EtwSessionManager::handle_antimalware_event(PEVENT_RECORD p_event, EtwEvent
                 ctx.timestamp, scan_data.start_qpc, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
         }
         const bool data_ok = found && (rec.duration_us > 0);
+        if (data_ok) {
+            AntimalwarePathEntry entry{};
+            if (extract_antimalware_stop_path(p_event, ctx.event_id, entry.path)) {
+                const uint64_t path_token = hash_antimalware_scan_key(scan_key);
+                entry.scan_key = path_token;
+                entry.timestamp_qpc = ctx.timestamp;
+                if (antimalware_paths_.insert(path_token, entry)) {
+                    rec.payload.payload_u64 = path_token;
+                }
+            }
+        }
         emit_event(rec, data_ok);
         return;
     }

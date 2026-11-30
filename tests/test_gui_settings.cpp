@@ -836,9 +836,71 @@ static void test_schema_4_settings() {
     std::cout << "  -> PASSED\n";
 }
 
+// 15. UI Scale Serialization, Default Fallback, and Snap-to-Preset
+static void test_ui_scale_roundtrip_and_snapping() {
+    std::cout << "[TEST] 15. UI Scale Round-Trip and Snapping...\n";
+
+    // Default value
+    GuiConfig def;
+    STUTTO_ASSERT(std::abs(def.ui_scale - 1.0) < 1e-9);
+
+    // Missing ui_scale key defaults to 1.0
+    {
+        nlohmann::json j_missing;
+        j_missing["settings_version"] = 6;
+        GuiConfig out_cfg;
+        out_cfg.ui_scale = 1.5;
+        uint32_t vk = 0, mods = 0;
+        bool snd = false, adv = false;
+        std::string proc, browsed;
+        deserialize_gui_settings_from_json(j_missing, out_cfg, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(std::abs(out_cfg.ui_scale - 1.0) < 1e-9);
+    }
+
+    // Exact presets round-trip cleanly
+    for (double scale : { 1.0, 1.25, 1.5 }) {
+        GuiConfig cfg;
+        cfg.ui_scale = scale;
+        nlohmann::json j = serialize_gui_settings_to_json(cfg, 0x7A, 2, true, false, "Game.exe", "");
+        STUTTO_ASSERT(j.contains("ui_scale"));
+        STUTTO_ASSERT(std::abs(j["ui_scale"].get<double>() - scale) < 1e-9);
+
+        GuiConfig out_cfg;
+        uint32_t vk = 0, mods = 0;
+        bool snd = false, adv = false;
+        std::string proc, browsed;
+        deserialize_gui_settings_from_json(j, out_cfg, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(std::abs(out_cfg.ui_scale - scale) < 1e-9);
+    }
+
+    // Arbitrary values snap to nearest preset {1.0, 1.25, 1.5}
+    struct SnapCase { double raw; double expected; };
+    const SnapCase cases[] = {
+        { 0.5, 1.0 },
+        { 1.1, 1.0 },
+        { 1.2, 1.25 },
+        { 1.35, 1.25 },
+        { 1.4, 1.5 },
+        { 3.0, 1.5 },
+    };
+    for (const auto& c : cases) {
+        nlohmann::json j;
+        j["settings_version"] = 6;
+        j["ui_scale"] = c.raw;
+        GuiConfig out_cfg;
+        uint32_t vk = 0, mods = 0;
+        bool snd = false, adv = false;
+        std::string proc, browsed;
+        deserialize_gui_settings_from_json(j, out_cfg, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(std::abs(out_cfg.ui_scale - c.expected) < 1e-9);
+    }
+
+    std::cout << "  -> PASSED\n";
+}
+
 int main() {
     std::cout << "========================================\n";
-    std::cout << "Running test_gui_settings (14 scenarios)\n";
+    std::cout << "Running test_gui_settings (15 scenarios)\n";
     std::cout << "========================================\n";
 
     try {
@@ -856,11 +918,12 @@ int main() {
         test_deserialization_demotion();
         test_schema_3_settings();
         test_schema_4_settings();
+        test_ui_scale_roundtrip_and_snapping();
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << "\n";
         return 1;
     }
 
-    std::cout << "All 14 GUI settings test scenarios PASSED!\n";
+    std::cout << "All 15 GUI settings test scenarios PASSED!\n";
     return 0;
 }

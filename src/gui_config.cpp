@@ -96,6 +96,7 @@ nlohmann::json serialize_gui_settings_to_json(
         ? "session_bundle" : "per_trigger";
     j["last_target_process"] = last_target_process;
     j["browsed_target_process_name"] = browsed_target_process_name;
+    j["ui_scale"] = config.ui_scale;
 
     return j;
 }
@@ -316,6 +317,14 @@ void deserialize_gui_settings_from_json(
         if (j.contains("judder_min_alternations") && j["judder_min_alternations"].is_number_integer()) {
             int64_t v = j["judder_min_alternations"].get<int64_t>();
             if (v >= 1 && v <= 50) out_config.judder_min_alternations = static_cast<uint8_t>(v);
+        }
+        if (j.contains("ui_scale") && j["ui_scale"].is_number()) {
+            double v = j["ui_scale"].get<double>();
+            if (v >= 1.375) out_config.ui_scale = 1.5;
+            else if (v >= 1.125) out_config.ui_scale = 1.25;
+            else out_config.ui_scale = 1.0;
+        } else {
+            out_config.ui_scale = 1.0;
         }
 
         // Authoritative preset evaluation and demotion

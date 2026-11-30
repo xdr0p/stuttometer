@@ -266,11 +266,23 @@ AttributionResult compute_attribution(
     uint32_t cached_dwm_pid
 );
 
+// Interface for resolving hashed Antimalware scan path tokens (no <windows.h> dependency).
+class AntimalwarePathResolver {
+public:
+    virtual ~AntimalwarePathResolver() = default;
+    [[nodiscard]] virtual bool resolve(
+        uint64_t path_token,
+        uint64_t expected_qpc,
+        wchar_t (&out_path)[260]
+    ) const noexcept = 0;
+};
+
 class CorrelationEngine {
 public:
     explicit CorrelationEngine(
         const DriverSymbolResolver& driver_resolver,
-        const CorrelatorThresholds& thresholds = CorrelatorThresholds{}
+        const CorrelatorThresholds& thresholds = CorrelatorThresholds{},
+        const AntimalwarePathResolver* path_resolver = nullptr
     );
     ~CorrelationEngine() = default;
 
@@ -322,6 +334,7 @@ private:
 
     const DriverSymbolResolver& driver_resolver_;
     const CorrelatorThresholds thresholds_;
+    const AntimalwarePathResolver* path_resolver_{nullptr};
     uint32_t cached_dwm_pid_{0};
 };
 

@@ -20,6 +20,7 @@
 #include "trigger_engine.hpp"
 #include "fixed_table.hpp"
 #include "privilege_utils.hpp"
+#include "correlator.hpp"
 
 namespace stuttometer {
 
@@ -137,6 +138,14 @@ struct AntimalwareScanInFlight {
     uint32_t pid{0};
     uint32_t tid{0};
 };
+
+struct AntimalwarePathEntry {
+    uint64_t scan_key{0};      // Hashed path_token (never raw PID/TID)
+    uint64_t timestamp_qpc{0}; // Stop event QPC timestamp for exact freshness validation
+    wchar_t  path[260]{};      // Null-terminated UTF-16 scan path
+};
+static_assert(sizeof(AntimalwarePathEntry) == 536, "AntimalwarePathEntry must be 536 bytes");
+static_assert(std::is_trivially_copyable_v<AntimalwarePathEntry>, "AntimalwarePathEntry must be trivially copyable");
 
 struct PsoInFlight {
     uint64_t start_qpc{0};
@@ -353,6 +362,16 @@ static inline uint64_t make_pso_key(uint32_t tid, uint64_t pso_ptr) noexcept {
     return (k == 0) ? 1ULL : k;
 }
 
+// SplitMix64-based nonzero token hash for AntimalwarePathEntry keys (0 is reserved for "absent").
+[[nodiscard]] inline uint64_t hash_antimalware_scan_key(uint64_t k) noexcept {
+    k ^= k >> 30;
+    k *= 0xbf58476d1ce4e5b9ULL;
+    k ^= k >> 27;
+    k *= 0x94d049bb133111ebULL;
+    k ^= k >> 31;
+    return (k == 0) ? 1ULL : k;
+}
+
 // Clamped QPC-delta -> microseconds. Returns 0 if end < start, or if the delta
 // exceeds cap_us. Zero-alloc, noexcept. Used by every kernel-duration handler
 // EXCEPT CSwitch (see etw_handlers_kernel_mof.cpp: CSwitch saturates, does not zero).
@@ -383,7 +402,7 @@ struct ProviderStatus {
 
 class NdjsonWriter;
 
-class EtwSessionManager {
+class EtwSessionManager : public AntimalwarePathResolver {
 public:
     EtwSessionManager(
         FlightRecorder& flight_recorder,
@@ -391,6 +410,20 @@ public:
         const EtwSessionConfig& config = EtwSessionConfig{}
     );
     ~EtwSessionManager();
+
+    [[nodiscard]] bool resolve(
+        uint64_t path_token,
+        uint64_t expected_qpc,
+        wchar_t (&out_path)[260]
+    ) const noexcept override {
+        if (path_token == 0) return false;
+        AntimalwarePathEntry entry{};
+        if (!antimalware_paths_.lookup(path_token, entry)) return false;
+        if (entry.timestamp_qpc != expected_qpc) return false;
+        std::memcpy(out_path, entry.path, sizeof(out_path));
+        out_path[259] = L'\0';
+        return out_path[0] != L'\0';
+    }
 
     [[nodiscard]] ProviderStatus provider_status() const noexcept {
         ProviderStatus out{};
@@ -576,6 +609,7 @@ private:
     FixedInFlightTable<PresentInFlight, 2048> in_flight_present_;
     FixedInFlightTable<DiskInFlight, 2048> in_flight_disk_;
     FixedInFlightTable<AntimalwareScanInFlight, 512> in_flight_scans_;
+    FixedInFlightTable<AntimalwarePathEntry, 512> antimalware_paths_;
     FixedInFlightTable<PsoInFlight, 1024> in_flight_pso_table_;
     FixedInFlightTable<WorkingSetTrimInFlight, 256> in_flight_ws_trims_;
     FixedInFlightTable<ThreadSwitchOut, 65536> in_flight_threads_;

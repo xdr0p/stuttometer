@@ -59,6 +59,7 @@ private:
     State state_{State::HIDDEN};
     uint8_t current_alpha_{0};
     UINT current_dpi_{96};
+    double font_scale_{1.0};
     std::chrono::steady_clock::time_point state_start_tp_;
     std::chrono::steady_clock::time_point display_deadline_;
     uint32_t display_duration_ms_{3500};

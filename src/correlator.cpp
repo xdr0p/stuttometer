@@ -349,10 +349,12 @@ AttributionResult compute_attribution(const DiagnosticReport& report, uint32_t c
 
 CorrelationEngine::CorrelationEngine(
     const DriverSymbolResolver& driver_resolver,
-    const CorrelatorThresholds& thresholds
+    const CorrelatorThresholds& thresholds,
+    const AntimalwarePathResolver* path_resolver
 )
     : driver_resolver_(driver_resolver)
     , thresholds_(thresholds)
+    , path_resolver_(path_resolver)
     , cached_dwm_pid_(resolve_process_name_to_pid("dwm.exe"))
 {
 }
@@ -977,6 +979,16 @@ DiagnosticReport CorrelationEngine::correlate(
             ev.driver_module = "MsMpEng.exe / WdFilter.sys";
             ev.routine_address = "0x0000000000000000";
             ev.extra_info = "Real-time scan (" + std::to_string(cand.record.duration_us / 1000) + "ms)";
+            if (path_resolver_ != nullptr && cand.record.payload.payload_u64 != 0) {
+                wchar_t path_buf[260]{};
+                if (path_resolver_->resolve(cand.record.payload.payload_u64, cand.record.qpc_timestamp, path_buf)) {
+                    const std::string utf8_path = utf16_to_utf8(path_buf);
+                    if (!utf8_path.empty()) {
+                        ev.extra_info += " — ";
+                        ev.extra_info += utf8_path;
+                    }
+                }
+            }
             diag.evidence.push_back(std::move(ev));
         }
         hypotheses.push_back(std::move(diag));

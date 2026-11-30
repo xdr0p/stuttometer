@@ -57,6 +57,7 @@ constexpr int IDC_SET_COMBO_PRESET         = 2037;
 constexpr int IDC_SET_EDIT_JUDDER_MIN_ALT  = 2038;
 constexpr int IDC_SET_COMBO_AUTO_SAVE_MODE = 2039;
 constexpr int IDC_SET_CHK_TRANSITION_SALIENCE = 2040;
+constexpr int IDC_SET_COMBO_UI_SCALE          = 2041;
 
 
 
@@ -73,6 +74,7 @@ struct SettingsDialogState {
     bool advanced_unlocked{false};
 
     HWND h_hotkey_edit{nullptr};
+    HWND h_combo_ui_scale{nullptr};
     HWND h_chk_sound{nullptr};
     HWND h_chk_redact{nullptr};
     HWND h_chk_audio{nullptr};
@@ -111,6 +113,7 @@ struct SettingsDialogState {
     HWND h_btn_reset{nullptr};
     HWND h_btn_cancel{nullptr};
     HWND h_btn_save{nullptr};
+    HWND h_tooltip{nullptr};
 
     DetectionPreset current_preset{DetectionPreset::BALANCED};
     PacingProfile current_profile{PacingProfile::AUTO_ADAPTIVE};
@@ -542,6 +545,7 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     // ==========================================
     MoveWindow(state->h_hotkey_edit, L.c1_x + scale_dpi(140), L.r1_y, scale_dpi(110), L.ctrl_h, TRUE);
     apply_edit_centered_padding(state->h_hotkey_edit);
+    MoveWindow(state->h_combo_ui_scale, L.c1_x + scale_dpi(320), L.r1_y + scale_dpi(1), L.c1_w - scale_dpi(334), scale_dpi(150), TRUE);
 
     MoveWindow(state->h_chk_sound, L.c1_x + scale_dpi(14), L.r2_y + (L.ctrl_h - scale_dpi(18)) / 2, scale_dpi(18), scale_dpi(18), TRUE);
     state->rc_lbl_snd = { L.c1_x + scale_dpi(32), L.r2_y, (std::min<int>)(L.c1_x + scale_dpi(32) + static_cast<int>(sz_snd.cx) + scale_dpi(6), L.c1_x + L.c1_w - scale_dpi(14)), L.r2_y + L.ctrl_h };
@@ -698,6 +702,10 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             state->h_hotkey_edit = CreateWindowExW(0, L"EDIT", hk_str.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_CENTER | ES_READONLY, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_SET_HOTKEY_EDIT, NULL, NULL);
             SendMessageW(state->h_hotkey_edit, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(state->h_hotkey_edit, SettingsHotkeySubclassProc, IDC_SET_HOTKEY_EDIT, reinterpret_cast<DWORD_PTR>(state));
+
+            int scale_idx = (g_settings_config.ui_scale >= 1.375) ? 2 : ((g_settings_config.ui_scale >= 1.125) ? 1 : 0);
+            state->h_combo_ui_scale = create_dropdown(hwnd, IDC_SET_COMBO_UI_SCALE,
+                { L"Small (100%)", L"Medium (125%)", L"Large (150%)" }, scale_idx);
 
             state->h_chk_sound     = create_checkbox(hwnd, IDC_SET_CHK_SOUND,     g_sound_cues_enabled);
             state->h_chk_redact    = create_checkbox(hwnd, IDC_SET_CHK_REDACT,    g_settings_config.redact);
@@ -927,7 +935,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                                            CW_USEDEFAULT, CW_USEDEFAULT,
                                            hwnd, NULL, (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), NULL);
             if (hwnd_tt) {
+                state->h_tooltip = hwnd_tt;
                 SetWindowPos(hwnd_tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SendMessageW(hwnd_tt, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
                 auto add_hwnd_tool = [&](HWND hCtrl, const wchar_t* tip_text) {
                     if (!hCtrl || !tip_text) return;
                     TOOLINFOW ti{};
@@ -1065,6 +1075,8 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             RECT rc_lbl_hk = { L.c1_x + scale_dpi(14), L.r1_y, L.c1_x + scale_dpi(135), L.r1_y + L.ctrl_h };
             DrawTextW(mem_dc, L"Capture Hotkey:", -1, &rc_lbl_hk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            RECT rc_lbl_scale = { L.c1_x + scale_dpi(262), L.r1_y, L.c1_x + scale_dpi(316), L.r1_y + L.ctrl_h };
+            DrawTextW(mem_dc, L"Scale:", -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             DrawTextW(mem_dc, L"Enable Sound Cues", -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             DrawTextW(mem_dc, L"Redact Personal Info (usernames & paths)", -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             DrawTextW(mem_dc, L"Enable Audio Glitch Trigger", -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -1378,6 +1390,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             UINT new_dpi = LOWORD(wParam);
             create_theme_fonts(new_dpi);
             settings_dialog_apply_fonts(hwnd);
+            if (state && state->h_tooltip) {
+                SendMessageW(state->h_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
+            }
             const RECT* prcNewWindow = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(hwnd, NULL,
                 prcNewWindow->left,
@@ -1614,6 +1629,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 SendMessageW(state->h_chk_judder, BM_SETCHECK, BST_CHECKED, 0);
 
                 SendMessageW(state->h_chk_advanced, BM_SETCHECK, BST_UNCHECKED, 0);
+                SendMessageW(state->h_combo_ui_scale, CB_SETCURSEL, 0, 0);
                 state->advanced_unlocked = false;
                 g_advanced_unlocked = false;
                 update_settings_dependencies(state);
@@ -1769,12 +1785,51 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 g_settings_config.enable_judder_detection = (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 g_settings_config.enable_transition_salience = (SendMessageW(state->h_chk_transition_salience, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
+                int scale_sel = static_cast<int>(SendMessageW(state->h_combo_ui_scale, CB_GETCURSEL, 0, 0));
+                g_settings_config.ui_scale = (scale_sel == 2) ? 1.5 : ((scale_sel == 1) ? 1.25 : 1.0);
+
                 if (g_hwnd_main && IsWindow(g_hwnd_main)) {
                     UnregisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE);
                     if (!RegisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
                         append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
                         show_centered_message_box(hwnd, (L"Warning: The shortcut " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is currently in use by another application. Shortcut toggle capture will not be active until a different key is selected.").c_str(), L"Hotkey Conflict", MB_OK | MB_ICONWARNING);
                     }
+
+                    UINT main_dpi = GetDpiForWindow(g_hwnd_main);
+                    if (main_dpi == 0) main_dpi = 96;
+                    RECT work_area{};
+                    HMONITOR hMon = MonitorFromWindow(g_hwnd_main, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                        work_area = mi.rcWork;
+                    } else {
+                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
+                    }
+                    apply_effective_ui_scale(g_settings_config.ui_scale, main_dpi, work_area, MAIN_WINDOW_STYLE);
+                    create_theme_fonts(main_dpi);
+                    apply_fonts_to_main_controls();
+                    g_osd_toast.hide();
+
+                    RECT rc_outer = { 0, 0, scale_px(MAIN_BASE_CLIENT_W, main_dpi), scale_px(MAIN_BASE_CLIENT_H, main_dpi) };
+                    DWORD dwStyle = static_cast<DWORD>(GetWindowLongPtrW(g_hwnd_main, GWL_STYLE));
+                    DWORD dwExStyle = static_cast<DWORD>(GetWindowLongPtrW(g_hwnd_main, GWL_EXSTYLE));
+                    AdjustWindowRectExForDpi(&rc_outer, dwStyle, FALSE, dwExStyle, main_dpi);
+                    int win_w = rc_outer.right - rc_outer.left;
+                    int win_h = rc_outer.bottom - rc_outer.top;
+
+                    RECT rc_cur{};
+                    GetWindowRect(g_hwnd_main, &rc_cur);
+                    int pos_x = rc_cur.left;
+                    int pos_y = rc_cur.top;
+                    if (work_area.right > work_area.left && work_area.bottom > work_area.top) {
+                        if (pos_x + win_w > work_area.right)  pos_x = work_area.right - win_w;
+                        if (pos_y + win_h > work_area.bottom) pos_y = work_area.bottom - win_h;
+                        if (pos_x < work_area.left) pos_x = work_area.left;
+                        if (pos_y < work_area.top)  pos_y = work_area.top;
+                    }
+                    SetWindowPos(g_hwnd_main, NULL, pos_x, pos_y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+
                     update_metrics_text();
                     relayout_main_window();
                     if (g_h_list_stutters) InvalidateRect(g_h_list_stutters, NULL, TRUE);
@@ -1869,6 +1924,7 @@ void settings_dialog_apply_fonts(HWND hDlg) {
     struct FontEntry { HWND* handle; HFONT font; bool is_combo; };
     const FontEntry entries[] = {
         { &state->h_hotkey_edit,          g_font_ui_bold, false },
+        { &state->h_combo_ui_scale,       g_font_ui,      true  },
         { &state->h_chk_sound,            g_font_ui,      false },
         { &state->h_chk_redact,           g_font_ui,      false },
         { &state->h_chk_audio,            g_font_ui,      false },

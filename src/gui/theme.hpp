@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <cmath>
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -125,12 +126,26 @@ inline constexpr COLORREF COLOR_SEV_DANGER               = RGB(239, 68, 68);   /
 
 [[nodiscard]] HBRUSH get_severity_brush(MetricSeverity sev) noexcept;
 
-// DPI Tracking & Scaling
-extern UINT g_current_dpi;
+// Main Window Base Dimensions & Style (shared by startup, WM_GETMINMAXINFO, and UI scale clamping)
+inline constexpr int   MAIN_BASE_CLIENT_W = 1020;
+inline constexpr int   MAIN_BASE_CLIENT_H = 660;
+inline constexpr DWORD MAIN_WINDOW_STYLE  = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
 
-inline int scale_dpi(int px) {
-    return MulDiv(px, static_cast<int>(g_current_dpi), 96);
+// DPI Tracking & Scaling
+extern UINT   g_current_dpi;
+extern double g_ui_scale;
+
+[[nodiscard]] inline int scale_px(int px, UINT dpi) noexcept {
+    if (dpi == 0) dpi = 96;
+    return static_cast<int>(std::lround(MulDiv(px, static_cast<int>(dpi), 96) * g_ui_scale));
 }
+
+[[nodiscard]] inline int scale_dpi(int px) noexcept {
+    return scale_px(px, g_current_dpi);
+}
+
+// Clamps desired_scale so the main window fits inside work_area (floor 1.0), assigns g_ui_scale, and returns it.
+double apply_effective_ui_scale(double desired_scale, UINT dpi, const RECT& work_area, DWORD main_style) noexcept;
 
 // Cached Theme Fonts
 extern HFONT g_font_title;

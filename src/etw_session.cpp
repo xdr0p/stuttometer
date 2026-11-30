@@ -507,6 +507,7 @@ void EtwSessionManager::active_flush_worker_loop() {
             in_flight_present_.evict_stale(current_qpc, present_max_age_qpc, [](const PresentInFlight& p) { return p.start_qpc; });
             in_flight_disk_.evict_stale(current_qpc, disk_max_age_qpc, [](const DiskInFlight& d) { return d.start_qpc; });
             in_flight_scans_.evict_stale(current_qpc, scan_max_age_qpc, [](const AntimalwareScanInFlight& s) { return s.start_qpc; });
+            antimalware_paths_.evict_stale(current_qpc, scan_max_age_qpc, [](const AntimalwarePathEntry& e) { return e.timestamp_qpc; });
             in_flight_pso_table_.evict_stale(current_qpc, pso_max_age_qpc, [](const PsoInFlight& p) { return p.start_qpc; });
             in_flight_ws_trims_.evict_stale(current_qpc, ws_trim_max_age_qpc, [](const WorkingSetTrimInFlight& w) { return w.start_qpc; });
             in_flight_threads_.evict_stale(current_qpc, thread_max_age_qpc, [](const ThreadSwitchOut& t) { return t.qpc; });

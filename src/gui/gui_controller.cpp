@@ -408,7 +408,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
     DriverSymbolResolver driver_resolver;
     CorrelatorThresholds thresholds = session_helpers::make_correlator_thresholds(config);
-    CorrelationEngine correlator(driver_resolver, thresholds);
+    CorrelationEngine correlator(driver_resolver, thresholds, session_mgr.get());
 
     // Dedicated background thread for asynchronous process name watcher (zero jitter on trigger loop)
     if (!config.target_process_name.empty()) {

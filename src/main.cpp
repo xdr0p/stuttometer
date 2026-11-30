@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
     stuttometer::DriverSymbolResolver driver_resolver;
     stuttometer::CorrelatorThresholds thresholds = stuttometer::session_helpers::make_correlator_thresholds(config);
 
-    stuttometer::CorrelationEngine correlator(driver_resolver, thresholds);
+    stuttometer::CorrelationEngine correlator(driver_resolver, thresholds, &session_mgr);
     stuttometer::JsonReporter reporter(config.redact_addresses);
 
     stuttometer::SessionBundleWriter bundle_writer;

@@ -12,6 +12,7 @@
 #include "gui_string_utils.hpp"
 #include "stuttometer/internal/display_strings.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
+#include "stuttometer/trigger_engine.hpp"
 #include "resource.h"
 
 #include <windows.h>
@@ -35,6 +36,28 @@
 #include <cstring>
 
 namespace stuttometer::gui {
+
+static HWND g_h_sev_tooltip = nullptr;
+static std::wstring g_sev_tooltip_text;
+
+static void update_severity_filter_tooltip() {
+    TriggerConfig tc{};
+    apply_detection_preset(g_settings_config.detection_preset, tc);
+
+    g_sev_tooltip_text =
+        L"Filters which captured reports are displayed in the list. "
+        L"Detection sensitivity and minor-event capture are controlled by the Detection Preset in Settings.";
+
+    if (g_settings_config.list_severity_filter == ReportSeverity::ALL &&
+        tc.min_report_severity > ReportSeverity::ALL) {
+        const wchar_t* gated_label = (tc.min_report_severity == ReportSeverity::DANGER)
+            ? L"events below Severe"
+            : L"events below Noticeable";
+        g_sev_tooltip_text += L"\nNote: The active preset gates out ";
+        g_sev_tooltip_text += gated_label;
+        g_sev_tooltip_text += L" before reporting; switch to Forensic in Settings to capture all events.";
+    }
+}
 
 // Fixed-width geometry helper for the real-time status pill in the top header
 static RECT get_status_pill_rect(int client_width) {
@@ -898,18 +921,18 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
     switch (uMsg) {
         // INTENTIONAL DESIGN DECISION: Fixed Window Dimensions
         // The GUI uses a carefully crafted, high-density dashboard layout. Window resizing is 
-        // deliberately locked to the exact DPI-scaled base size (1020x660 @ 96 DPI) using ptMinTrackSize 
-        // and ptMaxTrackSize to prevent layout distortion and maintain pixel-perfect visual aesthetics.
+        // deliberately locked to the exact DPI- and UI-scale-adjusted base size (1020x660 @ 96 DPI, 1.0x)
+        // using ptMinTrackSize and ptMaxTrackSize to prevent layout distortion and maintain pixel-perfect aesthetics.
         case WM_GETMINMAXINFO: {
             LPMINMAXINFO mmi = (LPMINMAXINFO)lParam;
             UINT dpi = GetDpiForWindow(hwnd);
             if (dpi == 0) dpi = 96;
-            int base_w = MulDiv(1020, dpi, 96);
-            int base_h = MulDiv(660, dpi, 96);
+            int base_w = scale_px(MAIN_BASE_CLIENT_W, dpi);
+            int base_h = scale_px(MAIN_BASE_CLIENT_H, dpi);
             RECT rc = { 0, 0, base_w, base_h };
             DWORD dwStyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
             DWORD dwExStyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            AdjustWindowRectEx(&rc, dwStyle, FALSE, dwExStyle);
+            AdjustWindowRectExForDpi(&rc, dwStyle, FALSE, dwExStyle, dpi);
             int win_w = rc.right - rc.left;
             int win_h = rc.bottom - rc.top;
             mmi->ptMinTrackSize.x = win_w;
@@ -990,7 +1013,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             EnableWindow(g_h_btn_clear, FALSE);
 
             // Severity Filter Combobox (Positioned on Configuration Card)
-            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", L"Filter:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", L"Show:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_sev_filter, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_sev_filter);
 
@@ -1007,6 +1030,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SendMessageW(g_h_combo_sev_filter, CB_SETCURSEL, sev_idx, 0);
             apply_control_dark_theme(g_h_combo_sev_filter);
             SetWindowSubclass(g_h_combo_sev_filter, DarkComboSubclassProc, IDC_COMBO_SEVERITY_FILTER, 0);
+
+            g_h_sev_tooltip = CreateWindowExW(
+                WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL,
+                WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, NULL, reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE)), NULL);
+            if (g_h_sev_tooltip) {
+                SendMessageW(g_h_sev_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
+                TOOLINFOW ti{};
+                ti.cbSize = sizeof(ti);
+                ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+                ti.hwnd = hwnd;
+                ti.uId = reinterpret_cast<UINT_PTR>(g_h_combo_sev_filter);
+                ti.lpszText = LPSTR_TEXTCALLBACKW;
+                SendMessageW(g_h_sev_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            }
 
             // Inspector Header Action Buttons
             g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", L"Copy Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
@@ -1090,8 +1129,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             apply_control_dark_theme(g_h_edit_inspector);
             SetWindowSubclass(g_h_edit_inspector, ReportInspectorSubclassProc, IDC_EDIT_INSPECTOR, 0);
 
-            // Load persistent user configuration after controls are created
-            load_user_settings();
+            // Persistent user configuration was loaded in wWinMain prior to window sizing
+            update_severity_filter_tooltip();
             update_metrics_text();
 
             // Register Hotkey with loaded configuration
@@ -1387,6 +1426,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 case IDC_BTN_SETTINGS: {
                     ShowSettingsDialog(hwnd);
+                    update_severity_filter_tooltip();
+                    if (g_h_sev_tooltip) {
+                        SendMessageW(g_h_sev_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
+                    }
                     break;
                 }
 
@@ -1541,6 +1584,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         else if (sel == 2) g_settings_config.list_severity_filter = ReportSeverity::DANGER;
                         else g_settings_config.list_severity_filter = ReportSeverity::WARNING;
                         refresh_stutter_listview();
+                        update_severity_filter_tooltip();
                     } else if (wmEvent == CBN_DROPDOWN) {
                         apply_combo_popup_border(g_h_combo_sev_filter, COLOR_TEXT_LABEL);
                     }
@@ -1552,6 +1596,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         case WM_NOTIFY: {
             LPNMHDR pnm = reinterpret_cast<LPNMHDR>(lParam);
+            if (pnm->code == TTN_GETDISPINFOW && g_h_sev_tooltip != nullptr && pnm->hwndFrom == g_h_sev_tooltip) {
+                auto* pdi = reinterpret_cast<LPNMTTDISPINFOW>(lParam);
+                pdi->lpszText = const_cast<LPWSTR>(g_sev_tooltip_text.c_str());
+                pdi->hinst = nullptr;
+                return 0;
+            }
             if (pnm->idFrom == IDC_LIST_STUTTERS) {
                 if (pnm->code == LVN_ITEMCHANGED) {
                     LPNMLISTVIEW pnmlv = reinterpret_cast<LPNMLISTVIEW>(lParam);
@@ -1667,14 +1717,39 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         case WM_DPICHANGED: {
             UINT new_dpi = LOWORD(wParam);
-            update_fonts_for_dpi(new_dpi);
             const RECT* prcNewWindow = reinterpret_cast<const RECT*>(lParam);
-            SetWindowPos(hwnd, NULL,
-                prcNewWindow->left,
-                prcNewWindow->top,
-                prcNewWindow->right - prcNewWindow->left,
-                prcNewWindow->bottom - prcNewWindow->top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
+
+            RECT work_area{};
+            HMONITOR hMon = MonitorFromRect(prcNewWindow, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                work_area = mi.rcWork;
+            } else {
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
+            }
+
+            apply_effective_ui_scale(g_settings_config.ui_scale, new_dpi, work_area, MAIN_WINDOW_STYLE);
+            update_fonts_for_dpi(new_dpi);
+            g_osd_toast.hide();
+
+            RECT rc_outer = { 0, 0, scale_px(MAIN_BASE_CLIENT_W, new_dpi), scale_px(MAIN_BASE_CLIENT_H, new_dpi) };
+            DWORD dwStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+            DWORD dwExStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+            AdjustWindowRectExForDpi(&rc_outer, dwStyle, FALSE, dwExStyle, new_dpi);
+            int win_w = rc_outer.right - rc_outer.left;
+            int win_h = rc_outer.bottom - rc_outer.top;
+
+            int pos_x = prcNewWindow->left;
+            int pos_y = prcNewWindow->top;
+            if (work_area.right > work_area.left && work_area.bottom > work_area.top) {
+                if (pos_x + win_w > work_area.right)  pos_x = work_area.right - win_w;
+                if (pos_y + win_h > work_area.bottom) pos_y = work_area.bottom - win_h;
+                if (pos_x < work_area.left) pos_x = work_area.left;
+                if (pos_y < work_area.top)  pos_y = work_area.top;
+            }
+
+            SetWindowPos(hwnd, NULL, pos_x, pos_y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
             RECT client_rc;
             GetClientRect(hwnd, &client_rc);
             layout_controls(hwnd, client_rc.right - client_rc.left, client_rc.bottom - client_rc.top);
@@ -1955,6 +2030,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         return 1;
     }
 
+    // Load user settings before initial window sizing so persisted ui_scale applies on first paint
+    stuttometer::gui::load_user_settings();
+
     UINT init_dpi = GetDpiForSystem();
     if (init_dpi == 0) {
         init_dpi = 96;
@@ -1964,21 +2042,29 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
             ReleaseDC(NULL, screen);
         }
     }
-    int base_w = MulDiv(1020, init_dpi, 96);
-    int base_h = MulDiv(660, init_dpi, 96);
+
+    // Query work area before sizing so ui_scale can be clamped to fit the screen
+    RECT work_area{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
+    stuttometer::gui::apply_effective_ui_scale(
+        stuttometer::gui::g_settings_config.ui_scale,
+        init_dpi,
+        work_area,
+        stuttometer::gui::MAIN_WINDOW_STYLE);
+
+    int base_w = stuttometer::gui::scale_px(stuttometer::gui::MAIN_BASE_CLIENT_W, init_dpi);
+    int base_h = stuttometer::gui::scale_px(stuttometer::gui::MAIN_BASE_CLIENT_H, init_dpi);
 
     RECT rc = { 0, 0, base_w, base_h };
     // INTENTIONAL DESIGN DECISION:
     // Fixed window style (no WS_THICKFRAME / WS_MAXIMIZEBOX) guarantees a locked, clean dashboard window.
-    DWORD dwStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-    AdjustWindowRectEx(&rc, dwStyle, FALSE, 0);
+    DWORD dwStyle = stuttometer::gui::MAIN_WINDOW_STYLE;
+    AdjustWindowRectExForDpi(&rc, dwStyle, FALSE, 0, init_dpi);
 
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
 
     // Center window on screen work area (accounting for Windows taskbar)
-    RECT work_area{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
     int screen_w = work_area.right - work_area.left;
     int screen_h = work_area.bottom - work_area.top;
     int pos_x = work_area.left + (screen_w > win_w ? (screen_w - win_w) / 2 : 0);

@@ -104,6 +104,9 @@ struct GuiConfig {
     bool present_threshold_manual{false};
     bool smi_threshold_manual{false};
 
+    // Global UI Scale Factor (1.0 = Small, 1.25 = Medium, 1.5 = Large)
+    double ui_scale{1.0};
+
     bool operator==(const GuiConfig& other) const = default;
 };
 

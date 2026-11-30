@@ -114,18 +114,19 @@ void OsdToast::recreate_fonts(UINT dpi) noexcept {
     try {
         if (dpi == 0) dpi = 96;
         current_dpi_ = dpi;
+        font_scale_ = g_ui_scale;
 
         if (font_title_) { DeleteObject(font_title_); font_title_ = nullptr; }
         if (font_main_)  { DeleteObject(font_main_);  font_main_  = nullptr; }
         if (font_sub_)   { DeleteObject(font_sub_);   font_sub_   = nullptr; }
 
-        font_title_ = CreateFontW(-MulDiv(13, dpi, 96), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        font_title_ = CreateFontW(-scale_px(13, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        font_main_  = CreateFontW(-MulDiv(11, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        font_main_  = CreateFontW(-scale_px(11, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        font_sub_   = CreateFontW(-MulDiv(10, dpi, 96), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        font_sub_   = CreateFontW(-scale_px(10, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     } catch (...) {
@@ -393,13 +394,13 @@ void OsdToast::update_position(OsdPosition position, uint32_t target_pid) noexce
 
         UINT dpi = GetDpiForWindow(hwnd_);
         if (dpi == 0) dpi = 96;
-        if (dpi != current_dpi_) {
+        if (dpi != current_dpi_ || font_scale_ != g_ui_scale) {
             recreate_fonts(dpi);
         }
 
-        int toast_w = MulDiv(360, dpi, 96);
-        int toast_h = MulDiv(80, dpi, 96);
-        int pad = MulDiv(24, dpi, 96);
+        int toast_w = scale_px(360, dpi);
+        int toast_h = scale_px(80, dpi);
+        int pad = scale_px(24, dpi);
 
         int x = 0;
         int y = 0;
@@ -447,16 +448,16 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         std::wstring attr_tag = attribution_display_label(current_data_.attribution);
 
         UINT dpi = current_dpi_ > 0 ? current_dpi_ : 96;
-        int stripe_w = MulDiv(5, dpi, 96);
-        int pad_left = MulDiv(16, dpi, 96);
-        int pad_right = MulDiv(14, dpi, 96);
-        int r1_top = MulDiv(8, dpi, 96);
-        int r1_bot = MulDiv(28, dpi, 96);
-        int r2_top = MulDiv(30, dpi, 96);
-        int r2_bot = MulDiv(52, dpi, 96);
-        int r3_top = MulDiv(54, dpi, 96);
-        int r3_bot = MulDiv(74, dpi, 96);
-        int callout_w = MulDiv(156, dpi, 96);
+        int stripe_w = scale_px(5, dpi);
+        int pad_left = scale_px(16, dpi);
+        int pad_right = scale_px(14, dpi);
+        int r1_top = scale_px(8, dpi);
+        int r1_bot = scale_px(28, dpi);
+        int r2_top = scale_px(30, dpi);
+        int r2_bot = scale_px(52, dpi);
+        int r3_top = scale_px(54, dpi);
+        int r3_bot = scale_px(74, dpi);
+        int callout_w = scale_px(156, dpi);
 
         // Fill background (cached brush)
         FillRect(mem_dc, &rc, br_bg_);
@@ -478,7 +479,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         SetTextColor(mem_dc, col_text_pri);
 
         std::wstring proc_w = utf8_to_wide(current_data_.process_name);
-        RECT rc_proc = { pad_left, r1_top, width - callout_w - MulDiv(8, dpi, 96), r1_bot };
+        RECT rc_proc = { pad_left, r1_top, width - callout_w - scale_px(8, dpi), r1_bot };
         DrawTextW(mem_dc, proc_w.c_str(), -1, &rc_proc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // Nit 2 Fix: OSD Duration Display for Audio Glitch vs Stutter
@@ -513,7 +514,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         SelectObject(mem_dc, font_sub_);
         SetTextColor(mem_dc, COLOR_TEXT_LABEL);
 
-        int conf_w = MulDiv(80, dpi, 96);
+        int conf_w = scale_px(80, dpi);
         RECT rc_tag = { pad_left, r3_top, width - pad_right - conf_w, r3_bot };
         DrawTextW(mem_dc, attr_tag.c_str(), -1, &rc_tag, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 

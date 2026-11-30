@@ -9,6 +9,7 @@
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/transition_thresholds.hpp"
+#include "stuttometer/internal/redaction_utils.hpp"
 #include <iostream>
 #include <new>
 #include <cstdlib>
@@ -2872,6 +2873,57 @@ int main() {
         test_event_context_approved_coverage_scaling();
         test_event_context_probe_tier_ladder();
         test_phase4_attribution_and_calibration();
+        // Defender path resolver & NT device path redaction
+        {
+            std::cout << "[TEST] Verifying AntimalwarePathResolver & NT path redaction...\n";
+            struct StubAmResolver : public stuttometer::AntimalwarePathResolver {
+                bool resolve(uint64_t token, uint64_t expected_qpc, wchar_t (&out_path)[260]) const noexcept override {
+                    if (token == 0x1234ULL && expected_qpc == 2000000ULL) {
+                        const wchar_t p[] = L"\\Device\\HarddiskVolume3\\Users\\Alice\\shader.bin";
+                        std::memcpy(out_path, p, sizeof(p));
+                        return true;
+                    }
+                    return false;
+                }
+            } am_stub;
+
+            stuttometer::DriverSymbolResolver sym_res;
+            stuttometer::CorrelationEngine engine(sym_res, {}, &am_stub);
+
+            stuttometer::TriggerInfo trig{};
+            trig.trigger_timestamp_qpc = 2050000ULL;
+            trig.duration_ms = 35.0;
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+
+            stuttometer::EtwEventRecord am{};
+            am.category = static_cast<uint16_t>(stuttometer::EventCategory::ANTIMALWARE_SCAN);
+            am.qpc_timestamp = 2000000ULL;
+            am.duration_us = 25000;
+            am.payload.payload_u64 = 0x1234ULL;
+
+            auto rep = engine.correlate({ am }, trig, 10000000ULL);
+            STUTTO_ASSERT(!rep.diagnoses.empty());
+            STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "antimalware_interference");
+            STUTTO_ASSERT(!rep.diagnoses[0].evidence.empty());
+            const std::string& extra = rep.diagnoses[0].evidence[0].extra_info;
+            STUTTO_ASSERT(extra.find("\\Device\\HarddiskVolume3\\Users\\Alice\\shader.bin") != std::string::npos);
+
+            // Redact NT device paths, object-namespace paths, and truncated root-preserved paths
+            const std::string redacted = stuttometer::redact_paths_and_usernames_in_text(extra);
+            STUTTO_ASSERT(redacted.find("HarddiskVolume3") == std::string::npos);
+            STUTTO_ASSERT(redacted.find("Alice") == std::string::npos);
+            STUTTO_ASSERT(redacted.find("[PATH_REDACTED]") != std::string::npos);
+
+            STUTTO_ASSERT(stuttometer::redact_paths_and_usernames_in_text("\\??\\C:\\Games\\test.exe") == "[PATH_REDACTED]");
+            STUTTO_ASSERT(stuttometer::redact_paths_and_usernames_in_text("\\SystemRoot\\System32\\ntoskrnl.exe") == "[PATH_REDACTED]");
+            STUTTO_ASSERT(stuttometer::redact_paths_and_usernames_in_text("\\Device\\HarddiskVolume3\\\xE2\x80\xA6\\deep.dxil") == "[PATH_REDACTED]");
+
+            // Stale QPC mismatch -> path omitted, duration preserved
+            am.qpc_timestamp = 2000001ULL;
+            auto rep_stale = engine.correlate({ am }, trig, 10000000ULL);
+            STUTTO_ASSERT(rep_stale.diagnoses[0].evidence[0].extra_info == "Real-time scan (25ms)");
+            std::cout << "  -> AntimalwarePathResolver & NT path redaction PASSED.\n";
+        }
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

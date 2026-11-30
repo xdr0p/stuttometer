@@ -1,9 +1,12 @@
 #include "theme.hpp"
+#include <algorithm>
 #include <vector>
 
 namespace stuttometer::gui {
 
-UINT g_current_dpi = 96;
+UINT   g_current_dpi   = 96;
+double g_ui_scale      = 1.0;
+static double g_font_ui_scale = 1.0;
 
 HFONT g_font_title = nullptr;
 HFONT g_font_ui = nullptr;
@@ -65,15 +68,46 @@ void apply_window_dark_titlebar(HWND hwnd) {
     (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref, sizeof(corner_pref));
 }
 
+double apply_effective_ui_scale(double desired_scale, UINT dpi, const RECT& work_area, DWORD main_style) noexcept {
+    if (dpi == 0) dpi = 96;
+    const double clamped_desired = std::clamp(desired_scale, 1.0, 1.5);
+    const int work_w = static_cast<int>(work_area.right - work_area.left);
+    const int work_h = static_cast<int>(work_area.bottom - work_area.top);
+
+    auto fits_work_area = [&](double s) -> bool {
+        if (work_w <= 0 || work_h <= 0) return true;
+        const int cw = static_cast<int>(std::lround(MulDiv(MAIN_BASE_CLIENT_W, static_cast<int>(dpi), 96) * s));
+        const int ch = static_cast<int>(std::lround(MulDiv(MAIN_BASE_CLIENT_H, static_cast<int>(dpi), 96) * s));
+        RECT rc = { 0, 0, cw, ch };
+        AdjustWindowRectExForDpi(&rc, main_style, FALSE, 0, dpi);
+        return (rc.right - rc.left) <= work_w && (rc.bottom - rc.top) <= work_h;
+    };
+
+    double effective = clamped_desired;
+    if (!fits_work_area(effective)) {
+        double lo = 1.0;
+        double hi = clamped_desired;
+        for (int i = 0; i < 16; ++i) {
+            const double mid = 0.5 * (lo + hi);
+            if (fits_work_area(mid)) lo = mid;
+            else hi = mid;
+        }
+        effective = lo;
+    }
+    g_ui_scale = effective;
+    return effective;
+}
+
 void create_theme_fonts(UINT dpi) {
-    if (g_current_dpi == dpi && g_font_ui != nullptr) {
+    if (g_current_dpi == dpi && g_font_ui_scale == g_ui_scale && g_font_ui != nullptr) {
         return;
     }
     g_current_dpi = dpi;
-    int scale_title = MulDiv(18, dpi, 96);
-    int scale_ui = MulDiv(14, dpi, 96);
-    int scale_ui_sm = MulDiv(12, dpi, 96);
-    int scale_mono = MulDiv(13, dpi, 96);
+    g_font_ui_scale = g_ui_scale;
+    int scale_title = scale_px(18, dpi);
+    int scale_ui    = scale_px(14, dpi);
+    int scale_ui_sm = scale_px(12, dpi);
+    int scale_mono  = scale_px(13, dpi);
 
     HFONT old_title = g_font_title;
     HFONT old_ui = g_font_ui;

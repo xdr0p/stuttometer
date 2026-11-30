@@ -1,4 +1,5 @@
 #include "gui_helpers.hpp"
+#include "theme.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <commdlg.h>
 
@@ -180,8 +181,8 @@ RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwS
     UINT dpi = parent ? GetDpiForWindow(parent) : 96;
     if (dpi == 0) dpi = 96;
 
-    int client_w = MulDiv(base_w, dpi, 96);
-    int client_h = MulDiv(base_h, dpi, 96);
+    int client_w = scale_px(base_w, dpi);
+    int client_h = scale_px(base_h, dpi);
 
     RECT rc = { 0, 0, client_w, client_h };
     AdjustWindowRectEx(&rc, dwStyle, FALSE, 0);
