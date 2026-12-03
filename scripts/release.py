@@ -310,9 +310,25 @@ def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
                 status, data = _vt_request(f"https://www.virustotal.com/api/v3/files/{sha256}", vt_api_key)
                 if status == 200 and data:
                     stats = data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
-                    if stats:
-                        vt_label = _format_vt_stats(stats)
+                    vt_label = _format_vt_stats(stats)
+                    if vt_label != "Pending":
                         print(f"  [VT] {aname}: existing report {vt_label} ({sha256[:12]}...)")
+                    else:
+                        print(f"  [VT] {aname}: existing report pending, polling ({sha256[:12]}...)...")
+                        for attempt in range(1, 13):
+                            rate_limit_wait()
+                            p_status, p_data = _vt_request(
+                                f"https://www.virustotal.com/api/v3/files/{sha256}",
+                                vt_api_key,
+                            )
+                            if p_status == 200 and p_data:
+                                p_stats = p_data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+                                p_label = _format_vt_stats(p_stats)
+                                if p_label != "Pending":
+                                    vt_label = p_label
+                                    print(f"  [VT] {aname}: scan complete -> {vt_label}")
+                                    break
+                            print(f"  [VT] {aname}: waiting for analysis ({attempt}/12)...")
                 else:
                     print(f"  [VT] Uploading {aname} ({os.path.getsize(fpath)} bytes)...")
                     rate_limit_wait()
