@@ -457,8 +457,20 @@ def main():
     parser.add_argument("--allow-stray-versions", action="store_true", help="Allow release even if stray old version literals are found")
     parser.add_argument("--allow-downgrade", action="store_true", help="Allow target version <= current version")
     parser.add_argument("--skip-vt", action="store_true", help="Skip VirusTotal API upload/scan (still includes SHA-256 checksums and VT links)")
+    parser.add_argument("--allow-empty-notes", action="store_true", help="Allow publishing a GitHub release without --notes")
 
     args = parser.parse_args()
+
+    notes = args.notes.strip()
+    if notes and os.path.exists(notes):
+        with open(notes, "r", encoding="utf-8") as f:
+            notes = f.read().strip()
+
+    if not args.dry_run and not args.skip_push and not args.allow_empty_notes and not notes:
+        parser.error(
+            "Release notes are required when publishing to GitHub. "
+            "Pass --notes \"...\" or --notes path/to/notes.md (or --allow-empty-notes to override)."
+        )
 
     current_ver = get_current_version()
     print(f"[INFO] Current Stuttometer version: v{current_ver}")
@@ -525,11 +537,6 @@ def main():
 
     # Step 7: Publish GitHub Release
     print("\n=== Step 6: Publishing GitHub Release ===")
-    notes = args.notes
-    if notes and os.path.exists(notes):
-        with open(notes, "r", encoding="utf-8") as f:
-            notes = f.read()
-
     publish_github_release(target_ver, args.title, notes, skip_vt=args.skip_vt)
 
 
