@@ -386,8 +386,9 @@ private:
     std::atomic<TriggerSource> active_source_{TriggerSource::NONE};
     std::atomic<uint64_t> suppressed_triggers_{0};
 
-    // Staged GPU trigger upgrade duration during COLLECTING_POST phase (thread-safe lock-free)
-    std::atomic<uint32_t> staged_gpu_duration_us_{0};
+    // Staged GPU trigger upgrade payload during COLLECTING_POST phase:
+    // [TID: 32-bit][CPU: 8-bit][Duration us: 24-bit] (thread-safe lock-free)
+    std::atomic<uint64_t> staged_gpu_payload_{0};
 
     // Stored trigger metadata populated under CLAIMED state, published lock-free via seqlock
     alignas(64) std::atomic<uint64_t> active_trigger_seq_{0};

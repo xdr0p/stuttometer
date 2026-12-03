@@ -372,15 +372,14 @@ static inline uint64_t make_pso_key(uint32_t tid, uint64_t pso_ptr) noexcept {
     return (k == 0) ? 1ULL : k;
 }
 
-// Clamped QPC-delta -> microseconds. Returns 0 if end < start, or if the delta
-// exceeds cap_us. Zero-alloc, noexcept. Used by every kernel-duration handler
-// EXCEPT CSwitch (see etw_handlers_kernel_mof.cpp: CSwitch saturates, does not zero).
+// Clamped QPC-delta -> microseconds. Returns 0 if end < start, and saturates
+// to cap_us if the delta exceeds cap_us. Zero-alloc, noexcept.
 [[nodiscard]] inline uint32_t clamped_qpc_delta_us(
     uint64_t end_qpc, uint64_t start_qpc, uint64_t qpc_freq, uint64_t cap_us
 ) noexcept {
     if (end_qpc < start_qpc) return 0;
     const uint64_t d = static_cast<uint64_t>(qpc_delta_to_us(end_qpc - start_qpc, qpc_freq));
-    return (d <= cap_us) ? static_cast<uint32_t>(d) : 0U;
+    return static_cast<uint32_t>(std::min(d, cap_us));
 }
 
 // Provider enablement tracking for diagnostic visibility

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include "stuttometer/constants.hpp"
 #include "stuttometer/etw_session.hpp"
@@ -73,9 +74,8 @@ void EtwSessionManager::handle_kernel_memory_event(
             std::memcpy(&dur_us, raw + 0, sizeof(uint64_t));
             std::memcpy(&total_bytes, raw + 8, sizeof(uint64_t));
 
-            // Payload-supplied duration (NOT a QPC delta). Cap applies to raw field.
-            rec.duration_us = (dur_us <= KERNEL_SINGLE_EVENT_CAP_US)
-                ? static_cast<uint32_t>(dur_us) : 0U;
+            // Payload-supplied duration (NOT a QPC delta). Saturate at cap.
+            rec.duration_us = static_cast<uint32_t>(std::min(dur_us, KERNEL_SINGLE_EVENT_CAP_US));
             rec.auxiliary_data = total_bytes;
             rec.flags = EventFlags::MEM_PHYSICAL_CONTIGUOUS;
             data_ok = true;

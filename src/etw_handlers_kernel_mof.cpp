@@ -251,11 +251,7 @@ void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRec
                 if (ctx.timestamp >= initial_time_ft) {
                     const uint64_t dur_100ns = ctx.timestamp - initial_time_ft;
                     const uint64_t dur_us = dur_100ns / 10;
-                    if (dur_us <= KERNEL_SINGLE_EVENT_CAP_US) {
-                        rec.duration_us = static_cast<uint32_t>(dur_us);
-                    } else {
-                        rec.duration_us = 0;
-                    }
+                    rec.duration_us = static_cast<uint32_t>(std::min(dur_us, KERNEL_SINGLE_EVENT_CAP_US));
                 } else {
                     rec.duration_us = 0;
                 }

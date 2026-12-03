@@ -116,8 +116,9 @@ public:
                 if (s < expected_writing) {
                     const uint64_t cur_w = write_pos_.load(std::memory_order_acquire);
                     if (cur_w > r && (cur_w - r) >= CAPACITY) {
-                        dropped_filtered_.fetch_add(1, std::memory_order_relaxed);
-                        read_pos_.store(r + 1, std::memory_order_release);
+                        const uint64_t safe_r = cur_w - CAPACITY + 1;
+                        dropped_filtered_.fetch_add(safe_r - r, std::memory_order_relaxed);
+                        read_pos_.store(safe_r, std::memory_order_release);
                         continue;
                     }
                     return false;
@@ -125,8 +126,7 @@ public:
                 continue;
             }
             if (seq1 > expected_ready) {
-                dropped_filtered_.fetch_add(1, std::memory_order_relaxed);
-                read_pos_.store(r + 1, std::memory_order_release);
+                advance_past_lapped(r);
                 continue;
             }
 
@@ -136,8 +136,7 @@ public:
 
             const uint64_t seq2 = cell.sequence.load(std::memory_order_acquire);
             if (seq2 != seq1) {
-                dropped_filtered_.fetch_add(1, std::memory_order_relaxed);
-                read_pos_.store(r + 1, std::memory_order_release);
+                advance_past_lapped(r);
                 continue;
             }
 
@@ -175,6 +174,16 @@ public:
     }
 
 private:
+    /// Advances read_pos_ past a lapped/torn slot, fast-forwarding to the oldest
+    /// un-lapped ticket when write_pos_ is at least CAPACITY ahead of r.
+    void advance_past_lapped(uint64_t r) noexcept {
+        const uint64_t cur_w = write_pos_.load(std::memory_order_acquire);
+        const uint64_t safe_r = (cur_w > r && (cur_w - r) >= CAPACITY)
+            ? (cur_w - CAPACITY + 1) : (r + 1);
+        dropped_filtered_.fetch_add(safe_r - r, std::memory_order_relaxed);
+        read_pos_.store(safe_r, std::memory_order_release);
+    }
+
     struct alignas(64) Cell {
         std::atomic<uint64_t> sequence{0};
         FilteredEvent event{};

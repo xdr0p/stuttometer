@@ -144,6 +144,44 @@ void test_abandoned_ticket_wraparound_recovery() {
     STUTTO_ASSERT(ring.dropped_filtered() == 1);
 }
 
+void test_heavily_lapped_fast_forward() {
+    std::cout << "[TEST] Running test_heavily_lapped_fast_forward...\n";
+    FilteredEventRing ring;
+
+    // Push CAPACITY + 500 events without popping so reader at r=0 is lapped by 500 slots.
+    constexpr uint64_t OVERRUN = 500;
+    for (uint64_t i = 0; i < FilteredEventRing::CAPACITY + OVERRUN; ++i) {
+        FilteredEvent ev{};
+        ev.qpc_timestamp = i + 1;
+        ring.push(ev);
+    }
+
+    // First pop must fast-forward directly to cur_w - CAPACITY + 1 (ticket OVERRUN + 1)
+    // in a single pass, accounting all skipped slots in dropped_filtered().
+    FilteredEvent out{};
+    STUTTO_ASSERT(ring.pop(out));
+    constexpr uint64_t EXPECTED_FIRST_TICKET = OVERRUN + 1;
+    STUTTO_ASSERT(out.qpc_timestamp == EXPECTED_FIRST_TICKET + 1);
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == EXPECTED_FIRST_TICKET + 1);
+    STUTTO_ASSERT(ring.dropped_filtered() == EXPECTED_FIRST_TICKET);
+
+    // Also verify seq1 < expected_writing fast-forward when unstarted slot is lapped by > CAPACITY.
+    FilteredEventRing ring2;
+    constexpr uint64_t JUMP_TARGET = OVERRUN + 1;
+    FilteredEvent ev_target{};
+    ev_target.qpc_timestamp = 9999;
+    ring2.set_cell_event_for_test(JUMP_TARGET, ev_target);
+    ring2.set_cell_sequence_for_test(JUMP_TARGET, (JUMP_TARGET * 2) + 2);
+    ring2.set_read_pos_for_test(0);
+    ring2.set_write_pos_for_test(FilteredEventRing::CAPACITY + OVERRUN);
+
+    FilteredEvent out2{};
+    STUTTO_ASSERT(ring2.pop(out2));
+    STUTTO_ASSERT(out2.qpc_timestamp == 9999);
+    STUTTO_ASSERT(ring2.get_read_pos_for_test() == JUMP_TARGET + 1);
+    STUTTO_ASSERT(ring2.dropped_filtered() == JUMP_TARGET);
+}
+
 void test_mpsc_concurrency_stress() {
     std::cout << "[TEST] Running test_mpsc_concurrency_stress (4 producers, 4000 total events)...\n";
     FilteredEventRing ring;
@@ -340,6 +378,7 @@ int main() {
         test_inflight_ticket_hold();
         test_lapped_cell_drain();
         test_abandoned_ticket_wraparound_recovery();
+        test_heavily_lapped_fast_forward();
         test_mpsc_concurrency_stress();
         test_trigger_engine_preclaim_gate();
         test_diagnostic_toggles();

@@ -456,9 +456,13 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
     if (current == TriggerState::COLLECTING_POST && active_source_.load(std::memory_order_acquire) == TriggerSource::DXGI_PRESENT_STUTTER) {
         const uint32_t candidate_us =
             static_cast<uint32_t>(std::clamp(duration_ms * 1000.0, 1.0, DEFENSIVE_DURATION_CLAMP_US));
-        uint32_t prev_us = staged_gpu_duration_us_.load(std::memory_order_relaxed);
-        while (candidate_us > prev_us &&
-               !staged_gpu_duration_us_.compare_exchange_weak(prev_us, candidate_us,
+        const uint64_t candidate_payload =
+            (static_cast<uint64_t>(tid) << 32) |
+            (static_cast<uint64_t>(cpu_index) << 24) |
+            static_cast<uint64_t>(candidate_us & 0xFFFFFFU);
+        uint64_t prev_payload = staged_gpu_payload_.load(std::memory_order_relaxed);
+        while (candidate_us > static_cast<uint32_t>(prev_payload & 0xFFFFFFULL) &&
+               !staged_gpu_payload_.compare_exchange_weak(prev_payload, candidate_payload,
                    std::memory_order_release, std::memory_order_relaxed)) {}
         return true;
     }
@@ -616,12 +620,15 @@ bool TriggerEngine::poll_state(
         } while (s1 != s2);
 
         // Step 2: Apply staged GPU upgrade to the LOCAL out_trigger copy (never write back to active_trigger_)
-        uint32_t staged_us = staged_gpu_duration_us_.exchange(0, std::memory_order_acq_rel);
+        const uint64_t staged_payload = staged_gpu_payload_.exchange(0, std::memory_order_acq_rel);
+        const uint32_t staged_us = static_cast<uint32_t>(staged_payload & 0xFFFFFFULL);
         if (staged_us > 0) {
             const double staged_ms = staged_us / 1000.0;
             if (staged_ms > out_trigger.duration_ms) {
                 out_trigger.source = TriggerSource::KERNEL_FRAME_STALL;
                 out_trigger.duration_ms = staged_ms;
+                out_trigger.target_tid = static_cast<uint32_t>((staged_payload >> 32) & 0xFFFFFFFFULL);
+                out_trigger.cpu_index = static_cast<uint8_t>((staged_payload >> 24) & 0xFFULL);
                 if (out_trigger.baseline_avg_ms > 0.0) {
                     out_trigger.spike_ratio = out_trigger.duration_ms / out_trigger.baseline_avg_ms;
                 }
@@ -654,7 +661,7 @@ void TriggerEngine::on_report_completed(uint64_t current_qpc) noexcept {
     claimed_timestamp_qpc_.store(0, std::memory_order_release);
     effective_post_window_qpc_.store(post_window_qpc_, std::memory_order_release);
     active_source_.store(TriggerSource::NONE, std::memory_order_release);
-    staged_gpu_duration_us_.store(0, std::memory_order_relaxed);
+    staged_gpu_payload_.store(0, std::memory_order_relaxed);
     report_consumed_.store(false, std::memory_order_release);
     state_.store(TriggerState::COOLDOWN, std::memory_order_release);
 }

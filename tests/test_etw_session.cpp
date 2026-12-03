@@ -2376,7 +2376,7 @@ static void test_page_fault_all_domain_translations() {
     STUTTO_ASSERT(snap3.size() == 1);
     STUTTO_ASSERT(snap3[0].duration_us == 0);
 
-    // --- Sub-case 4: Duration Cap Protection (> 10s ceiling -> 0) ---
+    // --- Sub-case 4: Duration Cap Protection (> 10s ceiling -> saturate at cap) ---
     const uint64_t d4_init_ft = sync_utc + 100000ULL;
     const uint64_t d4_end_ft  = d4_init_ft + 105000000ULL; // 10.5 seconds in 100ns ticks
     const uint64_t d4_end_qpc = filetime_to_qpc(d4_end_ft, sync_utc, sync_qpc, qpc_freq);
@@ -2384,7 +2384,7 @@ static void test_page_fault_all_domain_translations() {
 
     auto snap4 = recorder.snapshot(d4_end_qpc - 10, d4_end_qpc + 10, &drops);
     STUTTO_ASSERT(snap4.size() == 1);
-    STUTTO_ASSERT(snap4[0].duration_us == 0);
+    STUTTO_ASSERT(snap4[0].duration_us == KERNEL_SINGLE_EVENT_CAP_US);
 
     // --- Sub-case 5: Domain 3 (QPC header + QPC payload, synthetic/test path) ---
     // Use fresh recorder/session instance to test QPC domain without FILETIME contamination

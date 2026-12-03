@@ -826,9 +826,8 @@ inline FramePacingResult evaluate_frame_pacing(
                     stats.judder_episode_max_swing_q100 = 0;
                     stats.judder_episode_start_qpc = 0;
                     stats.judder_episode_last_alt_qpc = 0;
-                    stats.last_delta_us = 0;
-                    stats.alternating_cadence_count = 0;
                     if (res.is_stutter) {
+                        push_clamped_clean_frame(stats, dur_ms, timestamp_qpc, judder_swing_ratio, DEFENSIVE_DURATION_CLAMP_US);
                         res.effective_mean_ms = res.baseline_avg_ms;
                         return res;
                     }
@@ -866,9 +865,8 @@ inline FramePacingResult evaluate_frame_pacing(
                         stats.judder_episode_max_swing_q100 = 0;
                         stats.judder_episode_start_qpc = 0;
                         stats.judder_episode_last_alt_qpc = 0;
-                        stats.last_delta_us = 0;
-                        stats.alternating_cadence_count = 0;
                         if (res.is_stutter) {
+                            push_clamped_clean_frame(stats, dur_ms, timestamp_qpc, judder_swing_ratio, DEFENSIVE_DURATION_CLAMP_US);
                             res.effective_mean_ms = res.baseline_avg_ms;
                             return res;
                         }

@@ -77,20 +77,22 @@ static void test_kernel_frame_stall_trigger_and_upgrade() {
 
     // 3. Trigger Upgrade: CPU Present triggers first, GPU Frame Stall arrives during COLLECTING_POST
     const uint64_t base_qpc2 = poll_qpc + stuttometer::ms_to_qpc_delta(1200.0, qpc_freq);
-    STUTTO_ASSERT(engine.on_dxgi_present(100, 200, 6.0, base_qpc2, 0));
+    STUTTO_ASSERT(engine.on_dxgi_present(100, 200, 6.0, base_qpc2, 0, /*cpu_index=*/1));
     STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
 
-    // GPU stall of 45.0ms arrives during COLLECTING_POST
-    STUTTO_ASSERT(engine.on_kernel_frame_stall(100, 200, 45.0, base_qpc2 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq), 0));
+    // GPU stall of 45.0ms arrives during COLLECTING_POST with distinct TID (777) and CPU (5)
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(100, /*tid=*/777, 45.0, base_qpc2 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq), 0, /*cpu_index=*/5));
 
-    // Subsequent smaller GPU frame of 10.0ms arrives during COLLECTING_POST -> must NOT overwrite 45.0ms
-    STUTTO_ASSERT(engine.on_kernel_frame_stall(100, 200, 10.0, base_qpc2 + stuttometer::ms_to_qpc_delta(5.0, qpc_freq), 0));
+    // Subsequent smaller GPU frame of 10.0ms arrives during COLLECTING_POST -> must NOT overwrite 45.0ms or its TID/CPU
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(100, /*tid=*/888, 10.0, base_qpc2 + stuttometer::ms_to_qpc_delta(5.0, qpc_freq), 0, /*cpu_index=*/7));
 
-    // Poll after post-window -> should be safely upgraded to KERNEL_FRAME_STALL with worst-case 45.0ms duration
+    // Poll after post-window -> should be safely upgraded to KERNEL_FRAME_STALL with worst-case 45.0ms duration and DxgKrnl TID/CPU
     const uint64_t poll_qpc2 = base_qpc2 + stuttometer::ms_to_qpc_delta(35.0, qpc_freq);
     STUTTO_ASSERT(engine.poll_state(poll_qpc2, trig_info, from_qpc, to_qpc));
     STUTTO_ASSERT(trig_info.source == stuttometer::TriggerSource::KERNEL_FRAME_STALL);
     STUTTO_ASSERT(trig_info.duration_ms == 45.0);
+    STUTTO_ASSERT(trig_info.target_tid == 777);
+    STUTTO_ASSERT(trig_info.cpu_index == 5);
 
     // Reset via report completion
     engine.on_report_completed(poll_qpc2);
@@ -99,17 +101,19 @@ static void test_kernel_frame_stall_trigger_and_upgrade() {
 
     // 4. Trigger Non-Downgrade: CPU Present triggers first with large 50.0ms stutter, minor GPU stall of 15.0ms arrives during COLLECTING_POST
     const uint64_t base_qpc3 = poll_qpc2 + stuttometer::ms_to_qpc_delta(1200.0, qpc_freq);
-    STUTTO_ASSERT(engine.on_dxgi_present(100, 200, 50.0, base_qpc3, 0));
+    STUTTO_ASSERT(engine.on_dxgi_present(100, 200, 50.0, base_qpc3, 0, /*cpu_index=*/2));
     STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
 
-    // Minor GPU stall of 15.0ms arrives during COLLECTING_POST
-    STUTTO_ASSERT(engine.on_kernel_frame_stall(100, 200, 15.0, base_qpc3 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq), 0));
+    // Minor GPU stall of 15.0ms arrives during COLLECTING_POST with distinct TID/CPU
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(100, /*tid=*/999, 15.0, base_qpc3 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq), 0, /*cpu_index=*/6));
 
     // Poll after probe-tier post-window (50.0ms >= PROBE_MIN_DURATION_MS 15.0ms -> 350ms probe window)
     const uint64_t poll_qpc3 = base_qpc3 + stuttometer::ms_to_qpc_delta(stuttometer::transition_thresholds::PROBE_WINDOW_MS + 10.0, qpc_freq);
     STUTTO_ASSERT(engine.poll_state(poll_qpc3, trig_info, from_qpc, to_qpc));
     STUTTO_ASSERT(trig_info.source == stuttometer::TriggerSource::DXGI_PRESENT_STUTTER);
     STUTTO_ASSERT(trig_info.duration_ms == 50.0);
+    STUTTO_ASSERT(trig_info.target_tid == 200);
+    STUTTO_ASSERT(trig_info.cpu_index == 2);
 
     std::cout << "  -> KERNEL_FRAME_STALL and staged Trigger Upgrade (with non-downgrade guarantee) PASSED.\n";
 }

@@ -96,6 +96,7 @@ static void test_judder_close_on_5s_cap() {
     // Deliver alternating frames continuously until 5000ms duration is reached
     // Each pair is 23ms + 10ms = 33ms. ~152 pairs = ~304 frames = 5000ms.
     bool cap_fired = false;
+    int cap_index = -1;
 
     for (int i = 0; i < 400; ++i) {
         const double d = (i % 2 == 0) ? 23.0 : 10.0;
@@ -113,11 +114,26 @@ static void test_judder_close_on_5s_cap() {
             STUTTO_ASSERT(res.judder_alternations >= 5);
             STUTTO_ASSERT(stats.judder_episode_active == 0);
             cap_fired = true;
+            cap_index = i;
             break;
         }
     }
 
     STUTTO_ASSERT(cap_fired);
+
+    // Next alternating frame immediately after the 5s cap must preserve cadence phase
+    // and seed the new episode on alternation 1 without dropping an alternation.
+    const double next_d = ((cap_index + 1) % 2 == 0) ? 23.0 : 10.0;
+    current_qpc += stuttometer::ms_to_qpc_delta(next_d, qpc_freq);
+    auto res_next = stuttometer::evaluate_frame_pacing(
+        stats, next_d, current_qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 5
+    );
+    STUTTO_ASSERT(!res_next.is_stutter);
+    STUTTO_ASSERT(stats.judder_episode_active == 1);
+    STUTTO_ASSERT(stats.judder_episode_alternations == 1);
     std::cout << "  -> Judder episode close on 5000ms cap PASSED.\n";
 }
 
