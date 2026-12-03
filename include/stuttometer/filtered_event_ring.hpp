@@ -113,7 +113,15 @@ public:
                     cpu_pause();
                     s = cell.sequence.load(std::memory_order_acquire);
                 }
-                if (s < expected_writing) return false;
+                if (s < expected_writing) {
+                    const uint64_t cur_w = write_pos_.load(std::memory_order_acquire);
+                    if (cur_w > r && (cur_w - r) >= CAPACITY) {
+                        dropped_filtered_.fetch_add(1, std::memory_order_relaxed);
+                        read_pos_.store(r + 1, std::memory_order_release);
+                        continue;
+                    }
+                    return false;
+                }
                 continue;
             }
             if (seq1 > expected_ready) {

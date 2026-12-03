@@ -6,6 +6,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstdint>
+#include <optional>
 
 namespace stuttometer {
 
@@ -53,6 +54,7 @@ public:
     bool set_target_for_test(std::string_view target_process);
 
 private:
+    std::optional<uint32_t> try_find_target_pid_snapshot() const noexcept;
     void worker_loop(WatcherCallbacks callbacks);
     void stop_locked();
     bool prepare_target(std::string_view target_process);

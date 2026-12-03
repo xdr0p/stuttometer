@@ -94,14 +94,14 @@ void ProcessWatcher::stop_locked() {
     is_running_.store(false, std::memory_order_release);
 }
 
-uint32_t ProcessWatcher::find_target_pid_snapshot() const noexcept {
+std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot() const noexcept {
     if (target_wide_.empty()) {
         return 0;
     }
 
     HANDLE raw_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (raw_snapshot == INVALID_HANDLE_VALUE) {
-        return 0;
+        return std::nullopt;
     }
 
     struct SnapshotGuard {
@@ -117,7 +117,8 @@ uint32_t ProcessWatcher::find_target_pid_snapshot() const noexcept {
     pe.dwSize = sizeof(PROCESSENTRY32W);
 
     if (!Process32FirstW(raw_snapshot, &pe)) {
-        return 0;
+        if (GetLastError() == ERROR_NO_MORE_FILES) return 0;
+        return std::nullopt;
     }
 
     uint32_t exact_pid = 0;
@@ -188,6 +189,10 @@ uint32_t ProcessWatcher::find_target_pid_snapshot() const noexcept {
     return 0;
 }
 
+uint32_t ProcessWatcher::find_target_pid_snapshot() const noexcept {
+    return try_find_target_pid_snapshot().value_or(0);
+}
+
 void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
     const std::string_view name_view{target_process_};
 
@@ -199,41 +204,45 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
     // ETW handles both transitions in the engine, but the GUI never sees the transient process.
     while (!stop_flag_.load(std::memory_order_relaxed)) {
         poll_count_for_test_.fetch_add(1, std::memory_order_relaxed);
-        const uint32_t found_pid = find_target_pid_snapshot();
-        const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
+        const std::optional<uint32_t> opt_pid = try_find_target_pid_snapshot();
 
-        if (found_pid != 0) {
-            // Case 2c: Process restarted with a different PID; detach old PID first
-            if (current_attached != 0 && current_attached != found_pid) {
-                if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
-                    if (callbacks.on_detach_success) {
-                        callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
-                    }
-                }
-                attached_pid_.store(0, std::memory_order_release);
-            }
+        if (opt_pid.has_value()) {
+            const uint32_t found_pid = opt_pid.value();
+            const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
 
-            // Case 2a: Initial attach or re-attach after restart
-            if (attached_pid_.load(std::memory_order_relaxed) == 0) {
-                if (callbacks.try_attach && callbacks.try_attach(found_pid, callbacks.user_data)) {
-                    attached_pid_.store(found_pid, std::memory_order_release);
-                    if (callbacks.on_attach_success) {
-                        callbacks.on_attach_success(found_pid, name_view, callbacks.user_data);
+            if (found_pid != 0) {
+                // Case 2c: Process restarted with a different PID; detach old PID first
+                if (current_attached != 0 && current_attached != found_pid) {
+                    if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
+                        if (callbacks.on_detach_success) {
+                            callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                        }
+                    }
+                    attached_pid_.store(0, std::memory_order_release);
+                }
+
+                // Case 2a: Initial attach or re-attach after restart
+                if (attached_pid_.load(std::memory_order_relaxed) == 0) {
+                    if (callbacks.try_attach && callbacks.try_attach(found_pid, callbacks.user_data)) {
+                        attached_pid_.store(found_pid, std::memory_order_release);
+                        if (callbacks.on_attach_success) {
+                            callbacks.on_attach_success(found_pid, name_view, callbacks.user_data);
+                        }
                     }
                 }
-            }
-            // Case 2b: Steady state (current_attached == found_pid) -> no-op
-        } else {
-            // Case 3a: Target just exited (found_pid == 0 but was attached)
-            if (current_attached != 0) {
-                if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
-                    if (callbacks.on_detach_success) {
-                        callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                // Case 2b: Steady state (current_attached == found_pid) -> no-op
+            } else {
+                // Case 3a: Target just exited (found_pid == 0 but was attached)
+                if (current_attached != 0) {
+                    if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
+                        if (callbacks.on_detach_success) {
+                            callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                        }
                     }
+                    attached_pid_.store(0, std::memory_order_release);
                 }
-                attached_pid_.store(0, std::memory_order_release);
+                // Case 3b: Steady state waiting (found_pid == 0 and attached_pid_ == 0) -> no-op
             }
-            // Case 3b: Steady state waiting (found_pid == 0 and attached_pid_ == 0) -> no-op
         }
 
         // Poll 250ms (5 * 50ms) while waiting for target to launch; poll ~2s once attached

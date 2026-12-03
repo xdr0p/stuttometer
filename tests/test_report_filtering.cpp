@@ -117,6 +117,33 @@ void test_lapped_cell_drain() {
     STUTTO_ASSERT(ring.get_read_pos_for_test() == 2);
 }
 
+void test_abandoned_ticket_wraparound_recovery() {
+    std::cout << "[TEST] Running test_abandoned_ticket_wraparound_recovery...\n";
+    FilteredEventRing ring;
+
+    // Set cell 1 ready for r=1 (expected_ready = 4), while cell 0 remains at sequence 0 (< expected_writing 1).
+    FilteredEvent ev1{};
+    ev1.qpc_timestamp = 777;
+    ring.set_cell_event_for_test(1, ev1);
+    ring.set_cell_sequence_for_test(0, 0);
+    ring.set_cell_sequence_for_test(1, 4);
+    ring.set_read_pos_for_test(0);
+
+    // 1. Before wraparound (cur_w - r < CAPACITY): reader must wait and not advance past r=0.
+    ring.set_write_pos_for_test(2);
+    FilteredEvent out{};
+    STUTTO_ASSERT(!ring.pop(out));
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == 0);
+    STUTTO_ASSERT(ring.dropped_filtered() == 0);
+
+    // 2. After wraparound (cur_w - r >= CAPACITY): ticket 0 is definitively abandoned; drop and drain cell 1.
+    ring.set_write_pos_for_test(FilteredEventRing::CAPACITY);
+    STUTTO_ASSERT(ring.pop(out));
+    STUTTO_ASSERT(out.qpc_timestamp == 777);
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == 2);
+    STUTTO_ASSERT(ring.dropped_filtered() == 1);
+}
+
 void test_mpsc_concurrency_stress() {
     std::cout << "[TEST] Running test_mpsc_concurrency_stress (4 producers, 4000 total events)...\n";
     FilteredEventRing ring;
@@ -312,6 +339,7 @@ int main() {
         test_spsc_sanity();
         test_inflight_ticket_hold();
         test_lapped_cell_drain();
+        test_abandoned_ticket_wraparound_recovery();
         test_mpsc_concurrency_stress();
         test_trigger_engine_preclaim_gate();
         test_diagnostic_toggles();
