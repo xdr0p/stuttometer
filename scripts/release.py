@@ -465,6 +465,8 @@ def main():
     if notes and os.path.exists(notes):
         with open(notes, "r", encoding="utf-8") as f:
             notes = f.read().strip()
+    elif notes:
+        notes = notes.replace("\\r\\n", "\n").replace("\\n", "\n")
 
     if not args.dry_run and not args.skip_push and not args.allow_empty_notes and not notes:
         parser.error(
