@@ -288,11 +288,130 @@ static void test_exporter_v1_1_annotation_and_raw_window() {
     STUTTO_ASSERT(j["annotation"] == j2["annotation"]);
 }
 
+static void test_summary_pid_correlation_and_string_scrubbing() {
+    std::cout << "[TEST] Validating summary PID correlation and string scrubbing...\n";
+
+    std::vector<stuttometer::DiagnosticReport> reports;
+    reports.push_back(make_sample_report(4242, "SecretGame.exe", 45.0));
+
+    stuttometer::BenchmarkSummary summary;
+    summary.target_pid = 4242;
+    summary.target_process = "C:\\Users\\Alice\\Games\\SecretGame.exe (PID 4242)";
+    summary.total_frames = 120;
+    summary.stutters_detected = 1;
+    summary.redacted = false;
+
+    stuttometer::HypothesisAttributionStat culprit;
+    culprit.hypothesis = "dpc_latency";
+    culprit.top_driver_module = "C:\\Users\\Alice\\Drivers\\nvlddmkm.sys";
+    culprit.top_driver = culprit.top_driver_module;
+    culprit.count = 1;
+    summary.culprits.push_back(culprit);
+
+    std::string out_json;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_json, reports, summary, /*redact=*/true
+    ));
+
+    const auto j = nlohmann::json::parse(out_json);
+    STUTTO_ASSERT(j["benchmark_summary"]["redacted"] == true);
+    STUTTO_ASSERT(j["benchmark_summary"]["target_pid"] == 1);
+    STUTTO_ASSERT(j["reports"][0]["trigger"]["target_pid"] == 1);
+
+    const std::string proc_str = j["benchmark_summary"]["target_process"];
+    STUTTO_ASSERT(proc_str.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(proc_str.find("4242") == std::string::npos);
+    STUTTO_ASSERT(proc_str.find("[PATH_REDACTED]") != std::string::npos);
+
+    const std::string drv_str = j["benchmark_summary"]["culprits"][0]["top_driver"];
+    STUTTO_ASSERT(drv_str.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(drv_str.find("[PATH_REDACTED]") != std::string::npos);
+
+    // Verify SessionBundleWriter persists redact_ across open -> write_report -> write_summary
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / "stutto_test_bundle_summary_redact";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    const std::filesystem::path bundle_path = test_dir / "summary_redact.jsonl";
+
+    stuttometer::SessionBundleWriter writer;
+    STUTTO_ASSERT(writer.open(bundle_path, nlohmann::json::object(), /*redact=*/true));
+    STUTTO_ASSERT(writer.write_report(reports[0], /*redact=*/false));
+    STUTTO_ASSERT(writer.write_summary(summary));
+    writer.close();
+
+    const auto lines = read_lines(bundle_path);
+    STUTTO_ASSERT(lines.size() == 3);
+    const auto r_line = nlohmann::json::parse(lines[1]);
+    const auto s_line = nlohmann::json::parse(lines[2]);
+    STUTTO_ASSERT(r_line["report"]["trigger"]["target_pid"] == 1);
+    STUTTO_ASSERT(s_line["summary"]["redacted"] == true);
+    STUTTO_ASSERT(s_line["summary"]["target_pid"] == 1);
+    const std::string w_proc = s_line["summary"]["target_process"];
+    STUTTO_ASSERT(w_proc.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(w_proc.find("4242") == std::string::npos);
+
+    std::filesystem::remove_all(test_dir, ec);
+}
+
+static void test_config_snapshot_nested_arrays_and_strings() {
+    std::cout << "[TEST] Validating config_snapshot nested array and string scrubbing...\n";
+
+    std::vector<stuttometer::DiagnosticReport> reports;
+    reports.push_back(make_sample_report(1010, "Game.exe", 33.0));
+    stuttometer::BenchmarkSummary summary;
+
+    const nlohmann::json cfg = {
+        {"output_dir", "C:\\Users\\Alice\\Out"},
+        {"last_target_process", "C:\\Users\\Alice\\Games\\Game.exe"},
+        {"excluded_paths", nlohmann::json::array({
+            "C:\\Users\\Alice\\Private\\one.txt",
+            "D:\\Shared\\two.txt"
+        })},
+        {"profiles", nlohmann::json::array({
+            nlohmann::json::object({
+                {"name", "C:\\Users\\Alice\\profile1"},
+                {"config_path", "C:\\Users\\Alice\\cfg.json"},
+                {"enabled", true}
+            })
+        })}
+    };
+
+    std::string out_json;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_json, reports, summary, /*redact=*/true, nullptr, &cfg, nullptr
+    ));
+
+    const auto j = nlohmann::json::parse(out_json);
+    const auto& snap = j["config_snapshot"];
+    STUTTO_ASSERT(!snap.contains("output_dir"));
+
+    const std::string last_proc = snap["last_target_process"];
+    STUTTO_ASSERT(last_proc.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(last_proc.find("[PATH_REDACTED]") != std::string::npos);
+
+    STUTTO_ASSERT(snap["excluded_paths"].is_array() && snap["excluded_paths"].size() == 2);
+    const std::string p0 = snap["excluded_paths"][0];
+    const std::string p1 = snap["excluded_paths"][1];
+    STUTTO_ASSERT(p0.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(p0.find("[PATH_REDACTED]") != std::string::npos);
+    STUTTO_ASSERT(p1.find("[PATH_REDACTED]") != std::string::npos);
+
+    STUTTO_ASSERT(snap["profiles"].is_array() && snap["profiles"].size() == 1);
+    STUTTO_ASSERT(!snap["profiles"][0].contains("config_path"));
+    STUTTO_ASSERT(snap["profiles"][0]["enabled"] == true);
+    const std::string prof_name = snap["profiles"][0]["name"];
+    STUTTO_ASSERT(prof_name.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(prof_name.find("[PATH_REDACTED]") != std::string::npos);
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
     test_exporter_single_file();
     test_exporter_v1_1_annotation_and_raw_window();
+    test_summary_pid_correlation_and_string_scrubbing();
+    test_config_snapshot_nested_arrays_and_strings();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

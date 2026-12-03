@@ -1,5 +1,6 @@
 #include "stuttometer/json_reporter.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
+#include "stuttometer/internal/stream_utils.hpp"
 #include "stuttometer/version.hpp"
 #include <fstream>
 #include <iomanip>
@@ -260,15 +261,7 @@ bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::strin
 }
 
 void JsonReporter::print_console_summary(const DiagnosticReport& report, std::ostream& out, bool redact) const {
-    struct StreamStateRestorer {
-        std::ostream& os;
-        std::ios::fmtflags flags;
-        std::streamsize prec;
-        ~StreamStateRestorer() {
-            os.flags(flags);
-            os.precision(prec);
-        }
-    } restorer{ out, out.flags(), out.precision() };
+    StreamStateRestorer restorer(out);
 
     const std::string proc_name = redact ? "Process_REDACTED" : report.target_process;
 

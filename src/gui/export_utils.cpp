@@ -27,8 +27,7 @@ namespace {
 bool collect_session_export_data(
     std::vector<DiagnosticReport>& reports,
     std::vector<std::vector<EtwEventRecord>>& raw_windows,
-    BenchmarkSummary& summary,
-    bool redact
+    BenchmarkSummary& summary
 ) {
     if (g_stutters.empty()) {
         return false;
@@ -52,7 +51,7 @@ bool collect_session_export_data(
     if (g_controller) {
         auto bench = g_controller->get_session_benchmark();
         if (bench) {
-            summary = bench->get_summary(redact);
+            summary = bench->get_summary(false);
         }
     }
     return true;
@@ -122,7 +121,7 @@ void copy_session_bundle(HWND hwnd) {
     std::vector<DiagnosticReport> reports;
     std::vector<std::vector<EtwEventRecord>> raw_windows;
     BenchmarkSummary summary{};
-    if (!collect_session_export_data(reports, raw_windows, summary, redact)) {
+    if (!collect_session_export_data(reports, raw_windows, summary)) {
         return;
     }
 
@@ -143,7 +142,7 @@ void export_session_bundle(HWND hwnd) {
     std::vector<DiagnosticReport> reports;
     std::vector<std::vector<EtwEventRecord>> raw_windows;
     BenchmarkSummary summary{};
-    if (!collect_session_export_data(reports, raw_windows, summary, redact)) {
+    if (!collect_session_export_data(reports, raw_windows, summary)) {
         return;
     }
 

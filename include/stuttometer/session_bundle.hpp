@@ -79,6 +79,7 @@ private:
     std::ofstream file_;
     std::filesystem::path path_;
     IdRemapper remapper_;
+    bool redact_{false};
 };
 
 /**

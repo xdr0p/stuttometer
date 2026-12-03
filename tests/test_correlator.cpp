@@ -1374,6 +1374,105 @@ static void test_cswitch_targeted_autodetect_filtering() {
     std::cout << "  -> Targeted CSwitch Auto-Detect filtering PASSED.\n";
 }
 
+static void test_cswitch_target_pid_switch_out_regression() {
+    std::cout << "[TEST] Validating Target PID CSwitch Switch-Out Regression...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    const uint64_t base_qpc = stuttometer::get_current_qpc();
+
+    stuttometer::DriverSymbolResolver driver_resolver;
+    stuttometer::CorrelationEngine correlator(driver_resolver);
+
+    stuttometer::TriggerInfo trigger{};
+    trigger.source = stuttometer::TriggerSource::KERNEL_FRAME_STALL;
+    trigger.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(250.0, qpc_freq);
+    trigger.duration_ms = 40.0;
+    trigger.target_pid = 1234;
+    trigger.target_tid = 0;
+
+    stuttometer::ProviderContext p_ctx{};
+    p_ctx.kernel_cswitch_active = true;
+    p_ctx.kernel_dpc_active = true;
+
+    // 1. Outgoing target PID voluntary switch-out preempted by unrelated incoming thread with large wait time.
+    //    Must NOT diagnose context_switch_interference using the unrelated incoming thread's duration/flags.
+    {
+        stuttometer::EtwEventRecord cs{};
+        cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+        cs.qpc_timestamp = trigger.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        cs.pid = 9999; // unrelated incoming
+        cs.tid = 5555;
+        cs.duration_us = 25000; // unrelated incoming thread's wait time
+        cs.flags = stuttometer::EventFlags::CSWITCH_OUT_VOLUNTARY; // target yielded voluntarily
+        cs.payload.cswitch.prev_pid = 1234; // target outgoing
+        cs.payload.cswitch.prev_tid = 2222;
+
+        auto rep = correlator.correlate({ cs }, trigger, qpc_freq, p_ctx);
+        for (const auto& diag : rep.diagnoses) {
+            STUTTO_ASSERT(diag.hypothesis != "context_switch_interference");
+        }
+    }
+
+    // 2. Outgoing target PID involuntary switch-out by unrelated incoming thread (which had waited voluntarily).
+    //    Must record an initiation event (duration_us == 0, is_resumption == false) and NOT veto GPU stall.
+    {
+        stuttometer::EtwEventRecord cs{};
+        cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+        cs.qpc_timestamp = trigger.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        cs.pid = 9999; // unrelated incoming
+        cs.tid = 5555;
+        cs.duration_us = 25000; // unrelated incoming thread's wait time
+        cs.flags = stuttometer::EventFlags::CSWITCH_VOLUNTARY; // incoming waited voluntarily; outgoing was involuntary
+        cs.payload.cswitch.prev_pid = 1234; // target outgoing
+        cs.payload.cswitch.prev_tid = 2222;
+
+        auto rep = correlator.correlate({ cs }, trigger, qpc_freq, p_ctx);
+        bool found_cswitch = false;
+        bool found_gpu_stall = false;
+        for (const auto& diag : rep.diagnoses) {
+            if (diag.hypothesis == "context_switch_interference") {
+                found_cswitch = true;
+                STUTTO_ASSERT(!diag.evidence.empty());
+                STUTTO_ASSERT(diag.evidence[0].duration_us == 0);
+                STUTTO_ASSERT(diag.evidence[0].extra_info.find("Preempted TID 2222 for TID 5555") != std::string::npos);
+                STUTTO_ASSERT(diag.summary.find("on TID 2222 (switched for TID 5555)") != std::string::npos);
+            } else if (diag.hypothesis == "gpu_pipeline_stall") {
+                found_gpu_stall = true;
+            }
+        }
+        STUTTO_ASSERT(found_cswitch);
+        STUTTO_ASSERT(found_gpu_stall);
+    }
+
+    // 3. Intra-process switch (is_target_in && is_target_out): incoming voluntary/short, outgoing involuntary.
+    //    Must still capture the involuntary preemption of the outgoing target thread.
+    {
+        stuttometer::EtwEventRecord cs{};
+        cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+        cs.qpc_timestamp = trigger.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        cs.pid = 1234;
+        cs.tid = 2223;
+        cs.duration_us = 500;
+        cs.flags = stuttometer::EventFlags::CSWITCH_VOLUNTARY;
+        cs.payload.cswitch.prev_pid = 1234;
+        cs.payload.cswitch.prev_tid = 2222;
+
+        auto rep = correlator.correlate({ cs }, trigger, qpc_freq, p_ctx);
+        bool found_cswitch = false;
+        for (const auto& diag : rep.diagnoses) {
+            if (diag.hypothesis == "context_switch_interference") {
+                found_cswitch = true;
+                STUTTO_ASSERT(!diag.evidence.empty());
+                STUTTO_ASSERT(diag.evidence[0].duration_us == 0);
+                STUTTO_ASSERT(diag.summary.find("on TID 2222 (switched for TID 2223)") != std::string::npos);
+            }
+        }
+        STUTTO_ASSERT(found_cswitch);
+    }
+
+    std::cout << "  -> Target PID CSwitch Switch-Out Regression PASSED.\n";
+}
+
 static void test_dwm_glitch_suppresses_gpu_pipeline_stall() {
     std::cout << "[TEST] Validating DWM Glitch Suppresses GPU Pipeline Stall...\n";
 
@@ -2586,6 +2685,68 @@ static void test_s4_present_mode_and_policy_activation() {
     std::cout << "  -> S4 present-mode & transition salience policy PASSED.\n";
 }
 
+static void test_s4_post_trigger_earliest_frame_regression() {
+    std::cout << "[TEST] Validating S4 locks onto earliest post-trigger DXGI frame...\n";
+
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 2000000000ULL;
+    const uint32_t pid = 7790;
+    const uint32_t tid = 9913;
+
+    stuttometer::DriverSymbolResolver resolver;
+    stuttometer::CorrelationEngine correlator(resolver);
+
+    stuttometer::TriggerInfo trig{};
+    trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+    trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+    trig.trigger_timestamp_qpc = base_qpc;
+    trig.duration_ms = 200.0;
+    trig.baseline_avg_ms = 16.67;
+    trig.target_pid = pid;
+    trig.target_tid = tid;
+
+    stuttometer::ProviderContext p_ctx{};
+    stuttometer::CorrelateOptions opts{};
+
+    // Case A: Immediate post-trigger frame matches pre-trigger mode, but a later post-trigger frame flips.
+    // S4 must evaluate the immediate boundary (false), not the later frame.
+    {
+        auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
+            {33.34, 33.34, 33.34, 33.34, 33.34, 33.34});
+        for (auto& rec : snap) {
+            if (static_cast<stuttometer::EventCategory>(rec.category) == stuttometer::EventCategory::DXGI) {
+                if (rec.qpc_timestamp <= base_qpc) {
+                    rec.payload.dxgi_present = { 0U, 0x00000200U }; // ALLOW_TEARING
+                } else {
+                    rec.payload.dxgi_present = { 1U, 0x00000000U }; // Later frame flips to SyncInterval=1
+                }
+            }
+        }
+        auto rep = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx);
+        STUTTO_ASSERT(rep.event_context.present_mode_changed == false);
+    }
+
+    // Case B: Immediate post-trigger frame flips mode, but later post-trigger frames revert back.
+    // S4 must detect the boundary flip (true), not be masked by the later revert.
+    {
+        auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
+            {33.34, 33.34, 33.34, 33.34, 33.34, 33.34});
+        for (auto& rec : snap) {
+            if (static_cast<stuttometer::EventCategory>(rec.category) == stuttometer::EventCategory::DXGI) {
+                if (rec.qpc_timestamp == base_qpc) {
+                    rec.payload.dxgi_present = { 1U, 0x00000000U }; // Boundary frame flips
+                } else {
+                    rec.payload.dxgi_present = { 0U, 0x00000200U }; // Pre-trigger and later post-trigger frames
+                }
+            }
+        }
+        auto rep = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx);
+        STUTTO_ASSERT(rep.event_context.present_mode_changed == true);
+    }
+
+    std::cout << "  -> S4 earliest post-trigger frame regression PASSED.\n";
+}
+
 static void test_event_context_probe_tier_ladder() {
     std::cout << "[TEST] Validating C1 probe-tier ladder (sub-100ms / sub-8x)...\n";
     stuttometer::DriverSymbolResolver resolver;
@@ -2835,6 +2996,7 @@ int main() {
         test_cswitch_switch_out_duration_non_pollution();
         test_cswitch_autodetect_mode_correlation();
         test_cswitch_targeted_autodetect_filtering();
+        test_cswitch_target_pid_switch_out_regression();
         test_dwm_compositor_stall_correlation();
         test_dwm_glitch_suppresses_gpu_pipeline_stall();
         test_dwm_secondary_diagnosis_and_smi_suppression();
@@ -2867,6 +3029,7 @@ int main() {
         test_event_context_rule2_impulse_terminal_override();
         test_event_context_rule3_d4_branches();
         test_s4_present_mode_and_policy_activation();
+        test_s4_post_trigger_earliest_frame_regression();
         test_event_context_rule4_state_transition_and_loading_screen();
         test_event_context_rule5_unstable_loading();
         test_event_context_rule7_unclassified_fallback();

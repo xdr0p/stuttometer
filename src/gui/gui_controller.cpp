@@ -617,7 +617,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
     if (bundle_writer.is_open()) {
         if (session_benchmark_) {
-            bundle_writer.write_summary(session_benchmark_->get_summary(config.redact));
+            bundle_writer.write_summary(session_benchmark_->get_summary(false));
         } else {
             bundle_writer.write_cli_summary(report_count, 0.0);
         }

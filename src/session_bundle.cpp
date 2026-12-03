@@ -55,6 +55,30 @@ bool is_path_key(const std::string& key) {
            key == "session_file";
 }
 
+nlohmann::json sanitize_config_value(const nlohmann::json& val) {
+    if (val.is_object()) {
+        nlohmann::json cleaned = nlohmann::json::object();
+        for (auto it = val.begin(); it != val.end(); ++it) {
+            if (is_path_key(it.key())) {
+                continue;
+            }
+            cleaned[it.key()] = sanitize_config_value(it.value());
+        }
+        return cleaned;
+    }
+    if (val.is_array()) {
+        nlohmann::json cleaned = nlohmann::json::array();
+        for (const auto& elem : val) {
+            cleaned.push_back(sanitize_config_value(elem));
+        }
+        return cleaned;
+    }
+    if (val.is_string()) {
+        return redact_paths_and_usernames_in_text(val.get<std::string>());
+    }
+    return val;
+}
+
 nlohmann::json sanitize_config_snapshot(const nlohmann::json& snapshot, bool redact) {
     if (!snapshot.is_object()) {
         return nlohmann::json::object();
@@ -62,18 +86,31 @@ nlohmann::json sanitize_config_snapshot(const nlohmann::json& snapshot, bool red
     if (!redact) {
         return snapshot;
     }
-    nlohmann::json cleaned = nlohmann::json::object();
-    for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
-        if (is_path_key(it.key())) {
-            continue;
-        }
-        if (it.value().is_object()) {
-            cleaned[it.key()] = sanitize_config_snapshot(it.value(), true);
-        } else {
-            cleaned[it.key()] = it.value();
-        }
+    return sanitize_config_value(snapshot);
+}
+
+nlohmann::json serialize_summary_json(const BenchmarkSummary& summary, bool redact, IdRemapper* remapper) {
+    if (!redact) {
+        return nlohmann::json::parse(summary.to_json(), nullptr, false);
     }
-    return cleaned;
+
+    BenchmarkSummary sanitized = summary;
+    sanitized.redacted = true;
+    auto scrub_text = [remapper](std::string_view text) -> std::string {
+        std::string scrubbed = redact_paths_and_usernames_in_text(text);
+        return remapper ? remapper->remap_text(scrubbed) : scrubbed;
+    };
+
+    if (remapper) {
+        sanitized.target_pid = remapper->map_id(sanitized.target_pid);
+    }
+    sanitized.target_process = scrub_text(sanitized.target_process);
+    for (auto& culprit : sanitized.culprits) {
+        culprit.top_driver_module = scrub_text(culprit.top_driver_module);
+        culprit.top_driver = culprit.top_driver_module;
+    }
+
+    return nlohmann::json::parse(sanitized.to_json(), nullptr, false);
 }
 
 } // namespace
@@ -108,6 +145,7 @@ bool SessionBundleWriter::open(
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
         if (ec) {
+            redact_ = false;
             return false;
         }
     }
@@ -122,10 +160,12 @@ bool SessionBundleWriter::open(
 
     file_.open(file_path, std::ios::out | std::ios::app);
     if (!file_.is_open()) {
+        redact_ = false;
         return false;
     }
 
     path_ = file_path;
+    redact_ = redact;
 
     if (needs_header) {
         nlohmann::json header = {
@@ -140,7 +180,8 @@ bool SessionBundleWriter::open(
         file_.flush();
         if (!file_.good()) {
             close();
-    remapper_ = IdRemapper{};
+            remapper_ = IdRemapper{};
+            redact_ = false;
             return false;
         }
     }
@@ -166,10 +207,11 @@ bool SessionBundleWriter::write_report(const DiagnosticReport& report, bool reda
         return false;
     }
 
+    const bool effective_redact = redact_ || redact;
     JsonReporter reporter;
     nlohmann::json line = {
         {"type", "report"},
-        {"report", reporter.to_json(report, redact, redact ? &remapper_ : nullptr)}
+        {"report", reporter.to_json(report, effective_redact, effective_redact ? &remapper_ : nullptr)}
     };
     file_ << line.dump() << '\n';
     file_.flush();
@@ -181,7 +223,7 @@ bool SessionBundleWriter::write_summary(const BenchmarkSummary& summary) {
         return false;
     }
 
-    nlohmann::json summary_json = nlohmann::json::parse(summary.to_json(), nullptr, false);
+    nlohmann::json summary_json = serialize_summary_json(summary, redact_, redact_ ? &remapper_ : nullptr);
     if (summary_json.is_discarded()) {
         return false;
     }
@@ -216,6 +258,7 @@ void SessionBundleWriter::close() {
         file_.close();
     }
     path_.clear();
+    redact_ = false;
 }
 
 namespace {
@@ -308,7 +351,8 @@ bool SessionBundleExporter::export_session_to_stream(
     const nlohmann::json* config_snapshot,
     const std::vector<std::vector<EtwEventRecord>>* raw_windows
 ) {
-    nlohmann::json summary_json = nlohmann::json::parse(summary.to_json(), nullptr, false);
+    IdRemapper remapper;
+    nlohmann::json summary_json = serialize_summary_json(summary, redact, redact ? &remapper : nullptr);
     if (summary_json.is_discarded()) {
         return false;
     }
@@ -333,7 +377,6 @@ bool SessionBundleExporter::export_session_to_stream(
         << "  \"reports\": [";
 
     JsonReporter reporter;
-    IdRemapper remapper;
     for (size_t i = 0; i < reports.size(); ++i) {
         if (i > 0) {
             out << ',';

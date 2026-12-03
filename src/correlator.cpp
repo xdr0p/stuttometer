@@ -509,10 +509,15 @@ DiagnosticReport CorrelationEngine::correlate(
                 } else if (trigger.target_pid != 0) {
                     const bool is_target_in = (rec.pid == trigger.target_pid);
                     const bool is_target_out = (rec.payload.cswitch.prev_pid == trigger.target_pid);
-                    if ((is_target_in || is_target_out) && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
+                    if (is_target_in && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
                         if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
                             cswitch_candidates.push_back({ rec, offset_ms, true });
                         }
+                    }
+                    if (is_target_out && !(rec.flags & EventFlags::CSWITCH_OUT_VOLUNTARY)) {
+                        EtwEventRecord switch_out_rec = rec;
+                        switch_out_rec.duration_us = 0;
+                        cswitch_candidates.push_back({ switch_out_rec, offset_ms, false });
                     }
                 } else {
                     // Auto-detect mode (monitor-all): collect severe involuntary preemptions across any thread
@@ -699,7 +704,7 @@ DiagnosticReport CorrelationEngine::correlate(
                    << worst.record.tid << " (switched from TID " << worst.record.payload.cswitch.prev_tid << ").";
             } else {
                 ss << "Involuntary thread preemption initiated near trigger on TID "
-                   << worst.record.tid << " (switched from TID " << worst.record.payload.cswitch.prev_tid << ").";
+                   << worst.record.payload.cswitch.prev_tid << " (switched for TID " << worst.record.tid << ").";
             }
         }
         diag.summary = ss.str();
@@ -1622,7 +1627,7 @@ EventContextInfo CorrelationEngine::classify_event_context(
                 pre_flags = rec.payload.dxgi_present.present_flags & ~DXGI_PRESENT_TRANSIENT_MASK;
             }
         } else {
-            if (!has_post_dxgi || rec.qpc_timestamp >= best_post_qpc) {
+            if (!has_post_dxgi || rec.qpc_timestamp < best_post_qpc) {
                 has_post_dxgi = true;
                 best_post_qpc = rec.qpc_timestamp;
                 post_sync = rec.payload.dxgi_present.sync_interval;

@@ -3,6 +3,8 @@
 #include "stuttometer/privilege_utils.hpp"
 #include <iostream>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <vector>
 #include <string>
 #include <chrono>
@@ -199,12 +201,44 @@ static void test_csv_field_escaping() {
     std::cout << "  -> RFC 4180 CSV escaping and baseline byte-identity PASSED.\n";
 }
 
+static void test_csv_stream_state_preservation() {
+    std::cout << "[TEST] Validating CSV stream formatting state preservation...\n";
+
+    stuttometer::DiagnosticReport report;
+    stuttometer::FrameTimelinePoint pt;
+    pt.frame_index = 1;
+    pt.relative_index = 0;
+    pt.qpc_timestamp = 1100000;
+    pt.duration_ms = 45.1234;
+    pt.offset_from_trigger_ms = 0.0;
+    report.frame_timeline.push_back(pt);
+
+    std::ostringstream ss;
+    ss << std::scientific << std::setprecision(2);
+    const std::ios::fmtflags orig_flags = ss.flags();
+    const std::streamsize orig_prec = ss.precision();
+
+    stuttometer::csv::export_to_stream(report, ss);
+
+    STUTTO_ASSERT(ss.flags() == orig_flags);
+    STUTTO_ASSERT(ss.precision() == orig_prec);
+
+    std::ostringstream after;
+    after.flags(ss.flags());
+    after.precision(ss.precision());
+    after << 12.3456;
+    STUTTO_ASSERT(after.str().find('e') != std::string::npos);
+
+    std::cout << "  -> CSV stream formatting state preservation PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer CSV Exporter Unit Tests ===\n";
     try {
         test_csv_export_and_crlf();
         test_directory_rotation();
         test_csv_field_escaping();
+        test_csv_stream_state_preservation();
         std::cout << ">>> All CSV Exporter tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
