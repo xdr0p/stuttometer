@@ -344,6 +344,13 @@ target_link_libraries(test_id_remapper PRIVATE stuttometer_core)
 add_test(NAME test_id_remapper COMMAND test_id_remapper)
 set_tests_properties(test_id_remapper PROPERTIES TIMEOUT 30)
 
+add_executable(test_async_report_writer
+  tests/test_async_report_writer.cpp
+)
+target_link_libraries(test_async_report_writer PRIVATE stuttometer_core)
+add_test(NAME test_async_report_writer COMMAND test_async_report_writer)
+set_tests_properties(test_async_report_writer PROPERTIES TIMEOUT 30)
+
 
 
 

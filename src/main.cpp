@@ -4,6 +4,7 @@
 #include "stuttometer/json_reporter.hpp"
 #include "stuttometer/etw_session.hpp"
 #include "stuttometer/internal/session_helpers.hpp"
+#include "stuttometer/internal/async_report_writer.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/ndjson_writer.hpp"
 #include "stuttometer/csv_exporter.hpp"
@@ -276,6 +277,7 @@ int main(int argc, char** argv) {
 
     stuttometer::TriggerEngine trigger_engine(trig_config, qpc_freq);
     stuttometer::EtwSessionManager session_mgr(flight_recorder, trigger_engine, etw_config);
+    session_mgr.set_target_pid(trig_config.target_pid);
     if (ndjson_writer) {
         session_mgr.set_ndjson_writer(ndjson_writer.get());
     }
@@ -319,6 +321,7 @@ int main(int argc, char** argv) {
 
     stuttometer::CorrelationEngine correlator(driver_resolver, thresholds, &session_mgr);
     stuttometer::JsonReporter reporter(config.redact_addresses);
+    stuttometer::session_helpers::AsyncReportWriter async_writer;
 
     stuttometer::SessionBundleWriter bundle_writer;
     if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
@@ -395,6 +398,7 @@ int main(int argc, char** argv) {
         uint64_t to_qpc = 0;
 
         ++loop_counter;
+        session_mgr.set_target_pid(trigger_engine.active_target_pid());
 
         // Periodic ~10s display refresh re-query when a target is attached (catches monitor drags)
         const auto now_tp = std::chrono::steady_clock::now();
@@ -468,24 +472,44 @@ int main(int argc, char** argv) {
 
                 reporter.print_console_summary(report, info, redact);
 
-                if (!output_file.empty()) {
-                    if (!reporter.save_to_file(report, std::filesystem::path(output_file), redact)) {
-                        std::cerr << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
-                    }
-                }
-                if (!export_csv_path.empty()) {
-                    if (!stuttometer::csv::export_to_file(report, std::filesystem::path(export_csv_path))) {
-                        std::cerr << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
-                    }
-                }
-                if (bundle_writer.is_open()) {
-                    if (!bundle_writer.write_report(report, redact)) {
-                        std::cerr << "error: [STUTTOMETER] Failed to append report to session bundle\n";
-                    }
-                }
-                if (!output_dir.empty() && config.auto_save_mode == "per_trigger") {
-                    stuttometer::session_helpers::save_per_trigger_reports(
-                        report, std::filesystem::path(output_dir), report_count, current_qpc, redact, reporter, "error: [STUTTOMETER] ");
+                const bool has_disk_outputs = !output_file.empty() ||
+                                              !export_csv_path.empty() ||
+                                              bundle_writer.is_open() ||
+                                              (!output_dir.empty() && config.auto_save_mode == "per_trigger");
+                if (has_disk_outputs) {
+                    const uint32_t seq_idx = report_count;
+                    const bool bundle_open = bundle_writer.is_open();
+                    async_writer.enqueue([report_copy = report,
+                                          output_file,
+                                          export_csv_path,
+                                          output_dir,
+                                          auto_save_mode = config.auto_save_mode,
+                                          bundle_open,
+                                          seq_idx,
+                                          current_qpc,
+                                          redact,
+                                          &reporter,
+                                          &bundle_writer]() {
+                        if (!output_file.empty()) {
+                            if (!reporter.save_to_file(report_copy, std::filesystem::path(output_file), redact)) {
+                                std::cerr << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
+                            }
+                        }
+                        if (!export_csv_path.empty()) {
+                            if (!stuttometer::csv::export_to_file(report_copy, std::filesystem::path(export_csv_path))) {
+                                std::cerr << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
+                            }
+                        }
+                        if (bundle_open && bundle_writer.is_open()) {
+                            if (!bundle_writer.write_report(report_copy, redact)) {
+                                std::cerr << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                            }
+                        }
+                        if (!output_dir.empty() && auto_save_mode == "per_trigger") {
+                            stuttometer::session_helpers::save_per_trigger_reports(
+                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter, "error: [STUTTOMETER] ");
+                        }
+                    });
                 }
 
                 ++report_count;
@@ -505,6 +529,7 @@ int main(int argc, char** argv) {
 
     info << "\ninfo: [STUTTOMETER] Stopping trace sessions and cleaning up...\n";
     session_mgr.stop();
+    async_writer.stop();
     if (bundle_writer.is_open()) {
         const double session_dur_ms = stuttometer::qpc_delta_to_ms(stuttometer::get_current_qpc() - session_start_qpc, qpc_freq);
         bundle_writer.write_cli_summary(report_count, session_dur_ms);

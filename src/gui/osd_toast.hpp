@@ -55,18 +55,15 @@ private:
 
     HWND hwnd_{nullptr};
     HINSTANCE hinst_{nullptr};
-    enum class State { HIDDEN, FADING_IN, DISPLAYING, FADING_OUT };
+    enum class State { HIDDEN, DISPLAYING };
     State state_{State::HIDDEN};
-    uint8_t current_alpha_{0};
     UINT current_dpi_{96};
     double font_scale_{1.0};
-    std::chrono::steady_clock::time_point state_start_tp_;
     std::chrono::steady_clock::time_point display_deadline_;
     uint32_t display_duration_ms_{3500};
     OsdToastData current_data_;
     OsdPosition current_position_{OsdPosition::TOP_RIGHT};
     UINT_PTR timer_id_{0};
-    bool timer_period_raised_{false};
 
     HFONT font_title_{nullptr};
     HFONT font_main_{nullptr};
@@ -76,9 +73,6 @@ private:
     HPEN pen_border_{nullptr};
 
     static constexpr UINT_PTR TIMER_ID = 1001;
-    static constexpr uint32_t FADE_IN_MS = 150;
-    static constexpr uint32_t FADE_OUT_MS = 250;
-    static constexpr uint8_t TARGET_ALPHA = 235;
 };
 
 } // namespace stuttometer::gui

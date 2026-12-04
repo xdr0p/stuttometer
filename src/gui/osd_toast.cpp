@@ -5,9 +5,6 @@
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 
-#include <mmsystem.h>
-#pragma comment(lib, "winmm.lib")
-
 #include <mutex>
 #include <algorithm>
 #include <cmath>
@@ -168,7 +165,7 @@ bool OsdToast::create(HINSTANCE hInst) noexcept {
             RegisterClassExW(&wc);
         });
 
-        DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         DWORD style = WS_POPUP;
 
         hwnd_ = CreateWindowExW(
@@ -203,10 +200,6 @@ void OsdToast::destroy() noexcept {
             }
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
-            if (timer_period_raised_) {
-                timeEndPeriod(1);
-                timer_period_raised_ = false;
-            }
         }
         if (font_title_) { DeleteObject(font_title_); font_title_ = nullptr; }
         if (font_main_)  { DeleteObject(font_main_);  font_main_  = nullptr; }
@@ -214,7 +207,6 @@ void OsdToast::destroy() noexcept {
         destroy_gdi_resources();
 
         state_ = State::HIDDEN;
-        current_alpha_ = 0;
     } catch (...) {
     }
 }
@@ -261,36 +253,18 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
 
         current_position_ = position;
         display_duration_ms_ = duration_ms > 0 ? duration_ms : 3500;
-        auto now = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const bool was_hidden = (state_ == State::HIDDEN);
 
-        if (!timer_period_raised_) {
-            timeBeginPeriod(1);
-            timer_period_raised_ = true;
-        }
+        update_position(position, report.trigger.target_pid);
+        state_ = State::DISPLAYING;
+        display_deadline_ = now + std::chrono::milliseconds(display_duration_ms_);
 
-        if (state_ == State::HIDDEN) {
-            current_alpha_ = 0;
-            // Nit 4 Fix: Reset alpha to 0 before ShowWindow
-            SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
-
-            update_position(position, report.trigger.target_pid);
-            state_ = State::FADING_IN;
-            state_start_tp_ = now;
-
+        if (was_hidden) {
             ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
-            timer_id_ = SetTimer(hwnd_, TIMER_ID, gui_constants::OSD_ANIMATION_TIMER_MS, nullptr);
-            InvalidateRect(hwnd_, nullptr, TRUE);
-        } else {
-            // Rapid re-trigger: immediately full opacity and extend display deadline
-            current_alpha_ = TARGET_ALPHA;
-            SetLayeredWindowAttributes(hwnd_, 0, current_alpha_, LWA_ALPHA);
-            update_position(position, report.trigger.target_pid);
-            state_ = State::DISPLAYING;
-            state_start_tp_ = now;
-            display_deadline_ = now + std::chrono::milliseconds(display_duration_ms_);
-            timer_id_ = SetTimer(hwnd_, TIMER_ID, gui_constants::OSD_ANIMATION_TIMER_MS, nullptr);
-            InvalidateRect(hwnd_, nullptr, TRUE);
         }
+        timer_id_ = SetTimer(hwnd_, TIMER_ID, display_duration_ms_, nullptr);
+        InvalidateRect(hwnd_, nullptr, TRUE);
     } catch (...) {
     }
 }
@@ -299,16 +273,10 @@ void OsdToast::hide() noexcept {
     try {
         if (!hwnd_) return;
         state_ = State::HIDDEN;
-        current_alpha_ = 0;
-        SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
         ShowWindow(hwnd_, SW_HIDE);
         if (timer_id_) {
             KillTimer(hwnd_, timer_id_);
             timer_id_ = 0;
-        }
-        if (timer_period_raised_) {
-            timeEndPeriod(1);
-            timer_period_raised_ = false;
         }
     } catch (...) {
     }
@@ -324,56 +292,9 @@ void OsdToast::on_timer() noexcept {
             return;
         }
 
-        auto now = std::chrono::steady_clock::now();
-
-        switch (state_) {
-            case State::FADING_IN: {
-                double elapsed_ms = std::chrono::duration<double, std::milli>(now - state_start_tp_).count();
-                double progress = std::clamp(elapsed_ms / static_cast<double>(FADE_IN_MS), 0.0, 1.0);
-                current_alpha_ = static_cast<uint8_t>(progress * TARGET_ALPHA);
-                SetLayeredWindowAttributes(hwnd_, 0, current_alpha_, LWA_ALPHA);
-
-                if (progress >= 1.0) {
-                    state_ = State::DISPLAYING;
-                    state_start_tp_ = now;
-                    display_deadline_ = now + std::chrono::milliseconds(display_duration_ms_);
-                }
-                break;
-            }
-
-            case State::DISPLAYING: {
-                if (now >= display_deadline_) {
-                    state_ = State::FADING_OUT;
-                    state_start_tp_ = now;
-                }
-                break;
-            }
-
-            case State::FADING_OUT: {
-                double elapsed_ms = std::chrono::duration<double, std::milli>(now - state_start_tp_).count();
-                double progress = std::clamp(elapsed_ms / static_cast<double>(FADE_OUT_MS), 0.0, 1.0);
-                current_alpha_ = static_cast<uint8_t>((1.0 - progress) * TARGET_ALPHA);
-                SetLayeredWindowAttributes(hwnd_, 0, current_alpha_, LWA_ALPHA);
-
-                if (progress >= 1.0) {
-                    state_ = State::HIDDEN;
-                    current_alpha_ = 0;
-                    SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
-                    ShowWindow(hwnd_, SW_HIDE);
-                    if (timer_id_) {
-                        KillTimer(hwnd_, timer_id_);
-                        timer_id_ = 0;
-                    }
-                    if (timer_period_raised_) {
-                        timeEndPeriod(1);
-                        timer_period_raised_ = false;
-                    }
-                }
-                break;
-            }
-
-            case State::HIDDEN:
-                break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= display_deadline_) {
+            hide();
         }
     } catch (...) {
     }

@@ -37,7 +37,6 @@ bool export_to_file(const DiagnosticReport& report, const std::filesystem::path&
         return false;
     }
     export_to_stream(report, out);
-    out.flush();
     return out.good();
 }
 

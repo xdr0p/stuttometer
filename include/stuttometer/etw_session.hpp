@@ -19,6 +19,7 @@
 #include "flight_recorder.hpp"
 #include "trigger_engine.hpp"
 #include "fixed_table.hpp"
+#include "internal/set_associative_cache.hpp"
 #include "privilege_utils.hpp"
 #include "correlator.hpp"
 
@@ -491,7 +492,6 @@ public:
                in_flight_scans_.unpaired_evictions() +
                in_flight_pso_table_.unpaired_evictions() +
                in_flight_ws_trims_.unpaired_evictions() +
-               in_flight_threads_.unpaired_evictions() +
                last_present_table_.unpaired_evictions() +
                last_flip_table_.unpaired_evictions();
     }
@@ -501,10 +501,18 @@ public:
                in_flight_scans_.insertion_failures() +
                in_flight_pso_table_.insertion_failures() +
                in_flight_ws_trims_.insertion_failures() +
-               in_flight_threads_.insertion_failures() +
-               tid_to_pid_.insertion_failures() +
                last_present_table_.insertion_failures() +
                last_flip_table_.insertion_failures();
+    }
+
+    // Updates the active target PID used for kernel CSwitch short-circuiting (0 = monitor-all).
+    // Trade-off: when non-zero, non-target CSwitch events are dropped before emission, so
+    // Correlator's system-wide core_cswitch_preempt_us reflects target-involved switches only.
+    void set_target_pid(uint32_t pid) noexcept {
+        target_pid_.store(pid, std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t target_pid() const noexcept {
+        return target_pid_.load(std::memory_order_relaxed);
     }
 
     // Static callback entry point for ProcessTrace
@@ -578,6 +586,7 @@ private:
     const uint64_t qpc_freq_;
 
     std::atomic<bool> running_{false};
+    std::atomic<uint32_t> target_pid_{0};
     std::atomic<uint64_t> last_processed_qpc_{0};
     std::atomic<uint64_t> recent_dwm_glitches_qpc_[DWM_DEDUP_BUFFER_SIZE]{};
     std::atomic<uint32_t> recent_dwm_glitch_idx_{0};
@@ -611,8 +620,9 @@ private:
     FixedInFlightTable<AntimalwarePathEntry, 512> antimalware_paths_;
     FixedInFlightTable<PsoInFlight, 1024> in_flight_pso_table_;
     FixedInFlightTable<WorkingSetTrimInFlight, 256> in_flight_ws_trims_;
-    FixedInFlightTable<ThreadSwitchOut, 65536> in_flight_threads_;
-    FixedInFlightTable<TidPidEntry, 32768> tid_to_pid_;
+    // Single-threaded LRU set-associative caches (kernel_consumer_thread_ only; no atomics/eviction scans)
+    internal::SetAssociativeCache<ThreadSwitchOut, 65536, 8> in_flight_threads_;
+    internal::SetAssociativeCache<TidPidEntry, 32768, 8> tid_to_pid_;
     FixedInFlightTable<LastPresentEntry, 2048> last_present_table_;
     FixedInFlightTable<LastFlipEntry, 2048> last_flip_table_;
 };

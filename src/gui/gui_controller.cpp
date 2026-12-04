@@ -5,6 +5,7 @@
 #include "stuttometer/constants.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 #include "stuttometer/internal/session_helpers.hpp"
+#include "stuttometer/internal/async_report_writer.hpp"
 #include <psapi.h>
 #include <algorithm>
 #include <iomanip>
@@ -381,6 +382,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
         FlightRecorder flight_recorder(slots);
 
         auto session_mgr = std::make_unique<EtwSessionManager>(flight_recorder, *engine_ptr, etw_config);
+        session_mgr->set_target_pid(engine_ptr->active_target_pid());
 
         const auto start_result = session_mgr->start();
         if (start_result == SessionStartResult::FAILED) {
@@ -444,6 +446,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
     }
 
     JsonReporter reporter;
+    session_helpers::AsyncReportWriter async_writer;
     uint32_t report_count = 0;
     uint32_t loop_counter = 0;
     std::vector<EtwEventRecord> snapshot_buffer;
@@ -454,6 +457,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
     while (!stop_worker_requested_.load(std::memory_order_relaxed)) {
         const uint64_t current_qpc = get_current_qpc();
+        session_mgr->set_target_pid(engine_ptr->active_target_pid());
         TriggerInfo trigger_info;
         uint64_t from_qpc = 0;
         uint64_t to_qpc = 0;
@@ -575,16 +579,29 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
                 auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
 
-                // Auto-save report(s) to disk if configured
+                // Auto-save report(s) to disk asynchronously if configured
                 if (!config.output_dir.empty()) {
-                    if (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE) {
-                        if (bundle_writer.is_open() && !bundle_writer.write_report(report, config.redact)) {
-                            std::cerr << "[STUTTOMETER] Warning: Failed to append report to session bundle.\n";
+                    const uint32_t seq_idx = report_count;
+                    const bool use_bundle = (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE);
+                    const bool bundle_open = bundle_writer.is_open();
+                    async_writer.enqueue([report_copy = report,
+                                          output_dir = config.output_dir,
+                                          use_bundle,
+                                          bundle_open,
+                                          seq_idx,
+                                          current_qpc,
+                                          redact = config.redact,
+                                          &reporter,
+                                          &bundle_writer]() {
+                        if (use_bundle) {
+                            if (bundle_open && bundle_writer.is_open() && !bundle_writer.write_report(report_copy, redact)) {
+                                std::cerr << "[STUTTOMETER] Warning: Failed to append report to session bundle.\n";
+                            }
+                        } else {
+                            session_helpers::save_per_trigger_reports(
+                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter, "[STUTTOMETER] Warning: ");
                         }
-                    } else {
-                        session_helpers::save_per_trigger_reports(
-                            report, std::filesystem::path(config.output_dir), report_count, current_qpc, config.redact, reporter, "[STUTTOMETER] Warning: ");
-                    }
+                    });
                 }
                 ++report_count;
 
@@ -614,6 +631,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
     // Teardown ETW sessions (joins threads off the UI thread)
     session_mgr->stop();
     session_mgr.reset();
+
+    // Drain any queued report writes before closing the session bundle
+    async_writer.stop();
 
     if (bundle_writer.is_open()) {
         if (session_benchmark_) {

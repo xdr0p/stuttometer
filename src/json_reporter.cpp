@@ -244,7 +244,6 @@ bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::files
         return false;
     }
     out << to_json_string(report, redact, 2);
-    out.flush();
     return out.good();
 }
 

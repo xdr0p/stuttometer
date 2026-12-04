@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 #include "stuttometer/etw_session.hpp"
+#include "stuttometer/internal/set_associative_cache.hpp"
 #include "stuttometer/flight_recorder.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/privilege_utils.hpp"
@@ -2618,6 +2619,116 @@ static void test_antimalware_userdata_path_extraction() {
     std::cout << "  -> Defender Antimalware Stop UserData path extraction & bounds PASSED.\n";
 }
 
+static void test_set_associative_cache_lru_and_crud() {
+    std::cout << "[TEST] SetAssociativeCache: CRUD, key-0 rejection, and LRU eviction...\n";
+    // 4-slot, 4-way => single bucket, deterministic collision on the 5th distinct key
+    stuttometer::internal::SetAssociativeCache<uint64_t, 4, 4> cache;
+
+    uint64_t val = 0;
+    STUTTO_ASSERT(!cache.insert(0, 123));
+    STUTTO_ASSERT(!cache.lookup(0, val));
+    STUTTO_ASSERT(!cache.find_and_erase(0, val));
+
+    STUTTO_ASSERT(cache.insert(1, 100));
+    STUTTO_ASSERT(cache.insert(2, 200));
+    STUTTO_ASSERT(cache.insert(3, 300));
+    STUTTO_ASSERT(cache.insert(4, 400));
+
+    // In-place update
+    STUTTO_ASSERT(cache.insert(3, 333));
+    STUTTO_ASSERT(cache.lookup(3, val) && val == 333);
+
+    // Refresh key 1 via lookup so key 2 becomes least-recently-used
+    STUTTO_ASSERT(cache.lookup(1, val) && val == 100);
+
+    // 5th key collides and must evict LRU (key 2)
+    STUTTO_ASSERT(cache.insert(5, 500));
+    STUTTO_ASSERT(!cache.lookup(2, val));
+    STUTTO_ASSERT(cache.lookup(1, val) && val == 100);
+    STUTTO_ASSERT(cache.lookup(3, val) && val == 333);
+    STUTTO_ASSERT(cache.lookup(4, val) && val == 400);
+    STUTTO_ASSERT(cache.lookup(5, val) && val == 500);
+
+    // find_and_erase removes key and frees its way
+    STUTTO_ASSERT(cache.find_and_erase(4, val) && val == 400);
+    STUTTO_ASSERT(!cache.lookup(4, val));
+
+    cache.clear();
+    STUTTO_ASSERT(!cache.lookup(1, val));
+    STUTTO_ASSERT(!cache.lookup(5, val));
+    std::cout << "  -> SetAssociativeCache LRU & CRUD PASSED.\n";
+}
+
+static void test_cswitch_target_pid_short_circuit() {
+    std::cout << "[TEST] EtwSessionManager: CSwitch target PID short-circuiting...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::FlightRecorder recorder(1024);
+    stuttometer::TriggerConfig trig_cfg{};
+    stuttometer::TriggerEngine engine(trig_cfg, qpc_freq);
+
+    stuttometer::EtwSessionConfig cfg{};
+    cfg.enable_kernel_cswitch = true;
+    stuttometer::EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    constexpr uint32_t TARGET_PID = 4242;
+    mgr.set_target_pid(TARGET_PID);
+
+    #pragma pack(push, 1)
+    struct CSwitchPayload {
+        uint32_t new_tid{0};
+        uint32_t old_tid{0};
+        uint8_t dummy[6]{};
+        uint8_t old_state{2};
+    };
+    #pragma pack(pop)
+
+    auto emit_cswitch = [&](uint32_t new_pid, uint32_t new_tid, uint32_t old_tid, uint64_t qpc) {
+        CSwitchPayload payload{};
+        payload.new_tid = new_tid;
+        payload.old_tid = old_tid;
+
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = THREAD_GUID;
+        ev.EventHeader.EventDescriptor.Opcode = 36;
+        ev.EventHeader.ProcessId = new_pid;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        ev.UserData = &payload;
+        ev.UserDataLength = sizeof(payload);
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 500000000ULL;
+
+    // 1. Unrelated switch (PID 9999): must be short-circuited
+    emit_cswitch(9999, 2001, 2002, t0);
+    std::vector<stuttometer::EtwEventRecord> snap;
+    recorder.snapshot(0, t0 + 10000, snap);
+    STUTTO_ASSERT(snap.empty());
+
+    // 2. Target thread switching IN (new_pid == TARGET_PID): must be emitted
+    emit_cswitch(TARGET_PID, 3001, 2001, t0 + 1000);
+    recorder.snapshot(0, t0 + 10000, snap);
+    STUTTO_ASSERT(snap.size() == 1);
+    STUTTO_ASSERT(snap[0].category == static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH));
+    STUTTO_ASSERT(snap[0].tid == 3001);
+
+    // 3. Target thread switching OUT (old_tid == 3001 -> old_pid == TARGET_PID): must be emitted
+    emit_cswitch(9999, 2001, 3001, t0 + 2000);
+    recorder.snapshot(0, t0 + 10000, snap);
+    STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[1].payload.cswitch.prev_tid == 3001);
+    STUTTO_ASSERT(snap[1].payload.cswitch.prev_pid == TARGET_PID);
+
+    // 4. Monitor-all mode (target_pid == 0): unrelated switches are emitted again
+    mgr.set_target_pid(0);
+    emit_cswitch(8888, 4001, 4002, t0 + 3000);
+    recorder.snapshot(0, t0 + 10000, snap);
+    STUTTO_ASSERT(snap.size() == 3);
+    std::cout << "  -> CSwitch target PID short-circuiting PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -2658,6 +2769,8 @@ int main() {
         test_page_fault_all_domain_translations();
         test_hardfault_qpc_header_filetime_payload();
         test_antimalware_userdata_path_extraction();
+        test_set_associative_cache_lru_and_crud();
+        test_cswitch_target_pid_short_circuit();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

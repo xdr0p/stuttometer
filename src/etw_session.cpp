@@ -334,7 +334,8 @@ SessionStartResult EtwSessionManager::start() {
     }
     if (kernel_session_handle_.load(std::memory_order_acquire)) {
         kernel_consumer_thread_ = std::thread(&EtwSessionManager::kernel_trace_consumer_loop, this);
-        SetThreadPriority(kernel_consumer_thread_.native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
+        const int kernel_prio = config_.enable_kernel_cswitch ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL;
+        SetThreadPriority(kernel_consumer_thread_.native_handle(), kernel_prio);
     }
 
     if (user_requested && !user_started) {
@@ -469,19 +470,20 @@ void EtwSessionManager::active_flush_worker_loop() {
     const uint64_t present_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::PRESENT_TABLE, qpc_freq_);
     const uint64_t disk_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::DISK_TABLE, qpc_freq_);
     const uint64_t scan_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::SCAN_TABLE, qpc_freq_);
-    const uint64_t thread_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::THREAD_TABLE, qpc_freq_);
-    const uint64_t tid_pid_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::TID_PID_TABLE, qpc_freq_);
     const uint64_t last_present_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::PRESENT_AND_FLIP_TABLE, qpc_freq_);
     const uint64_t pso_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::PSO_TABLE, qpc_freq_);
     const uint64_t ws_trim_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::WS_TRIM_TABLE, qpc_freq_);
-    uint64_t loop_counter = 0;
+    const uint64_t evict_interval_qpc = ms_to_qpc_delta(1600.0, qpc_freq_);
+    uint64_t last_evict_qpc = get_current_qpc();
     uint64_t last_resync_qpc = sync_time_qpc_.load(std::memory_order_relaxed);
 
     while (running_.load(std::memory_order_relaxed)) {
         TRACEHANDLE user_sess = user_session_handle_.load(std::memory_order_acquire);
         TRACEHANDLE kernel_sess = kernel_session_handle_.load(std::memory_order_acquire);
 
-        // Active buffer flush to force near-zero kernel buffer buffering latency
+        // Active buffer flush for the user session only, keeping DXGI/DxgKrnl trigger detection
+        // and live UI frame graphs real-time. The kernel session batches passively until full or
+        // ETW_FLUSH_TIMER_SEC, and is flushed on-demand by capture_trigger_snapshot() on triggers.
         if (!user_consumer_failed_.load(std::memory_order_relaxed) && user_sess != 0 && user_sess != INVALID_PROCESSTRACE_HANDLE) {
             std::memset(props_buf, 0, PROP_SIZE);
             p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
@@ -491,35 +493,34 @@ void EtwSessionManager::active_flush_worker_loop() {
                 user_buffers_lost_.store(p_props->LogBuffersLost, std::memory_order_relaxed);
             }
         }
-        if (!kernel_consumer_failed_.load(std::memory_order_relaxed) && kernel_sess != 0 && kernel_sess != INVALID_PROCESSTRACE_HANDLE) {
-            std::memset(props_buf, 0, PROP_SIZE);
-            p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
-            p_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-            if (ControlTraceW(kernel_sess, nullptr, p_props, EVENT_TRACE_CONTROL_FLUSH) == ERROR_SUCCESS) {
-                kernel_events_lost_.store(p_props->EventsLost, std::memory_order_relaxed);
-                kernel_buffers_lost_.store(p_props->LogBuffersLost, std::memory_order_relaxed);
-            }
-        }
 
-        // Periodic background-driven table eviction every ~1.6s (16 * config_.flush_interval_ms, zero hot-path latency)
-        if (++loop_counter % 16 == 0) {
-            const uint64_t current_qpc = get_current_qpc();
+        const uint64_t current_qpc = get_current_qpc();
+
+        // Periodic background-driven table eviction & kernel stats query on an independent ~1.6s QPC timer
+        if (current_qpc >= last_evict_qpc && (current_qpc - last_evict_qpc) >= evict_interval_qpc) {
+            last_evict_qpc = current_qpc;
+            if (!kernel_consumer_failed_.load(std::memory_order_relaxed) && kernel_sess != 0 && kernel_sess != INVALID_PROCESSTRACE_HANDLE) {
+                std::memset(props_buf, 0, PROP_SIZE);
+                p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
+                p_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+                if (ControlTraceW(kernel_sess, nullptr, p_props, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
+                    kernel_events_lost_.store(p_props->EventsLost, std::memory_order_relaxed);
+                    kernel_buffers_lost_.store(p_props->LogBuffersLost, std::memory_order_relaxed);
+                }
+            }
             in_flight_present_.evict_stale(current_qpc, present_max_age_qpc, [](const PresentInFlight& p) { return p.start_qpc; });
             in_flight_disk_.evict_stale(current_qpc, disk_max_age_qpc, [](const DiskInFlight& d) { return d.start_qpc; });
             in_flight_scans_.evict_stale(current_qpc, scan_max_age_qpc, [](const AntimalwareScanInFlight& s) { return s.start_qpc; });
             antimalware_paths_.evict_stale(current_qpc, scan_max_age_qpc, [](const AntimalwarePathEntry& e) { return e.timestamp_qpc; });
             in_flight_pso_table_.evict_stale(current_qpc, pso_max_age_qpc, [](const PsoInFlight& p) { return p.start_qpc; });
             in_flight_ws_trims_.evict_stale(current_qpc, ws_trim_max_age_qpc, [](const WorkingSetTrimInFlight& w) { return w.start_qpc; });
-            in_flight_threads_.evict_stale(current_qpc, thread_max_age_qpc, [](const ThreadSwitchOut& t) { return t.qpc; });
-            tid_to_pid_.evict_stale(current_qpc, tid_pid_max_age_qpc, [](const TidPidEntry& e) { return e.last_seen_qpc; });
             last_present_table_.evict_stale(current_qpc, last_present_max_age_qpc, [](const LastPresentEntry& e) { return e.last_present_qpc; });
             last_flip_table_.evict_stale(current_qpc, last_present_max_age_qpc, [](const LastFlipEntry& e) { return e.last_flip_qpc; });
             trigger_engine_.evict_stale_pacing_entries(current_qpc, last_present_max_age_qpc);
         }
 
         // Periodic wall-clock clock resynchronization (~3 seconds regardless of flush interval)
-        const uint64_t current_qpc = get_current_qpc();
-        if ((current_qpc - last_resync_qpc) >= (3 * qpc_freq_)) {
+        if (current_qpc >= last_resync_qpc && (current_qpc - last_resync_qpc) >= (3 * qpc_freq_)) {
             FILETIME ft{};
             GetSystemTimePreciseAsFileTime(&ft);
             ULARGE_INTEGER uli{};

@@ -121,13 +121,21 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
         std::memcpy(&old_tid, raw + 4, sizeof(uint32_t));
         std::memcpy(&old_state, raw + 14, sizeof(uint8_t));
 
-        tid_to_pid_.insert(new_tid, { ctx.pid, ctx.timestamp });
-
         uint32_t old_pid = 0;
         TidPidEntry entry{};
         if (tid_to_pid_.lookup(old_tid, entry)) {
             old_pid = entry.pid;
         }
+
+        // Target PID short-circuit: drop unrelated context switches during CSwitch storms.
+        // Trade-off: Correlator's core_cswitch_preempt_us only counts target-involved switches
+        // when target_pid_ is non-zero.
+        const uint32_t target_pid = target_pid_.load(std::memory_order_relaxed);
+        if (target_pid != 0 && ctx.pid != target_pid && old_pid != target_pid) {
+            return;
+        }
+
+        tid_to_pid_.insert(new_tid, { ctx.pid, ctx.timestamp });
 
         if (old_tid != 0) {
             in_flight_threads_.insert(old_tid, { ctx.timestamp, old_pid, old_state });
