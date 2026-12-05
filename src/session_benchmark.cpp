@@ -511,8 +511,9 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     if (start_tick == 0 || valid_count == 0) {
         summary.duration_ms = 0.0;
     } else {
-        const uint64_t now_tick = GetTickCount64();
-        summary.duration_ms = (now_tick >= start_tick) ? static_cast<double>(now_tick - start_tick) : 0.0;
+        const uint64_t end_tick = session_end_tick_ms_.load(std::memory_order_acquire);
+        const uint64_t ref_tick = (end_tick != 0) ? end_tick : GetTickCount64();
+        summary.duration_ms = (ref_tick >= start_tick) ? static_cast<double>(ref_tick - start_tick) : 0.0;
     }
 
     if (valid_count > 0) {
@@ -686,6 +687,15 @@ void SessionBenchmark::update_pacing_telemetry(
     has_live_telemetry_.store(true, std::memory_order_release);
 }
 
+void SessionBenchmark::freeze_duration() noexcept {
+    if (session_start_tick_ms_.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    uint64_t expected_end = 0;
+    session_end_tick_ms_.compare_exchange_strong(
+        expected_end, GetTickCount64(), std::memory_order_release);
+}
+
 void SessionBenchmark::retarget(uint32_t new_pid) {
     std::lock_guard<std::mutex> sum_lock(summary_mutex_);
     std::lock_guard<std::mutex> attr_lock(attribution_mutex_);
@@ -701,6 +711,7 @@ void SessionBenchmark::retarget(uint32_t new_pid) {
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
     session_start_tick_ms_.store(0, std::memory_order_release);
+    session_end_tick_ms_.store(0, std::memory_order_release);
 }
 
 void SessionBenchmark::reset() {
@@ -723,6 +734,7 @@ void SessionBenchmark::reset() {
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
     session_start_tick_ms_.store(0, std::memory_order_release);
+    session_end_tick_ms_.store(0, std::memory_order_release);
 }
 
 } // namespace stuttometer

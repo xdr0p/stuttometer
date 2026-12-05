@@ -513,7 +513,11 @@ static void clear_stutter_history() {
     if (g_controller) {
         auto bench = g_controller->get_session_benchmark();
         if (bench) {
-            bench->reset();
+            if (g_controller->is_capturing()) {
+                bench->reset();
+            } else {
+                bench->retarget(0);
+            }
         }
     }
     update_metrics_text();

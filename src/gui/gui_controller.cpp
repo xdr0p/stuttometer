@@ -151,6 +151,7 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
         if (!self->active_trigger_engine_->try_attach_pid(pid)) return false;
         if (self->session_benchmark_) {
             self->session_benchmark_->retarget(pid);
+            self->active_trigger_engine_->set_benchmark_sink(self->session_benchmark_.get());
         }
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
             PostMessageW(self->hwnd_, WM_STUTTO_TARGET_ATTACHED, static_cast<WPARAM>(pid), 0);
@@ -162,8 +163,11 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
         std::lock_guard<std::mutex> lock(self->trigger_engine_mutex_);
         if (!self->active_trigger_engine_) return false;
         if (!self->active_trigger_engine_->try_detach_pid(pid)) return false;
+        // Preserve completed session benchmark data on target exit instead of
+        // wiping it via retarget(0). Detach the frame sink and latch duration.
+        self->active_trigger_engine_->set_benchmark_sink(nullptr);
         if (self->session_benchmark_) {
-            self->session_benchmark_->retarget(0);
+            self->session_benchmark_->freeze_duration();
         }
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
             PostMessageW(self->hwnd_, WM_STUTTO_TARGET_DETACHED, static_cast<WPARAM>(pid), 0);
@@ -244,6 +248,9 @@ void GuiController::stop_session_async() {
 }
 
 void GuiController::update_target_filter(uint32_t pid, const std::string& process_name) {
+    if (!is_capturing()) {
+        return;
+    }
     bool should_stop_watcher = false;
     bool should_start_watcher = false;
     {
@@ -358,8 +365,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 trigger_engine->set_benchmark_sink(session_benchmark_.get());
                 session_benchmark_->retarget(config.target_pid);
             } else {
-                // In monitor-all mode, reset benchmark for clean session start (sink remains null)
-                session_benchmark_->reset();
+                // In monitor-all mode, retarget to 0 so no stale target PID persists from a prior session (sink remains null)
+                session_benchmark_->retarget(0);
             }
         }
         TriggerEngine* engine_ptr = trigger_engine.get();
@@ -634,6 +641,10 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
     // Drain any queued report writes before closing the session bundle
     async_writer.stop();
+
+    if (session_benchmark_) {
+        session_benchmark_->freeze_duration();
+    }
 
     if (bundle_writer.is_open()) {
         if (session_benchmark_) {

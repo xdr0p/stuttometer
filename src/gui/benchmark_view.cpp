@@ -387,7 +387,12 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
                 state->copy_btn_text = L"Copy Summary";
                 state->export_btn_text = L"Export JSON";
-                state->benchmark->reset();
+                const bool is_capturing = state->is_capturing_fn ? state->is_capturing_fn() : false;
+                if (is_capturing) {
+                    state->benchmark->reset();
+                } else {
+                    state->benchmark->retarget(0);
+                }
                 refresh_cached_summary(state);
                 InvalidateRect(hwnd, NULL, TRUE);
                 InvalidateRect(state->h_btn_copy, NULL, TRUE);

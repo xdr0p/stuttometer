@@ -3,6 +3,7 @@
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <iostream>
+#include <chrono>
 #include <thread>
 #include <vector>
 #include <cmath>
@@ -937,6 +938,53 @@ static void test_suppressed_transitions_accounting() {
     std::cout << "[TEST 24] PASSED\n";
 }
 
+static void test_freeze_duration_and_reset() {
+    std::cout << "[TEST 25] Freeze Duration Latch, Idempotency & Reset/Retarget Clear...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    const uint64_t base_qpc = stuttometer::get_current_qpc();
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    // 1. Calling freeze_duration() before any frames arrive must be a no-op
+    benchmark.freeze_duration();
+    STUTTO_ASSERT(benchmark.get_summary().duration_ms == 0.0);
+
+    // 2. First frame starts session clock; sleeping >16ms advances duration_ms
+    benchmark.ingest_frame(1234, 16.67, base_qpc);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const double active_ms = benchmark.get_summary().duration_ms;
+    STUTTO_ASSERT(active_ms > 0.0);
+
+    // 3. freeze_duration() latches duration_ms and is idempotent on subsequent calls
+    benchmark.freeze_duration();
+    const double frozen_ms = benchmark.get_summary().duration_ms;
+    STUTTO_ASSERT(frozen_ms >= active_ms);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    benchmark.freeze_duration(); // second call must not overwrite the latched end tick
+    STUTTO_ASSERT(benchmark.get_summary().duration_ms == frozen_ms);
+
+    // 4. reset() clears the frozen end tick so a fresh session ticks again
+    benchmark.reset();
+    benchmark.ingest_frame(1234, 16.67, base_qpc + 1000);
+    const double after_reset_t0 = benchmark.get_summary().duration_ms;
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const double after_reset_t1 = benchmark.get_summary().duration_ms;
+    STUTTO_ASSERT(after_reset_t1 > after_reset_t0);
+
+    // 5. retarget() also clears the frozen end tick
+    benchmark.freeze_duration();
+    benchmark.retarget(5678);
+    benchmark.ingest_frame(5678, 16.67, base_qpc + 2000);
+    const double after_retarget_t0 = benchmark.get_summary().duration_ms;
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const double after_retarget_t1 = benchmark.get_summary().duration_ms;
+    STUTTO_ASSERT(after_retarget_t1 > after_retarget_t0);
+
+    std::cout << "[TEST 25] PASSED\n";
+}
+
 int main() {
     try {
         test_glass_smooth();
@@ -963,8 +1011,9 @@ int main() {
         test_schema_1_4_dual_counters_and_filtering();
         test_judder_filtered_event_stall_exclusion();
         test_suppressed_transitions_accounting();
+        test_freeze_duration_and_reset();
 
-        std::cout << "\nAll 24 Session Benchmark tests PASSED successfully!\n";
+        std::cout << "\nAll 25 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";
