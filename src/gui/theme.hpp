@@ -137,7 +137,7 @@ extern double g_ui_scale;
 
 [[nodiscard]] inline int scale_px(int px, UINT dpi) noexcept {
     if (dpi == 0) dpi = 96;
-    return static_cast<int>(std::lround(MulDiv(px, static_cast<int>(dpi), 96) * g_ui_scale));
+    return static_cast<int>(std::lround((static_cast<double>(px) * static_cast<double>(dpi) / 96.0) * g_ui_scale));
 }
 
 [[nodiscard]] inline int scale_dpi(int px) noexcept {

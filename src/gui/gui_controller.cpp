@@ -659,8 +659,11 @@ void GuiController::finish_session_idle(bool stop_watcher) noexcept {
         watcher_.stop();
     }
     {
-        std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
-        active_trigger_engine_.reset();
+        std::unique_ptr<TriggerEngine> engine_to_destroy;
+        {
+            std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+            engine_to_destroy = std::move(active_trigger_engine_);
+        }
     }
     state_.store(GuiSessionState::IDLE, std::memory_order_release);
     if (hwnd_ && IsWindow(hwnd_)) {
