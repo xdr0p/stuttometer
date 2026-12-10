@@ -308,7 +308,11 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
                     );
                     if (utf8_len > 0 && utf8_len < static_cast<int>(sizeof(utf8_buf))) {
                         utf8_buf[utf8_len] = '\0';
-                        trigger_engine_.on_process_launched(target_pid, std::string_view(utf8_buf, static_cast<size_t>(utf8_len)));
+                        const std::string_view exe_name_utf8(utf8_buf, static_cast<size_t>(utf8_len));
+                        if (equals_case_insensitive(exe_name_utf8, "dwm.exe")) {
+                            cached_dwm_pid_.store(target_pid, std::memory_order_relaxed);
+                        }
+                        trigger_engine_.on_process_launched(target_pid, exe_name_utf8);
                     }
                 }
             }

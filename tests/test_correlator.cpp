@@ -3087,6 +3087,33 @@ int main() {
             STUTTO_ASSERT(rep_stale.diagnoses[0].evidence[0].extra_info == "Real-time scan (25ms)");
             std::cout << "  -> AntimalwarePathResolver & NT path redaction PASSED.\n";
         }
+        {
+            std::cout << "[TEST] Verifying CorrelateOptions::dwm_pid override for restarted dwm.exe...\n";
+            stuttometer::DriverSymbolResolver sym_res;
+            stuttometer::CorrelationEngine engine(sym_res);
+
+            stuttometer::TriggerInfo trig{};
+            trig.trigger_timestamp_qpc = 2000000ULL;
+            trig.duration_ms = 35.0;
+            trig.target_pid = 4242;
+            trig.source = stuttometer::TriggerSource::DWM_GLITCH;
+
+            const uint32_t restarted_dwm_pid = 987654;
+            stuttometer::EtwEventRecord dwm_ev{};
+            dwm_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH);
+            dwm_ev.qpc_timestamp = 1950000ULL;
+            dwm_ev.pid = restarted_dwm_pid;
+            dwm_ev.duration_us = 33000;
+            dwm_ev.auxiliary_data = 2;
+
+            stuttometer::CorrelateOptions opts{};
+            opts.dwm_pid = restarted_dwm_pid;
+
+            auto rep = engine.correlate({ dwm_ev }, trig, 10000000ULL, opts);
+            STUTTO_ASSERT(rep.attribution == stuttometer::AttributionTag::DWM_COMPOSITION);
+            STUTTO_ASSERT(rep.attribution_pid == restarted_dwm_pid);
+            std::cout << "  -> CorrelateOptions::dwm_pid override PASSED.\n";
+        }
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

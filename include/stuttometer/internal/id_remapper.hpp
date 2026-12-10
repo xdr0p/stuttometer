@@ -15,10 +15,24 @@ namespace stuttometer {
 // Checks whether a decimal token at [match_pos, match_pos + id_len) is a standalone ID
 // rather than part of a hex literal, floating-point number, or negative numerical value.
 inline bool is_id_boundary_match(std::string_view text, size_t match_pos, size_t id_len) noexcept {
+    auto has_hex_prefix_before = [&](size_t pos) noexcept -> bool {
+        size_t scan = pos;
+        while (scan > 0 && std::isxdigit(static_cast<unsigned char>(text[scan - 1]))) {
+            --scan;
+        }
+        return scan >= 2 &&
+               (text[scan - 1] == 'x' || text[scan - 1] == 'X') &&
+               text[scan - 2] == '0';
+    };
+
+    const bool has_hex_prefix = has_hex_prefix_before(match_pos);
+
     bool prev_ok = true;
     if (match_pos > 0) {
         const unsigned char prev_c = static_cast<unsigned char>(text[match_pos - 1]);
-        if (std::isxdigit(prev_c)) {
+        if (std::isdigit(prev_c)) {
+            prev_ok = false;
+        } else if (std::isxdigit(prev_c) && has_hex_prefix) {
             prev_ok = false;
         } else if (prev_c == '.' && match_pos > 1 && std::isdigit(static_cast<unsigned char>(text[match_pos - 2]))) {
             prev_ok = false;
@@ -42,7 +56,9 @@ inline bool is_id_boundary_match(std::string_view text, size_t match_pos, size_t
     bool next_ok = true;
     if (next_idx < text.size()) {
         const unsigned char next_c = static_cast<unsigned char>(text[next_idx]);
-        if (std::isxdigit(next_c)) {
+        if (std::isdigit(next_c)) {
+            next_ok = false;
+        } else if (std::isxdigit(next_c) && has_hex_prefix) {
             next_ok = false;
         } else if (next_c == '.' && next_idx + 1 < text.size() && std::isdigit(static_cast<unsigned char>(text[next_idx + 1]))) {
             next_ok = false;

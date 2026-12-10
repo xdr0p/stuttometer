@@ -51,7 +51,8 @@ bool collect_session_export_data(
     if (g_controller) {
         auto bench = g_controller->get_session_benchmark();
         if (bench) {
-            summary = bench->get_summary(false);
+            // Note: SessionBundleExporter::serialize_summary_json also enforces serialization-time redaction.
+            summary = bench->get_summary(g_settings_config.redact);
         }
     }
     return true;

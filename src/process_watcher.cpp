@@ -214,11 +214,11 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                 // Case 2c: Process restarted with a different PID; detach old PID first
                 if (current_attached != 0 && current_attached != found_pid) {
                     if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
+                        attached_pid_.store(0, std::memory_order_release);
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
                         }
                     }
-                    attached_pid_.store(0, std::memory_order_release);
                 }
 
                 // Case 2a: Initial attach or re-attach after restart
@@ -235,11 +235,11 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                 // Case 3a: Target just exited (found_pid == 0 but was attached)
                 if (current_attached != 0) {
                     if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
+                        attached_pid_.store(0, std::memory_order_release);
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
                         }
                     }
-                    attached_pid_.store(0, std::memory_order_release);
                 }
                 // Case 3b: Steady state waiting (found_pid == 0 and attached_pid_ == 0) -> no-op
             }

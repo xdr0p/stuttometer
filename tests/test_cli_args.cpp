@@ -1266,6 +1266,29 @@ static void test_config_file_support() {
     std::cout << "  -> All 14 configuration file support cases passed.\n";
 }
 
+static void test_cli_balanced_defaults_and_custom_preset_seeding() {
+    std::cout << "[TEST] Testing CliConfig BALANCED defaults and --preset custom seeding...\n";
+    stuttometer::CliConfig raw_defaults{};
+    STUTTO_ASSERT(std::abs(raw_defaults.judder_swing_ratio - 0.50) < 1e-9);
+    STUTTO_ASSERT(raw_defaults.min_report_severity == stuttometer::ReportSeverity::WARNING);
+    STUTTO_ASSERT(raw_defaults.judder_min_alternations == 5);
+    STUTTO_ASSERT(raw_defaults.dwm_min_missed_vblanks == 2);
+    STUTTO_ASSERT(raw_defaults.kernel_frame_stall_min_missed_vblanks == 2);
+
+    const char* argv[] = { "stuttometer.exe", "--preset", "custom" };
+    stuttometer::CliConfig cfg{};
+    std::ostringstream out, err;
+    STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+    STUTTO_ASSERT(cfg.preset == stuttometer::DetectionPreset::CUSTOM);
+    STUTTO_ASSERT(cfg.min_report_severity == stuttometer::ReportSeverity::WARNING);
+    STUTTO_ASSERT(std::abs(cfg.judder_swing_ratio - 0.50) < 1e-9);
+    STUTTO_ASSERT(cfg.judder_min_alternations == 5);
+    STUTTO_ASSERT(cfg.dwm_min_missed_vblanks == 2);
+    STUTTO_ASSERT(cfg.kernel_frame_stall_min_missed_vblanks == 2);
+
+    std::cout << "  -> CliConfig BALANCED defaults & --preset custom seeding PASSED.\n";
+}
+
 int main() {
     try {
         test_pacing_profile_parsing();
@@ -1285,6 +1308,7 @@ int main() {
         test_process_watcher_parity();
         test_process_watcher_cadence();
         test_process_watcher_zero_allocation();
+        test_cli_balanced_defaults_and_custom_preset_seeding();
 
         std::cout << "\n[ALL CLI ARGS TESTS PASSED]\n";
         return 0;

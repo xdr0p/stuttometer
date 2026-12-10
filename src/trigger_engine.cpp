@@ -54,7 +54,7 @@ void TriggerEngine::record_filtered_event(
     filtered_reports_.fetch_add(1, std::memory_order_relaxed);
     if (reason != TriggerReason::CADENCE_JUDDER) {
         filtered_stall_us_.fetch_add(
-            static_cast<uint64_t>(duration_ms * 1000.0), std::memory_order_relaxed);
+            saturating_double_to_u64(duration_ms * 1000.0), std::memory_order_relaxed);
     }
 
     SessionBenchmark* sink = benchmark_sink_.load(std::memory_order_acquire);

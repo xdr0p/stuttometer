@@ -53,8 +53,11 @@ struct TriggerConfig;
 struct GuiConfig {
     // Detection Preset & Severity Gate
     DetectionPreset detection_preset{DetectionPreset::BALANCED};
+    ReportSeverity  min_report_severity{ReportSeverity::WARNING};
     ReportSeverity  min_osd_severity{ReportSeverity::DANGER};
     ReportSeverity  list_severity_filter{ReportSeverity::WARNING};
+    uint8_t         dwm_min_missed_vblanks{2};
+    uint8_t         kernel_frame_stall_min_missed_vblanks{2};
 
     // Window & Timing
     double window_pre_ms{250.0};

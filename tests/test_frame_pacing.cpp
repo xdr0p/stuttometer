@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 #include <cmath>
+#include <limits>
 
 static void test_struct_properties() {
     std::cout << "[TEST] Validating struct properties & trivial copyability...\n";
@@ -2515,6 +2516,49 @@ static void test_variable_framerate_baseline_adaptation_with_hysteresis() {
     std::cout << "  -> M3 variable-framerate baseline adaptation with hysteresis PASSED.\n";
 }
 
+static void test_non_finite_and_extreme_durations() {
+    std::cout << "[TEST] Validating evaluate_frame_pacing NaN / +/-inf / extreme duration safety...\n";
+    stuttometer::RollingFrameStats stats{};
+    const uint64_t qpc_freq = 10000000ULL;
+    uint64_t ts = 1000000ULL;
+
+    for (int i = 0; i < 10; ++i) {
+        ts += 166667ULL;
+        (void)stuttometer::evaluate_frame_pacing(
+            stats, 16.667, ts, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 4.0, true, 0.50, 33.3, stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    }
+    const uint64_t prev_samples = stats.sample_count;
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double ninf = -std::numeric_limits<double>::infinity();
+    const double pinf = std::numeric_limits<double>::infinity();
+
+    auto r_nan = stuttometer::evaluate_frame_pacing(
+        stats, qnan, ts + 166667ULL, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+        2.0, 4.0, true, 0.50, 33.3, stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    STUTTO_ASSERT(!r_nan.is_stutter);
+    STUTTO_ASSERT(stats.sample_count == prev_samples);
+
+    auto r_ninf = stuttometer::evaluate_frame_pacing(
+        stats, ninf, ts + 333334ULL, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+        2.0, 4.0, true, 0.50, 33.3, stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    STUTTO_ASSERT(!r_ninf.is_stutter);
+    STUTTO_ASSERT(stats.sample_count == prev_samples);
+
+    auto r_pinf = stuttometer::evaluate_frame_pacing(
+        stats, pinf, ts + 500000ULL, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+        2.0, 4.0, true, 0.50, 33.3, stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    STUTTO_ASSERT(!r_pinf.is_stutter);
+    STUTTO_ASSERT(stats.sample_count == prev_samples);
+
+    auto r_huge = stuttometer::evaluate_frame_pacing(
+        stats, 1e12, ts + 666667ULL, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+        2.0, 4.0, true, 0.50, 33.3, stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    STUTTO_ASSERT(r_huge.is_stutter);
+    std::cout << "  -> Non-finite and extreme duration safety PASSED.\n";
+}
+
 int main() {
     std::cout << "================================================================\n";
     std::cout << " STUTTOMETER FRAME PACING & STATISTICAL TRIGGER TEST SUITE\n";
@@ -2565,8 +2609,9 @@ int main() {
         test_hybrid_candidate_staleness_sweep_10s();
         test_hybrid_candidate_1000_sample_reseed_policy();
         test_variable_framerate_baseline_adaptation_with_hysteresis();
+        test_non_finite_and_extreme_durations();
 
-        std::cout << "\n>>> ALL 44 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
+        std::cout << "\n>>> ALL 45 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "\n[TEST FAILED] Exception: " << e.what() << "\n";

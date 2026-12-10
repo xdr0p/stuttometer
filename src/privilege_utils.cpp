@@ -109,7 +109,10 @@ double qpc_delta_to_us(uint64_t delta_qpc, uint64_t qpc_freq) {
 }
 
 uint64_t ms_to_qpc_delta(double ms, uint64_t qpc_freq) {
-    return static_cast<uint64_t>((ms * static_cast<double>(qpc_freq)) / 1000.0);
+    if (std::isnan(ms) || ms <= 0.0 || qpc_freq == 0) {
+        return 0;
+    }
+    return saturating_double_to_u64((ms * static_cast<double>(qpc_freq)) / 1000.0);
 }
 
 bool equals_case_insensitive(std::string_view a, std::string_view b) noexcept {

@@ -232,6 +232,33 @@ static void test_csv_stream_state_preservation() {
     std::cout << "  -> CSV stream formatting state preservation PASSED.\n";
 }
 
+static void test_csv_export_to_file_flush_and_error() {
+    std::cout << "[TEST] Validating csv::export_to_file flush and error handling...\n";
+    stuttometer::DiagnosticReport report;
+    stuttometer::FrameTimelinePoint pt;
+    pt.frame_index = 1;
+    pt.relative_index = 0;
+    pt.qpc_timestamp = 1100000;
+    pt.duration_ms = 25.0;
+    report.frame_timeline.push_back(pt);
+
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "stuttometer_csv_flush_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    // Writing to an existing directory path must fail and return false
+    STUTTO_ASSERT(!stuttometer::csv::export_to_file(report, dir));
+
+    const std::filesystem::path file_path = dir / "out.csv";
+    STUTTO_ASSERT(stuttometer::csv::export_to_file(report, file_path));
+    STUTTO_ASSERT(std::filesystem::exists(file_path));
+    STUTTO_ASSERT(std::filesystem::file_size(file_path) > 0);
+
+    std::filesystem::remove_all(dir, ec);
+    std::cout << "  -> CSV export_to_file flush and error handling PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer CSV Exporter Unit Tests ===\n";
     try {
@@ -239,6 +266,7 @@ int main() {
         test_directory_rotation();
         test_csv_field_escaping();
         test_csv_stream_state_preservation();
+        test_csv_export_to_file_flush_and_error();
         std::cout << ">>> All CSV Exporter tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

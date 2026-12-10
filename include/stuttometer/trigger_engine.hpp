@@ -78,6 +78,9 @@ static_assert(offsetof(TriggerInfo, judder_max_swing_q100) == 58);
 static_assert(offsetof(TriggerInfo, audio_origin_pid) == 60);
 static_assert(std::is_trivially_copyable_v<TriggerInfo>, "TriggerInfo must be trivially copyable");
 
+// Low-level unfiltered engine configuration primitive.
+// User-facing CLI and GUI sessions should seed defaults via apply_detection_preset()
+// (BALANCED by default) rather than relying on these raw primitive defaults.
 struct TriggerConfig {
     double window_pre_ms{250.0};
     double window_post_ms{30.0};

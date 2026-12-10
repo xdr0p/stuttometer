@@ -52,13 +52,19 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 }
 
 namespace {
-// Thread-safety note: s_null_stream is used only from main() thread.
 class NullStreambuf : public std::streambuf {
     int overflow(int c) override { return c; }
 };
 NullStreambuf s_null_buf;
 std::ostream  s_null_stream(&s_null_buf);
 std::ostream* g_info_stream = &std::cout;
+std::mutex    g_info_stream_mutex;
+
+template <typename Fn>
+void with_info_stream(Fn&& fn) {
+    std::lock_guard<std::mutex> lock(g_info_stream_mutex);
+    fn(*g_info_stream);
+}
 }
 
 int main(int argc, char** argv) {
@@ -169,12 +175,16 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<stuttometer::NdjsonWriter> ndjson_writer;
     if (!dump_events_path.empty()) {
+        const size_t ndjson_ring_cap = (provider_tier == "full")
+            ? stuttometer::NdjsonWriter::FULL_TIER_RING_CAPACITY
+            : stuttometer::NdjsonWriter::DEFAULT_RING_CAPACITY;
         if (dump_events_path == "-") {
-            ndjson_writer = stuttometer::NdjsonWriter::create_for_stream(stdout);
+            ndjson_writer = stuttometer::NdjsonWriter::create_for_stream(stdout, ndjson_ring_cap);
+            if (!ndjson_writer) {
+                std::cerr << "error: [STUTTOMETER] Failed to initialize NDJSON stdout stream writer.\n";
+                return 1;
+            }
         } else {
-            const size_t ndjson_ring_cap = (provider_tier == "full")
-                ? stuttometer::NdjsonWriter::FULL_TIER_RING_CAPACITY
-                : stuttometer::NdjsonWriter::DEFAULT_RING_CAPACITY;
             ndjson_writer = stuttometer::NdjsonWriter::create_for_file(
                 dump_events_path,
                 dump_max_mb * 1024 * 1024,
@@ -370,7 +380,9 @@ int main(int argc, char** argv) {
         static std::atomic<bool> s_cli_present_manual{false};
         s_cli_present_manual.store(config.present_threshold_manual, std::memory_order_release);
         callbacks.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
-            (*g_info_stream) << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
+            with_info_stream([&](std::ostream& os) {
+                os << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
+            });
             stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(pid);
             if (disp.query_succeeded && disp.vblank_interval_ms > 0.0 && ud) {
                 auto* eng = static_cast<stuttometer::TriggerEngine*>(ud);
@@ -380,7 +392,9 @@ int main(int argc, char** argv) {
             }
         };
         callbacks.on_detach_success = [](uint32_t, std::string_view name, void*) {
-            (*g_info_stream) << "info: [STUTTOMETER] Target process '" << name << "' closed. Waiting for restart...\n";
+            with_info_stream([&](std::ostream& os) {
+                os << "info: [STUTTOMETER] Target process '" << name << "' closed. Waiting for restart...\n";
+            });
         };
         g_watcher.start(target_process_name, callbacks);
     }
@@ -389,6 +403,7 @@ int main(int argc, char** argv) {
     snapshot_buffer.reserve(4096);
     uint32_t last_report_events_lost = 0;
     uint32_t last_report_buffers_lost = 0;
+    bool short_dpc_warned = false;
     auto last_refresh_query_tp = std::chrono::steady_clock::now();
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
@@ -400,10 +415,21 @@ int main(int argc, char** argv) {
         ++loop_counter;
         session_mgr.set_target_pid(trigger_engine.active_target_pid());
 
-        // Periodic ~10s display refresh re-query when a target is attached (catches monitor drags)
+        if (!short_dpc_warned && session_mgr.short_dpc_drops() > 0) {
+            short_dpc_warned = true;
+            const uint32_t info_packed = session_mgr.short_dpc_first_info();
+            const unsigned opcode = (info_packed >> 16) & 0xFFFFU;
+            const unsigned len = info_packed & 0xFFFFU;
+            std::cerr << "[ETW] Warning: DPC/ISR event opcode=" << opcode
+                      << " UserDataLength=" << len
+                      << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
+        }
+
+        // Periodic ~10s display refresh & DWM PID re-query (catches monitor drags & dwm.exe restarts)
         const auto now_tp = std::chrono::steady_clock::now();
         if (now_tp - last_refresh_query_tp >= std::chrono::seconds(10)) {
             last_refresh_query_tp = now_tp;
+            session_mgr.refresh_dwm_pid();
             const uint32_t active_pid = trigger_engine.active_target_pid();
             if (active_pid != 0) {
                 stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(active_pid);
@@ -416,12 +442,14 @@ int main(int argc, char** argv) {
         }
 
         if (verbose && loop_counter % stuttometer::gui_constants::VERBOSE_LOG_INTERVAL_LOOPS == 0) {
-            info << "[VERBOSE] Head: " << flight_recorder.current_head() 
-                 << " | Upstream Lost Events: " << session_mgr.events_lost()
-                 << " | Lost Buffers: " << session_mgr.buffers_lost()
-                 << " | Unpaired Evictions: " << session_mgr.unpaired_evictions()
-                 << " | Insertion Failures: " << session_mgr.insertion_failures()
-                 << " | Suppressed Triggers: " << trigger_engine.suppressed_trigger_count() << "\n";
+            with_info_stream([&](std::ostream& os) {
+                os << "[VERBOSE] Head: " << flight_recorder.current_head()
+                   << " | Upstream Lost Events: " << session_mgr.events_lost()
+                   << " | Lost Buffers: " << session_mgr.buffers_lost()
+                   << " | Unpaired Evictions: " << session_mgr.unpaired_evictions()
+                   << " | Insertion Failures: " << session_mgr.insertion_failures()
+                   << " | Suppressed Triggers: " << trigger_engine.suppressed_trigger_count() << "\n";
+            });
         }
 
         if (ndjson_writer) {
@@ -465,12 +493,15 @@ int main(int argc, char** argv) {
                     .provider_tier = provider_tier,
                     .redact = redact,
                     .judder_swing_ratio = judder_swing_ratio,
-                    .enable_transition_salience = config.enable_transition_salience
+                    .enable_transition_salience = config.enable_transition_salience,
+                    .dwm_pid = session_mgr.dwm_pid()
                 };
 
                 auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
 
-                reporter.print_console_summary(report, info, redact);
+                with_info_stream([&](std::ostream& os) {
+                    reporter.print_console_summary(report, os, redact);
+                });
 
                 const bool has_disk_outputs = !output_file.empty() ||
                                               !export_csv_path.empty() ||

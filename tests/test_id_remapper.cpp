@@ -73,10 +73,28 @@ static void test_cross_digit_collision_safety() {
     STUTTO_ASSERT(out == "PID 1 vs PID 2");
 }
 
+static void test_hex_adjacent_id_boundary_matching() {
+    std::cout << "[TEST] IdRemapper hex-adjacent boundary matching (PID1234 vs 0xab1234cd)...\n";
+    stuttometer::IdRemapper remapper;
+    STUTTO_ASSERT(remapper.map_id(1234) == 1);
+    STUTTO_ASSERT(remapper.map_id(5678) == 2);
+    STUTTO_ASSERT(remapper.map_id(4321) == 3);
+
+    const std::string input = "PID 1234 TID:5678 Thread-4321 ptr=0x1234 addr=0xab1234cd dur=1234ms";
+    const std::string out = remapper.remap_text(input);
+    STUTTO_ASSERT(out == "PID 1 TID:2 Thread-3 ptr=0x1234 addr=0xab1234cd dur=1234ms");
+    STUTTO_ASSERT(stuttometer::is_id_boundary_match("PID1234", 3, 4));
+    STUTTO_ASSERT(stuttometer::is_id_boundary_match("TID5678", 3, 4));
+    STUTTO_ASSERT(stuttometer::is_id_boundary_match("id4321", 2, 4));
+    STUTTO_ASSERT(!stuttometer::is_id_boundary_match("0x1234", 2, 4));
+    STUTTO_ASSERT(!stuttometer::is_id_boundary_match("0xab1234cd", 4, 4));
+}
+
 int main() {
     test_basic_mapping_and_constants();
     test_report_seeding_and_text_remap();
     test_cross_digit_collision_safety();
+    test_hex_adjacent_id_boundary_matching();
     std::cout << "All IdRemapper tests PASSED.\n";
     return 0;
 }

@@ -1982,7 +1982,13 @@ static void test_dpc_12byte_payload_rejection() {
     ev12.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t_now);
     ev12.UserData = &p12;
     ev12.UserDataLength = sizeof(p12); // exactly 12 bytes
+    STUTTO_ASSERT(mgr.short_dpc_drops() == 0);
+    g_disallow_allocations = true;
     EtwSessionManager::on_event_record(&ev12);
+    g_disallow_allocations = false;
+    STUTTO_ASSERT(mgr.short_dpc_drops() == 1);
+    STUTTO_ASSERT((mgr.short_dpc_first_info() & 0xFFFFU) == sizeof(p12));
+    STUTTO_ASSERT(((mgr.short_dpc_first_info() >> 16) & 0xFFFFU) == 68);
 
     // Assert that 12-byte payload was rejected (data_ok=false -> did not enter flight recorder)
     uint64_t drops = 0;

@@ -20,8 +20,9 @@ struct CorrelateOptions {
     double hardware_vblank_ms{0.0};
     std::string provider_tier{"standard"};
     bool redact{false};
-    double judder_swing_ratio{pacing_tuning::DEFAULT_JUDDER_SWING_RATIO};
+    double judder_swing_ratio{0.50};
     bool enable_transition_salience{false};
+    uint32_t dwm_pid{0};
 };
 
 struct CorrelatorThresholds {

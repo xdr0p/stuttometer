@@ -44,17 +44,24 @@ void EtwSessionManager::set_ndjson_writer(NdjsonWriter* writer) noexcept {
     }
 }
 
+void EtwSessionManager::refresh_dwm_pid() noexcept {
+    const uint32_t pid = resolve_process_name_to_pid("dwm.exe");
+    if (pid != 0) {
+        cached_dwm_pid_.store(pid, std::memory_order_relaxed);
+    }
+}
+
 void EtwSessionManager::emit_event(const EtwEventRecord& rec, bool include_in_flight) noexcept {
     if (include_in_flight) {
         flight_recorder_.push(rec);
     }
-    if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_relaxed)) {
+    if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
         w->push(rec);
     }
 }
 
 void EtwSessionManager::emit_ndjson_only(const EtwEventRecord& rec) noexcept {
-    if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_relaxed)) {
+    if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
         w->push(rec);
     }
 }
@@ -535,7 +542,7 @@ void EtwSessionManager::active_flush_worker_loop() {
             sync_time_qpc_.store(new_qpc, std::memory_order_relaxed);
             sync_time_seq_.store(s + 2, std::memory_order_release); // even = published
             last_resync_qpc = current_qpc;
-            if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_relaxed)) {
+            if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
                 w->notify_resync();
             }
         }

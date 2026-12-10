@@ -322,6 +322,9 @@ static void update_settings_dependencies(SettingsDialogState* state) {
     EnableWindow(state->h_combo_auto_save_mode, auto_save_enabled ? TRUE : FALSE);
     EnableWindow(state->h_edit_auto_save, auto_save_enabled ? TRUE : FALSE);
     EnableWindow(state->h_btn_browse_auto_save, auto_save_enabled ? TRUE : FALSE);
+    if (state->h_content) {
+        InvalidateRect(state->h_content, nullptr, FALSE);
+    }
 
     bool osd_enabled = (SendMessageW(state->h_chk_osd, BM_GETCHECK, 0, 0) == BST_CHECKED);
     EnableWindow(state->h_combo_osd_pos, osd_enabled ? TRUE : FALSE);
@@ -562,11 +565,11 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     const wchar_t* txt_snd = L"Enable Sound Cues";
     const wchar_t* txt_rd = L"Redact Personal Info (usernames & paths)";
     const wchar_t* txt_aud = L"Enable Audio Glitch Trigger";
-    const wchar_t* txt_as = L"Auto-save JSON reports to folder:";
+    const wchar_t* txt_as = L"Auto-save Reports";
     const wchar_t* txt_osd = L"Enable In-Game OSD Toast";
     const wchar_t* txt_adv = L"Unlock Advanced Settings";
     const wchar_t* txt_jud = L"Enable Presentation Judder Detection";
-    const wchar_t* txt_sal = L"Suppress Loading / Transition Stutters";
+    const wchar_t* txt_sal = L"Suppress Loading / Transition Stutters (OSD & Benchmark)";
 
     SIZE sz_snd{}, sz_rd{}, sz_aud{}, sz_as{}, sz_osd{}, sz_adv{}, sz_jud{}, sz_sal{};
     GetTextExtentPoint32W(hdc, txt_snd, static_cast<int>(wcslen(txt_snd)), &sz_snd);
@@ -598,12 +601,12 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     state->rc_lbl_aud = { L.c1_x + scale_dpi(32), L.r4_y, (std::min<int>)(L.c1_x + scale_dpi(32) + static_cast<int>(sz_aud.cx) + scale_dpi(6), L.c1_x + L.c1_w - scale_dpi(14)), L.r4_y + L.ctrl_h };
 
     MoveWindow(state->h_chk_auto_save, L.c1_x + scale_dpi(14), L.r5_y - sy + (L.ctrl_h - scale_dpi(18)) / 2, scale_dpi(18), scale_dpi(18), TRUE);
-    state->rc_lbl_auto_save = { L.c1_x + scale_dpi(32), L.r5_y, (std::min<int>)(L.c1_x + scale_dpi(32) + static_cast<int>(sz_as.cx) + scale_dpi(6), L.c1_x + scale_dpi(272)), L.r5_y + L.ctrl_h };
+    state->rc_lbl_auto_save = { L.c1_x + scale_dpi(32), L.r5_y, L.c1_x + scale_dpi(216), L.r5_y + L.ctrl_h };
     MoveWindow(state->h_combo_auto_save_mode, L.c1_x + scale_dpi(280), L.r5_y - sy + scale_dpi(1), L.c1_w - scale_dpi(294), scale_dpi(150), TRUE);
 
     int browse_w = scale_dpi(66);
-    int edit_as_x = L.c1_x + scale_dpi(32);
-    int edit_as_w = L.c1_w - scale_dpi(32) - scale_dpi(14) - browse_w - scale_dpi(8);
+    int edit_as_x = L.c1_x + scale_dpi(140);
+    int edit_as_w = (L.c1_x + L.c1_w - scale_dpi(14) - browse_w - scale_dpi(8)) - edit_as_x;
     MoveWindow(state->h_edit_auto_save, edit_as_x, L.r6_y - sy, edit_as_w, L.ctrl_h, TRUE);
     RECT rc_as = { scale_dpi(4), scale_dpi(3), edit_as_w - scale_dpi(4), L.ctrl_h };
     SendMessageW(state->h_edit_auto_save, EM_SETRECTNP, 0, (LPARAM)&rc_as);
@@ -754,7 +757,14 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     DrawTextW(mem_dc, L"Enable Sound Cues", -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Redact Personal Info (usernames & paths)", -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Enable Audio Glitch Trigger", -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Auto-save JSON reports to folder:", -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, L"Auto-save Reports", -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    const bool auto_save_enabled = (SendMessageW(state->h_chk_auto_save, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    SetTextColor(mem_dc, auto_save_enabled ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED);
+    RECT rc_lbl_as_mode = { L.c1_x + scale_dpi(220), L.r5_y, L.c1_x + scale_dpi(276), L.r5_y + L.ctrl_h };
+    DrawTextW(mem_dc, L"Format:", -1, &rc_lbl_as_mode, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    RECT rc_lbl_as_dir = { L.c1_x + scale_dpi(32), L.r6_y, L.c1_x + scale_dpi(135), L.r6_y + L.ctrl_h };
+    DrawTextW(mem_dc, L"Output Folder:", -1, &rc_lbl_as_dir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SetTextColor(mem_dc, COLOR_TEXT_LABEL);
     DrawTextW(mem_dc, L"Enable In-Game OSD Toast", -1, &state->rc_lbl_osd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_pos = { L.c1_x + scale_dpi(220), L.r7_osd_y, L.c1_x + scale_dpi(276), L.r7_osd_y + L.ctrl_h };
@@ -901,7 +911,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
 
     SelectObject(mem_dc, g_font_ui_bold);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Suppress Loading / Transition Stutters", -1, &state->rc_lbl_transition_salience, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, L"Suppress Loading / Transition Stutters (OSD & Benchmark)", -1, &state->rc_lbl_transition_salience, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 4 Labels (Kernel & System Anomaly Thresholds)
     SelectObject(mem_dc, g_font_ui_sm_bold);

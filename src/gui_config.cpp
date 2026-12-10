@@ -88,8 +88,11 @@ nlohmann::json serialize_gui_settings_to_json(
     j["enable_transition_salience"] = config.enable_transition_salience;
 
     j["detection_preset"] = std::string(detection_preset_to_string(config.detection_preset));
+    j["min_report_severity"] = std::string(report_severity_to_string(config.min_report_severity));
     j["min_osd_severity"] = std::string(report_severity_to_string(config.min_osd_severity));
     j["list_severity_filter"] = std::string(report_severity_to_string(config.list_severity_filter));
+    j["dwm_min_missed_vblanks"] = config.dwm_min_missed_vblanks;
+    j["kernel_frame_stall_min_missed_vblanks"] = config.kernel_frame_stall_min_missed_vblanks;
 
     j["auto_save_dir"] = wstring_to_utf8_helper(config.output_dir);
     j["auto_save_mode"] = (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE)
@@ -318,6 +321,20 @@ void deserialize_gui_settings_from_json(
             int64_t v = j["judder_min_alternations"].get<int64_t>();
             if (v >= 1 && v <= 50) out_config.judder_min_alternations = static_cast<uint8_t>(v);
         }
+        const bool has_min_report_sev = j.contains("min_report_severity") && j["min_report_severity"].is_string();
+        if (has_min_report_sev) {
+            out_config.min_report_severity = report_severity_from_string(j["min_report_severity"].get<std::string>());
+        }
+        const bool has_dwm_vblanks = j.contains("dwm_min_missed_vblanks") && j["dwm_min_missed_vblanks"].is_number_integer();
+        if (has_dwm_vblanks) {
+            int64_t v = j["dwm_min_missed_vblanks"].get<int64_t>();
+            if (v >= 1 && v <= 50) out_config.dwm_min_missed_vblanks = static_cast<uint8_t>(v);
+        }
+        const bool has_kernel_vblanks = j.contains("kernel_frame_stall_min_missed_vblanks") && j["kernel_frame_stall_min_missed_vblanks"].is_number_integer();
+        if (has_kernel_vblanks) {
+            int64_t v = j["kernel_frame_stall_min_missed_vblanks"].get<int64_t>();
+            if (v >= 1 && v <= 50) out_config.kernel_frame_stall_min_missed_vblanks = static_cast<uint8_t>(v);
+        }
         if (j.contains("ui_scale") && j["ui_scale"].is_number()) {
             double v = j["ui_scale"].get<double>();
             if (v >= 1.375) out_config.ui_scale = 1.5;
@@ -336,7 +353,10 @@ void deserialize_gui_settings_from_json(
             const bool preset_intact =
                 (out_config.pacing_profile == expected_gc.pacing_profile) &&
                 (std::abs(out_config.judder_swing_ratio - expected_gc.judder_swing_ratio) < 1e-9) &&
-                (out_config.judder_min_alternations == expected_gc.judder_min_alternations);
+                (out_config.judder_min_alternations == expected_gc.judder_min_alternations) &&
+                (!has_min_report_sev || out_config.min_report_severity == expected_gc.min_report_severity) &&
+                (!has_dwm_vblanks || out_config.dwm_min_missed_vblanks == expected_gc.dwm_min_missed_vblanks) &&
+                (!has_kernel_vblanks || out_config.kernel_frame_stall_min_missed_vblanks == expected_gc.kernel_frame_stall_min_missed_vblanks);
 
             if (preset_intact) {
                 apply_detection_preset(out_config.detection_preset, expected_tc, out_config);

@@ -49,9 +49,9 @@ std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
     return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(f, true, base_path, max_bytes_per_file, max_files, ring_capacity));
 }
 
-std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_stream(std::FILE* stream) {
+std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_stream(std::FILE* stream, size_t ring_capacity) {
     if (!stream) return nullptr;
-    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(stream, false, {}, 0, 0));
+    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(stream, false, {}, 0, 0, ring_capacity));
 }
 
 NdjsonWriter::~NdjsonWriter() {

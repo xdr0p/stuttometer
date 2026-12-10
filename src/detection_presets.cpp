@@ -43,14 +43,17 @@ void apply_detection_preset(DetectionPreset p, TriggerConfig& trig, GuiConfig& g
             trig.kernel_frame_stall_min_missed_vblanks = 1;
             break;
         case DetectionPreset::CUSTOM:
-            trig.min_report_severity = ReportSeverity::WARNING;
-            break;
+            // Preserve caller's existing TriggerConfig and GuiConfig thresholds.
+            return;
         default:
             break;
     }
     gui.pacing_profile = trig.pacing_profile;
+    gui.min_report_severity = trig.min_report_severity;
     gui.judder_swing_ratio = trig.judder_swing_ratio;
     gui.judder_min_alternations = trig.judder_min_alternations;
+    gui.dwm_min_missed_vblanks = trig.dwm_min_missed_vblanks;
+    gui.kernel_frame_stall_min_missed_vblanks = trig.kernel_frame_stall_min_missed_vblanks;
 }
 
 void apply_detection_preset(DetectionPreset p, TriggerConfig& trig) noexcept {

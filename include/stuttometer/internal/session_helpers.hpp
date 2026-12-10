@@ -127,7 +127,7 @@ inline void drain_filtered_events(TriggerEngine& engine, NdjsonWriter& writer, i
     while ((max_count < 0 || drained < max_count) && engine.pop_filtered_event(fe)) {
         EtwEventRecord rec{};
         rec.qpc_timestamp  = fe.qpc_timestamp;
-        rec.duration_us    = static_cast<uint32_t>(fe.duration_ms * 1000.0);
+        rec.duration_us    = saturating_double_to_u32(fe.duration_ms * 1000.0);
         rec.pid            = fe.target_pid;
         rec.tid            = fe.target_tid;
         rec.cpu_index      = fe.cpu_index;

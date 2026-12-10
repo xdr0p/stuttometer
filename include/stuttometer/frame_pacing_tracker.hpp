@@ -307,8 +307,10 @@ inline void reset_frame_stats(RollingFrameStats& stats, uint64_t qpc_ts = 0) noe
     stats.candidate_clean_frames_since_last_match = 0;
     clear_cadence_candidate(stats);
     stats.judder_episode_active = 0;
+    stats._judder_reserved_0 = 0;
     stats.judder_episode_alternations = 0;
     stats.judder_episode_max_swing_q100 = 0;
+    stats._judder_pad = 0;
     stats.judder_episode_start_qpc = 0;
     stats.judder_episode_last_alt_qpc = 0;
     stats.streaming_sigma_us = 0;
@@ -413,8 +415,11 @@ inline void push_clamped_clean_frame(
     double swing_ratio,
     double max_us = WARMUP_CLAMP_US
 ) noexcept {
+    if (!std::isfinite(dur_ms)) {
+        return;
+    }
     const double clamped_us = std::clamp(dur_ms * 1000.0, 1.0, max_us);
-    push_clean_frame(stats, static_cast<uint32_t>(clamped_us), timestamp_qpc, swing_ratio);
+    push_clean_frame(stats, saturating_double_to_u32(clamped_us), timestamp_qpc, swing_ratio);
 }
 
 constexpr uint8_t MAX_CONSECUTIVE_SKIPS = 10;
@@ -596,7 +601,10 @@ struct FramePacingResult {
     double   duration_ms{0.0};
 };
 
-// Evaluates a frame against the stream's rolling statistics
+// Evaluates a frame against the stream's rolling statistics.
+// Default parameters (PacingProfile::CUSTOM, judder_min_alternations = 3) are
+// low-level primitive defaults for direct/unit-test callers; user-facing sessions
+// pass preset-resolved values from TriggerConfig.
 inline FramePacingResult evaluate_frame_pacing(
     RollingFrameStats& stats,
     double dur_ms,
@@ -613,6 +621,9 @@ inline FramePacingResult evaluate_frame_pacing(
 ) noexcept {
     judder_min_alternations = std::max<uint8_t>(1, judder_min_alternations);
     FramePacingResult res{};
+    if (!std::isfinite(dur_ms)) {
+        return res;
+    }
 
     bool pause_reset_occurred = false;
     // Check 2.0s pause ceiling (loading screens / Alt-Tab)
@@ -776,7 +787,7 @@ inline FramePacingResult evaluate_frame_pacing(
         // 2. Cadence Judder Block:
         if (enable_judder && stats.sample_count > 0) {
             const auto cadence = calculate_cadence_delta(
-                stats, static_cast<uint32_t>(dur_ms * 1000.0), judder_swing_ratio);
+                stats, saturating_double_to_u32(dur_ms * 1000.0), judder_swing_ratio);
             const uint64_t ts = timestamp_qpc;
 
             if (cadence.is_alternating) {

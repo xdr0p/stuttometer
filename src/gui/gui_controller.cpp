@@ -335,6 +335,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
         trig_config.enable_judder_detection = config.enable_judder_detection;
         trig_config.judder_swing_ratio = config.judder_swing_ratio;
         trig_config.judder_min_alternations = config.judder_min_alternations;
+        trig_config.min_report_severity = config.min_report_severity;
+        trig_config.dwm_min_missed_vblanks = config.dwm_min_missed_vblanks;
+        trig_config.kernel_frame_stall_min_missed_vblanks = config.kernel_frame_stall_min_missed_vblanks;
 
         DisplayRefreshInfo disp_info = query_display_refresh_info(config.target_pid);
         trig_config.vblank_interval_ms = disp_info.vblank_interval_ms;
@@ -460,6 +463,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
     snapshot_buffer.reserve(4096);
     uint32_t last_report_events_lost = 0;
     uint32_t last_report_buffers_lost = 0;
+    bool short_dpc_warned = false;
     auto last_refresh_query_tp = std::chrono::steady_clock::now();
 
     while (!stop_worker_requested_.load(std::memory_order_relaxed)) {
@@ -469,10 +473,11 @@ void GuiController::session_worker_loop(GuiConfig config) {
         uint64_t from_qpc = 0;
         uint64_t to_qpc = 0;
 
-        // Periodic ~10s display refresh re-query when a target is attached (catches monitor drags)
+        // Periodic ~10s display refresh & DWM PID re-query (catches monitor drags & dwm.exe restarts)
         const auto now_tp = std::chrono::steady_clock::now();
         if (now_tp - last_refresh_query_tp >= std::chrono::seconds(10)) {
             last_refresh_query_tp = now_tp;
+            session_mgr->refresh_dwm_pid();
             uint32_t attached_pid = 0;
             {
                 std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
@@ -498,6 +503,16 @@ void GuiController::session_worker_loop(GuiConfig config) {
         }
 
         // Detect if consumer degraded or failed during active capture
+        if (!short_dpc_warned && session_mgr->short_dpc_drops() > 0) {
+            short_dpc_warned = true;
+            const uint32_t info_packed = session_mgr->short_dpc_first_info();
+            const unsigned opcode = (info_packed >> 16) & 0xFFFFU;
+            const unsigned len = info_packed & 0xFFFFU;
+            std::cerr << "[ETW] Warning: DPC/ISR event opcode=" << opcode
+                      << " UserDataLength=" << len
+                      << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
+        }
+
         if (session_mgr->consumer_failed()) {
             if (session_mgr->kernel_consumer_failed()) {
                 session_mgr->stop_kernel_session();
@@ -581,7 +596,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
                     .provider_tier = config.provider_tier,
                     .redact = config.redact,
                     .judder_swing_ratio = config.judder_swing_ratio,
-                    .enable_transition_salience = config.enable_transition_salience
+                    .enable_transition_salience = config.enable_transition_salience,
+                    .dwm_pid = session_mgr->dwm_pid()
                 };
 
                 auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
@@ -648,7 +664,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
     if (bundle_writer.is_open()) {
         if (session_benchmark_) {
-            bundle_writer.write_summary(session_benchmark_->get_summary(false));
+            bundle_writer.write_summary(session_benchmark_->get_summary(config.redact));
         } else {
             bundle_writer.write_cli_summary(report_count, 0.0);
         }

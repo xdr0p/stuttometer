@@ -171,11 +171,13 @@ struct ThreadSwitchOut {
     uint64_t qpc{0};
     uint32_t pid{0};
     uint8_t wait_state{0};
+    uint8_t _pad[3]{};
 };
 
 struct TidPidEntry {
-    uint32_t pid{0};
     uint64_t last_seen_qpc{0};
+    uint32_t pid{0};
+    uint8_t _pad[4]{};
 };
 
 struct LastPresentEntry {
@@ -486,6 +488,12 @@ public:
         return user_buffers_lost_.load(std::memory_order_relaxed) + 
                kernel_buffers_lost_.load(std::memory_order_relaxed); 
     }
+    [[nodiscard]] uint64_t short_dpc_drops() const noexcept {
+        return short_dpc_drops_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t short_dpc_first_info() const noexcept {
+        return short_dpc_first_info_.load(std::memory_order_relaxed);
+    }
     uint64_t unpaired_evictions() const noexcept {
         return in_flight_present_.unpaired_evictions() +
                in_flight_disk_.unpaired_evictions() +
@@ -514,6 +522,10 @@ public:
     [[nodiscard]] uint32_t target_pid() const noexcept {
         return target_pid_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] uint32_t dwm_pid() const noexcept {
+        return cached_dwm_pid_.load(std::memory_order_relaxed);
+    }
+    void refresh_dwm_pid() noexcept;
 
     // Static callback entry point for ProcessTrace
     static void WINAPI on_event_record(PEVENT_RECORD p_event);
@@ -599,6 +611,8 @@ private:
     std::atomic<uint32_t> kernel_events_lost_{0};
     std::atomic<uint32_t> user_buffers_lost_{0};
     std::atomic<uint32_t> kernel_buffers_lost_{0};
+    std::atomic<uint64_t> short_dpc_drops_{0};
+    std::atomic<uint32_t> short_dpc_first_info_{0};
     std::atomic<uint32_t> cached_dwm_pid_{0};
 
     std::atomic<bool> user_consumer_failed_{false};

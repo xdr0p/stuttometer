@@ -499,6 +499,10 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     DetectionPreset resolved_preset = detection_preset_from_string(preset_str);
     TriggerConfig trig_defaults{};
     GuiConfig gui_defaults{};
+    if (resolved_preset == DetectionPreset::CUSTOM) {
+        // Seed CUSTOM from BALANCED defaults rather than raw TriggerConfig{} primitives
+        apply_detection_preset(DetectionPreset::BALANCED, trig_defaults, gui_defaults);
+    }
     apply_detection_preset(resolved_preset, trig_defaults, gui_defaults);
 
     PacingProfile resolved_profile = trig_defaults.pacing_profile;

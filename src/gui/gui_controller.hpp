@@ -108,7 +108,7 @@ public:
     void shutdown();
 
     GuiSessionState current_state() const noexcept {
-        return state_.load(std::memory_order_relaxed);
+        return state_.load(std::memory_order_acquire);
     }
 
     bool is_busy() const noexcept {

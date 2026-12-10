@@ -13,7 +13,7 @@ This document defines standing invariants and operational constraints for automa
   - `RollingFrameStats`: Exactly 384 bytes (6 cache lines, `alignas(64)`).
   - `FlightRecorder::Slot`: Exactly 64 bytes (`alignas(64)`).
   - `EtwEventRecord`: Exactly 56 bytes.
-- **Core headers must NEVER include `<windows.h>`**, except `include/stuttometer/etw_session.hpp` (ETW platform boundary, grandfathered for `PEVENT_RECORD` handler signatures). Keep all other platform abstractions and Win32 isolated strictly to implementation (`.cpp`) files or dedicated platform utilities.
+- **Core headers must NEVER include `<windows.h>`**, except `include/stuttometer/etw_session.hpp` (ETW platform boundary, grandfathered for `PEVENT_RECORD` handler signatures) and `include/stuttometer/internal/session_helpers.hpp` (which wraps `EtwSessionManager`). Keep all other platform abstractions and Win32 isolated strictly to implementation (`.cpp`) files or dedicated platform utilities.
 
 ---
 

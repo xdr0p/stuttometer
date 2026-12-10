@@ -1,4 +1,3 @@
-#include <iostream>
 #include <atomic>
 #include <algorithm>
 #include <cstring>
@@ -11,34 +10,33 @@
 namespace stuttometer {
 
 namespace {
-// Shared DPC/ISR completion unpack. Handles 12-byte (32-bit InitialTime) and
-// >=16-byte (64-bit InitialTime) MOF schemas. Malformed 13..15-byte payloads are
-// rejected (mirrors original silent-drop contract — no over-read).
-[[nodiscard]] inline bool unpack_dpc_isr(
+enum class DpcUnpackResult : uint8_t {
+    Ok = 0,
+    EmptyOrNull = 1,
+    ShortLegacyPayload = 2
+};
+
+// Shared DPC/ISR completion unpack. Handles >=16-byte (64-bit InitialTime) MOF
+// schemas. Legacy 12-byte (32-bit InitialTime) and malformed 13..15-byte payloads
+// are rejected without over-read; callers count ShortLegacyPayload atomically.
+[[nodiscard]] inline DpcUnpackResult unpack_dpc_isr(
     const EVENT_RECORD* ev, uint64_t& out_initial_time, uint64_t& out_routine
 ) noexcept {
     // 12-byte MOF schema uses a 32-bit InitialTime (lower 32 bits of QPC at DPC start).
     // On x64 with ClientContext=1, ctx.timestamp is a full 64-bit QPC value, so
     // zero-extending the truncated field produces a garbage delta and silently
     // yields duration_us = 0 after the cap check. Modern Win10/11 (19041+) emits the
-    // 16-byte form. Reject payloads < 16 bytes rather than misparsing them, and log once.
-    if (!ev->UserData || ev->UserDataLength < 16) {
-        if (ev->UserDataLength > 0 && ev->UserDataLength < 16) {
-            static std::atomic<bool> short_dpc_logged{false};
-            bool expected = false;
-            if (short_dpc_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-                std::cerr << "[ETW] Warning: DPC/ISR event opcode="
-                          << static_cast<unsigned>(ev->EventHeader.EventDescriptor.Opcode)
-                          << " UserDataLength=" << ev->UserDataLength
-                          << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
-            }
-        }
-        return false;
+    // 16-byte form. Reject payloads < 16 bytes rather than misparsing them.
+    if (!ev->UserData || ev->UserDataLength == 0) {
+        return DpcUnpackResult::EmptyOrNull;
+    }
+    if (ev->UserDataLength < 16) {
+        return DpcUnpackResult::ShortLegacyPayload;
     }
     const auto* raw = static_cast<const uint8_t*>(ev->UserData);
     std::memcpy(&out_initial_time, raw, sizeof(uint64_t));
     std::memcpy(&out_routine, raw + 8, sizeof(uint64_t));
-    return true;
+    return DpcUnpackResult::Ok;
 }
 
 // Timebase helpers (FILETIME_TICKS_PER_SEC, MIN_VALID_FILETIME, filetime_to_qpc) live in internal/timebase.hpp.
@@ -64,8 +62,17 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
 
         uint64_t initial_time = 0;
         uint64_t routine = 0;
+        const DpcUnpackResult unpack_res = unpack_dpc_isr(p_event, initial_time, routine);
+        if (unpack_res == DpcUnpackResult::ShortLegacyPayload) {
+            uint32_t expected_info = 0;
+            const uint32_t packed_info =
+                (static_cast<uint32_t>(p_event->EventHeader.EventDescriptor.Opcode) << 16) |
+                static_cast<uint32_t>(p_event->UserDataLength);
+            short_dpc_first_info_.compare_exchange_strong(expected_info, packed_info, std::memory_order_relaxed);
+            short_dpc_drops_.fetch_add(1, std::memory_order_release);
+        }
         const bool data_ok =
-            unpack_dpc_isr(p_event, initial_time, routine) &&
+            (unpack_res == DpcUnpackResult::Ok) &&
             (initial_time > 0 || routine > 0);
 
         if (data_ok) {
@@ -135,7 +142,7 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
             return;
         }
 
-        tid_to_pid_.insert(new_tid, { ctx.pid, ctx.timestamp });
+        tid_to_pid_.insert(new_tid, { ctx.timestamp, ctx.pid });
 
         if (old_tid != 0) {
             in_flight_threads_.insert(old_tid, { ctx.timestamp, old_pid, old_state });

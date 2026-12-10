@@ -1422,7 +1422,8 @@ DiagnosticReport CorrelationEngine::correlate(
     report.event_context = classify_event_context(report, snapshot, options, provider_ctx);
 
     // 19. Compute Attribution
-    AttributionResult attr = compute_attribution(report, cached_dwm_pid_);
+    const uint32_t effective_dwm_pid = (options.dwm_pid != 0) ? options.dwm_pid : cached_dwm_pid_;
+    AttributionResult attr = compute_attribution(report, effective_dwm_pid);
     report.attribution = attr.tag;
     report.attribution_pid = attr.pid;
     report.attribution_process = std::move(attr.process);

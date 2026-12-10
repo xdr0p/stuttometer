@@ -271,11 +271,11 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 - **Stdout Streaming (`--dump-events -`):** Emits newline-delimited JSON (NDJSON) to standard output. When active, all non-event diagnostic logging is redirected to `stderr`, and stdout is set to binary mode. Can be combined with `--output-dir <dir>` to capture per-trigger reports to disk while streaming raw events.
 - **Categorized Event Stream:** The stream captures all actionable stall categories (DXGI presents, DxgKrnl presents, audio glitches, DPC/ISR spikes, Disk I/O, context switches, DWM glitches, page faults, CPU throttling, antimalware scans, D3D12 PSO compilation, VRAM paging, and kernel memory allocations). High-frequency non-stall API trace events (such as per-draw D3D12 calls) are filtered to ensure high signal-to-noise ratio and zero consumer ring buffer saturation.
 - **Filtered Trigger Diagnostics (`cat: "TRIGGER_FILTERED"`):** Sub-threshold triggers (below `--min-report-severity` or dropped by vblank floors) are recorded into a dedicated lock-free MPSC ring and streamed as category 20 (`TRIGGER_FILTERED`), enabling empirical tuning and calibration without state-machine report noise.
-- **NDJSON Schema (v2):**
+- **NDJSON Schema (v3):**
   ```json
-  {"v":2,"type":"meta","qpc_freq":10000000,"sync_utc":133000000000000000,"sync_qpc":500000000}
-  {"v":2,"ts_qpc":123456789,"cat":"DXGI","id":43,"pid":4568,"tid":8912,"cpu":2,"dur_us":16670,"aux":0,"flags":0,"p":4294967297}
-  {"v":2,"ts_qpc":123456890,"cat":"TRIGGER_FILTERED","id":4,"pid":4568,"tid":8912,"cpu":2,"dur_us":350000,"aux":0,"flags":6,"p":0}
+  {"v":3,"type":"meta","time_domain":"qpc","qpc_freq":10000000,"sync_utc":133000000000000000,"sync_qpc":500000000}
+  {"v":3,"ts_qpc":123456789,"cat":"DXGI","id":43,"op":2,"pid":4568,"tid":8912,"cpu":2,"dur_us":16670,"aux":0,"flags":0,"p":4294967297}
+  {"v":3,"ts_qpc":123456890,"cat":"TRIGGER_FILTERED","id":4,"op":0,"pid":4568,"tid":8912,"cpu":2,"dur_us":350000,"aux":0,"flags":6,"p":0}
   ```
   - `type: "meta"` lines emit `qpc_freq`, `sync_utc`, and `sync_qpc` at stream start, on every file rotation, and on periodic (~3 s) clock resyncs so offline replay can normalize mixed time domains.
   - `p` carries the raw 64-bit `EtwEventRecord::payload` (`payload_u64`) for lossless replay of `dxgi_present`, `cswitch`, `audio`, and kernel fields.
@@ -297,7 +297,7 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 ### Frame Pacing CSV Export & Auto-Save Retention
 
 - `--export-csv <path>` writes the retained frame pacing timeline in RFC 4180 CRLF format.
-- When `--output-dir <dir>` is specified (default `--auto-save-mode per_trigger`), Stuttometer automatically writes both `stutto_report_<count>_<qpc>.json` (Diagnostic Report JSON Schema v1.5) and `stutto_pacing_<count>_<qpc>.csv` for every trigger, applying an automated 100-file rolling retention cap per prefix. DiagnosticReport (v1.5) and BenchmarkSummary (v1.5) version independently as a matter of policy.
+- When `--output-dir <dir>` is specified (default `--auto-save-mode per_trigger`), Stuttometer automatically writes both `stutto_report_<count>_<qpc>.json` (Diagnostic Report JSON Schema v1.6) and `stutto_pacing_<count>_<qpc>.csv` for every trigger, applying an automated 100-file rolling retention cap per prefix. DiagnosticReport (v1.6) and BenchmarkSummary (v1.5) version independently as a matter of policy.
 - When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, optional user annotation (`context`/`verdict`/`note`), and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1).
 - **Contributing Traces & Feedback:** See [Help Calibrate Stuttometer](#help-calibrate-stuttometer-send-a-trace) below.
 

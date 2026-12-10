@@ -35,7 +35,10 @@ public:
     );
 
     // Factory for borrowing stream writer (writes to stream, never rotates, never calls fclose)
-    static std::unique_ptr<NdjsonWriter> create_for_stream(std::FILE* stream);
+    static std::unique_ptr<NdjsonWriter> create_for_stream(
+        std::FILE* stream,
+        size_t ring_capacity = DEFAULT_RING_CAPACITY
+    );
 
     ~NdjsonWriter();
 

@@ -898,6 +898,39 @@ static void test_ui_scale_roundtrip_and_snapping() {
     std::cout << "  -> PASSED\n";
 }
 
+static void test_custom_preset_preserves_severity_and_vblanks() {
+    std::cout << "[TEST] Testing CUSTOM preset preservation and GuiConfig round-trip...\n";
+
+    TriggerConfig trig{};
+    trig.min_report_severity = ReportSeverity::DANGER;
+    trig.dwm_min_missed_vblanks = 4;
+    trig.kernel_frame_stall_min_missed_vblanks = 3;
+
+    GuiConfig gui{};
+    gui.min_report_severity = ReportSeverity::DANGER;
+    gui.dwm_min_missed_vblanks = 4;
+    gui.kernel_frame_stall_min_missed_vblanks = 3;
+
+    apply_detection_preset(DetectionPreset::CUSTOM, trig, gui);
+    STUTTO_ASSERT(gui.detection_preset == DetectionPreset::CUSTOM);
+    STUTTO_ASSERT(trig.min_report_severity == ReportSeverity::DANGER);
+    STUTTO_ASSERT(trig.dwm_min_missed_vblanks == 4);
+    STUTTO_ASSERT(trig.kernel_frame_stall_min_missed_vblanks == 3);
+
+    const nlohmann::json j = serialize_gui_settings_to_json(gui, 0, 0, false, false, "", "");
+    GuiConfig out_cfg{};
+    uint32_t vk = 0, mods = 0;
+    bool snd = false, adv = false;
+    std::string proc, browsed;
+    deserialize_gui_settings_from_json(j, out_cfg, vk, mods, snd, adv, proc, browsed);
+    STUTTO_ASSERT(out_cfg.detection_preset == DetectionPreset::CUSTOM);
+    STUTTO_ASSERT(out_cfg.min_report_severity == ReportSeverity::DANGER);
+    STUTTO_ASSERT(out_cfg.dwm_min_missed_vblanks == 4);
+    STUTTO_ASSERT(out_cfg.kernel_frame_stall_min_missed_vblanks == 3);
+
+    std::cout << "  -> PASSED\n";
+}
+
 int main() {
     std::cout << "========================================\n";
     std::cout << "Running test_gui_settings (15 scenarios)\n";
@@ -919,6 +952,7 @@ int main() {
         test_schema_3_settings();
         test_schema_4_settings();
         test_ui_scale_roundtrip_and_snapping();
+        test_custom_preset_preserves_severity_and_vblanks();
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << "\n";
         return 1;

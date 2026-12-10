@@ -52,7 +52,7 @@ struct CliConfig {
     double spike_multiplier{DEFAULT_SPIKE_MULTIPLIER};
     double min_spike_delta_ms{DEFAULT_MIN_SPIKE_DELTA_MS};
     bool enable_judder{true};
-    double judder_swing_ratio{pacing_tuning::DEFAULT_JUDDER_SWING_RATIO};
+    double judder_swing_ratio{0.50};
     bool enable_transition_salience{false};
     std::string dump_events_path;
     size_t dump_max_mb{100};
@@ -69,8 +69,8 @@ struct CliConfig {
     bool osd_min_severity_manual{false};
     uint8_t judder_min_alternations{5};
     bool judder_min_alternations_manual{false};
-    uint8_t dwm_min_missed_vblanks{1};
-    uint8_t kernel_frame_stall_min_missed_vblanks{1};
+    uint8_t dwm_min_missed_vblanks{2};
+    uint8_t kernel_frame_stall_min_missed_vblanks{2};
 };
 
 CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_config, std::ostream& out, std::ostream& err);

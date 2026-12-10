@@ -1,4 +1,7 @@
 #include "test_common.hpp"
+#include <limits>
+#include <cstdint>
+#include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/filtered_event_ring.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/correlator.hpp"
@@ -371,6 +374,42 @@ static void test_trigger_engine_judder_filtered_stall_exclusion() {
     std::cout << "  -> Judder filtered stall exclusion PASSED.\n";
 }
 
+static void test_saturating_double_to_unsigned_conversions() {
+    std::cout << "[TEST] Running test_saturating_double_to_unsigned_conversions...\n";
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -std::numeric_limits<double>::infinity();
+
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u32(qnan) == 0);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u32(ninf) == 0);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u32(-5.0) == 0);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u32(pinf) == UINT32_MAX);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u32(1e20) == UINT32_MAX);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u32(42.5) == 42U);
+
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u64(qnan) == 0);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u64(ninf) == 0);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u64(-5.0) == 0);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u64(pinf) == UINT64_MAX);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u64(18446744073709551616.0) == UINT64_MAX);
+    STUTTO_ASSERT(stuttometer::saturating_double_to_u64(1e30) == UINT64_MAX);
+
+    STUTTO_ASSERT(stuttometer::ms_to_qpc_delta(qnan, 10000000ULL) == 0);
+    STUTTO_ASSERT(stuttometer::ms_to_qpc_delta(-10.0, 10000000ULL) == 0);
+    STUTTO_ASSERT(stuttometer::ms_to_qpc_delta(ninf, 10000000ULL) == 0);
+    STUTTO_ASSERT(stuttometer::ms_to_qpc_delta(pinf, 10000000ULL) == UINT64_MAX);
+
+    TriggerConfig config{};
+    config.min_report_severity = ReportSeverity::WARNING;
+    TriggerEngine engine(config, 10000000ULL);
+    engine.record_filtered_event_for_test(TriggerSource::DXGI_PRESENT_STUTTER, TriggerReason::RELATIVE_SPIKE, qnan, 1, 1);
+    engine.record_filtered_event_for_test(TriggerSource::DXGI_PRESENT_STUTTER, TriggerReason::RELATIVE_SPIKE, -25.0, 1, 1);
+    STUTTO_ASSERT(engine.filtered_reports() == 2);
+    STUTTO_ASSERT(engine.filtered_stall_ms() == 0);
+
+    std::cout << "  -> Saturating double-to-unsigned conversions PASSED.\n";
+}
+
 int main() {
     try {
         test_filtered_event_layout();
@@ -383,6 +422,7 @@ int main() {
         test_trigger_engine_preclaim_gate();
         test_diagnostic_toggles();
         test_trigger_engine_judder_filtered_stall_exclusion();
+        test_saturating_double_to_unsigned_conversions();
         std::cout << "[PASS] All test_report_filtering tests passed successfully!\n";
         return 0;
     } catch (const std::exception& ex) {

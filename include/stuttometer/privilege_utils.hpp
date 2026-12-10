@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cstdint>
+#include <cmath>
 #include <vector>
 #include <memory>
 #include <atomic>
@@ -50,6 +51,30 @@ uint64_t get_current_qpc();
 double qpc_delta_to_ms(uint64_t delta_qpc, uint64_t qpc_freq);
 double qpc_delta_to_us(uint64_t delta_qpc, uint64_t qpc_freq);
 uint64_t ms_to_qpc_delta(double ms, uint64_t qpc_freq);
+
+// Saturating double-to-unsigned conversions (NaN/negative -> 0, overflow/+inf -> max).
+[[nodiscard]] inline uint32_t saturating_double_to_u32(double v) noexcept {
+    if (std::isnan(v) || v <= 0.0) {
+        return 0;
+    }
+    constexpr double kMaxU32 = static_cast<double>(UINT32_MAX);
+    if (v >= kMaxU32) {
+        return UINT32_MAX;
+    }
+    return static_cast<uint32_t>(v);
+}
+
+[[nodiscard]] inline uint64_t saturating_double_to_u64(double v) noexcept {
+    if (std::isnan(v) || v <= 0.0) {
+        return 0;
+    }
+    // 2^64 exact IEEE-754 double; avoids static_cast<double>(UINT64_MAX) rounding up to 2^64.
+    constexpr double kTwoPow64 = 18446744073709551616.0;
+    if (v >= kTwoPow64) {
+        return UINT64_MAX;
+    }
+    return static_cast<uint64_t>(v);
+}
 
 // Kernel driver address to module name resolver
 class DriverSymbolResolver {
