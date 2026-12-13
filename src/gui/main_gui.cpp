@@ -12,6 +12,7 @@
 #include "gui_string_utils.hpp"
 #include "stuttometer/internal/display_strings.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
+#include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include "resource.h"
 
@@ -149,7 +150,9 @@ static void update_fonts_for_dpi(UINT dpi) {
 
 // Update UI Inspector with details of selected stutter report
 static void update_inspector(int selected_index) {
-    if (selected_index < 0 || selected_index >= static_cast<int>(g_stutters.size())) {
+    if (selected_index < 0 ||
+        selected_index >= static_cast<int>(g_stutters.size()) ||
+        !g_stutters[selected_index].report) {
         SCROLLINFO si{ sizeof(SCROLLINFO), SIF_POS | SIF_RANGE };
         GetScrollInfo(g_h_edit_inspector, SB_VERT, &si);
         int prev_pos = si.nPos;
@@ -181,6 +184,11 @@ static void update_inspector(int selected_index) {
 
     const auto& item = g_stutters[selected_index];
     const auto& r = *item.report;
+    const bool effective_redact = g_settings_config.redact || r.redacted;
+    std::vector<uint32_t> report_ids;
+    if (effective_redact || r.attribution_redacted) {
+        report_ids = collect_report_ids(r);
+    }
 
     std::wostringstream oss;
     oss << L"\r\n";
@@ -188,13 +196,13 @@ static void update_inspector(int selected_index) {
     oss << L"   [DIAGNOSTIC REPORT INSPECTOR] Event #" << item.id << L" | " << utf8_to_wstring(r.timestamp_utc) << L"\r\n";
     oss << L"  ==============================================================================\r\n\r\n";
 
-    if (r.redacted) {
+    if (effective_redact) {
         oss << L"  TARGET PROCESS:      [REDACTED] (PID: 0, TID: 0)\r\n";
     } else {
         oss << L"  TARGET PROCESS:      " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
     }
     oss << L"  ATTRIBUTION:         " << utf8_to_wstring(attribution_to_string(r.attribution));
-    if (r.attribution_redacted) {
+    if (effective_redact || r.attribution_redacted) {
         oss << L" (REDACTED)\r\n";
     } else if (r.attribution_pid != 0) {
         oss << L" (" << utf8_to_wstring(r.attribution_process) << L" PID " << r.attribution_pid << L")\r\n";
@@ -233,7 +241,7 @@ static void update_inspector(int selected_index) {
             << L" ms, Effective: " << eff_thresh << L" ms)\r\n";
     }
     oss << L"  CAPTURE WINDOW:      " << r.window_pre_ms << L" ms pre-trigger / " << r.window_post_ms << L" ms post-trigger\r\n";
-    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier) << (r.redacted ? L" [REDACTED]" : L"") << L"\r\n";
+    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier) << (effective_redact ? L" [REDACTED]" : L"") << L"\r\n";
     oss << L"  EVENT CONTEXT:       " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
     if (r.event_context.classification != EventContextClass::UNCLASSIFIED) {
         oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << L"% conf";
@@ -259,20 +267,29 @@ static void update_inspector(int selected_index) {
         for (const auto& diag : r.diagnoses) {
             oss << L"   Rank #" << diag.rank << L": " << utf8_to_wide(display::hypothesis_display(diag.hypothesis)) << L"\r\n";
             oss << L"   Confidence: " << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
-            oss << L"   Summary:    " << utf8_to_wstring(diag.summary) << L"\r\n\r\n";
+            const std::string diag_summary = effective_redact
+                ? redact_text_with_ids(diag.summary, report_ids)
+                : diag.summary;
+            oss << L"   Summary:    " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
 
             if (!diag.evidence.empty()) {
                 oss << L"     Supporting Evidence Timeline (" << diag.evidence.size() << L" items):\r\n";
                 for (size_t i = 0; i < diag.evidence.size(); ++i) {
                     const auto& ev = diag.evidence[i];
-                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | Module: " << utf8_to_wstring(ev.driver_module);
+                    const std::string mod_name = effective_redact
+                        ? get_redacted_module_name(ev.driver_module, true)
+                        : ev.driver_module;
+                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | Module: " << utf8_to_wstring(mod_name);
                     if (ev.duration_us > 0) {
                         oss << L" | Duration: " << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
                     }
                     oss << L" | Core: " << static_cast<int>(ev.cpu_core);
                     oss << L" | Offset: " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
                     if (!ev.extra_info.empty()) {
-                        oss << L" | " << utf8_to_wstring(ev.extra_info);
+                        const std::string extra = effective_redact
+                            ? redact_text_with_ids(ev.extra_info, report_ids)
+                            : ev.extra_info;
+                        oss << L" | " << utf8_to_wstring(extra);
                     }
                     oss << L"\r\n";
                 }
@@ -645,7 +662,7 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
             GetWindowRect(cbi.hwndList, &rc_list);
             int item_h = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETITEMHEIGHT, 0, 0));
             if (item_h <= 0) item_h = scale_dpi(22);
-            int total_items = static_cast<int>(g_cached_processes.size()) + 1; // +1 for "All Processes"
+            int total_items = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCOUNT, 0, 0));
             int max_visible = 10;
             int visible_items = (total_items > max_visible) ? max_visible : total_items;
             int new_h = visible_items * item_h + scale_dpi(2);
@@ -1321,7 +1338,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 std::wstring insp_label = L"DIAGNOSTIC REPORT INSPECTOR";
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
-                    insp_label += L" \u2014 Event #" + std::to_wstring(g_stutters[g_selected_stutter_index].id) + L" (" + utf8_to_wstring(g_stutters[g_selected_stutter_index].process_name) + L")";
+                    const auto& hdr_rec = g_stutters[g_selected_stutter_index];
+                    const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
+                    const std::string& hdr_proc = hdr_redacted ? std::string("Process_REDACTED") : hdr_rec.process_name;
+                    insp_label += L" \u2014 Event #" + std::to_wstring(hdr_rec.id) + L" (" + utf8_to_wstring(hdr_proc) + L")";
                 }
 
                 // Calculate action buttons start boundary (4 buttons x 96px + gaps)
@@ -1434,6 +1454,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     if (g_h_sev_tooltip) {
                         SendMessageW(g_h_sev_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
                     }
+                    update_inspector(g_selected_stutter_index);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     break;
                 }
 
@@ -1763,7 +1785,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         case WM_HOTKEY: {
             if (g_h_settings_dlg != nullptr && IsWindow(g_h_settings_dlg)) {
-                return 0; // Ignore hotkey while modal settings dialog is active
+                return 0; // Ignore hotkey while modal settings dialog is active (intentionally kept active during live Benchmark view)
             }
             if (wParam == ID_HOTKEY_TOGGLE_CAPTURE && g_controller) {
                 auto cur_state = g_controller->current_state();

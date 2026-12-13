@@ -684,6 +684,7 @@ static void test_schema_3_settings() {
         cfg.auto_save_mode = AutoSaveMode::SESSION_BUNDLE;
         cfg.enable_transition_salience = true;
         nlohmann::json j = serialize_gui_settings_to_json(cfg, 0x70, 0, true, true, "Game.exe");
+        // Serializer always emits current schema version (v6), even when exercising fields introduced in v3.
         STUTTO_ASSERT(j["settings_version"] == 6);
         STUTTO_ASSERT(j["advanced_unlocked"] == true);
         STUTTO_ASSERT(j["auto_save_mode"] == "session_bundle");
@@ -801,6 +802,7 @@ static void test_schema_4_settings() {
     {
         GuiConfig cfg;
         nlohmann::json j = serialize_gui_settings_to_json(cfg, 0x70, 0, true, true, "Game.exe", "CustomGame.exe");
+        // Serializer always emits current schema version (v6), even when exercising fields introduced in v4.
         STUTTO_ASSERT(j["settings_version"] == 6);
         STUTTO_ASSERT(j["browsed_target_process_name"] == "CustomGame.exe");
 
@@ -933,7 +935,7 @@ static void test_custom_preset_preserves_severity_and_vblanks() {
 
 int main() {
     std::cout << "========================================\n";
-    std::cout << "Running test_gui_settings (15 scenarios)\n";
+    std::cout << "Running test_gui_settings (16 scenarios)\n";
     std::cout << "========================================\n";
 
     try {
@@ -958,6 +960,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All 15 GUI settings test scenarios PASSED!\n";
+    std::cout << "All 16 GUI settings test scenarios PASSED!\n";
     return 0;
 }

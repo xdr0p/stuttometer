@@ -1815,18 +1815,20 @@ static void test_mpo_duplicate_path_adversarial_matrix() {
             t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
         STUTTO_ASSERT(res2.is_duplicate_present_path);
     }
-    // 7g. Default parameter fallback boundary (omitted vblank_interval_ms argument)
+    // 7g. Default parameter fallback (omitted vblank_interval_ms & stop-ID arguments -> non-duplicate 5-arg call)
     {
         const uint64_t t1 = 1000000;
-        const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq); // exactly 2000 us
+        const uint64_t t2 = t1 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq); // 2000 us
         auto res = stuttometer::calculate_effective_present_duration(
-            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
+            t2, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US);
         STUTTO_ASSERT(!res.is_duplicate_present_path);
+        STUTTO_ASSERT(res.effective_dur_us == 2000);
 
-        const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(1.999, qpc_freq); // 1999 us
+        const uint64_t t3 = t1 + stuttometer::ms_to_qpc_delta(1.5, qpc_freq); // 1500 us
         auto res2 = stuttometer::calculate_effective_present_duration(
-            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US, 0.0, 56, 43);
-        STUTTO_ASSERT(res2.is_duplicate_present_path);
+            t3, t1, t1, qpc_freq, stuttometer::PAUSE_CEILING_US);
+        STUTTO_ASSERT(!res2.is_duplicate_present_path);
+        STUTTO_ASSERT(res2.effective_dur_us == 1500);
     }
     // 7h. Negative vblank input guard (e.g. -5.0 ms -> defensive fallback to 2000 us)
     {

@@ -438,6 +438,34 @@ void EtwSessionManager::stop() {
     if (k_trace != 0 && k_trace != INVALID_PROCESSTRACE_HANDLE) {
         CloseTrace(k_trace);
     }
+
+    // 5. Final drain of hot-path warning latches after both consumer threads have joined
+    drain_hotpath_warnings();
+}
+
+void EtwSessionManager::drain_hotpath_warnings() {
+    if (dxgi_layout_drift_pending_.exchange(false, std::memory_order_acq_rel)) {
+        const uint16_t ev_id = dxgi_layout_drift_event_id_.load(std::memory_order_relaxed);
+        const uint32_t raw_sync = dxgi_layout_drift_raw_sync_.load(std::memory_order_relaxed);
+        std::cerr << "[ETW] Warning: DXGI event " << ev_id
+                  << " SyncInterval decoded as " << raw_sync
+                  << " (expected 0-4). Suspected layout drift; using sentinel.\n";
+    }
+    if (dxgi_short_payload_pending_.exchange(false, std::memory_order_acq_rel)) {
+        const uint16_t ev_id = dxgi_short_payload_event_id_.load(std::memory_order_relaxed);
+        const uint16_t len = dxgi_short_payload_len_.load(std::memory_order_relaxed);
+        std::cerr << "[ETW] Warning: DXGI event " << ev_id
+                  << " UserDataLength=" << len
+                  << " (< 16). Using sentinel for sync_interval/present_flags.\n";
+    }
+    if (dxgkrnl_offset_drift_pending_.exchange(false, std::memory_order_acq_rel)) {
+        const uint32_t vidpn = dxgkrnl_offset_drift_vidpn_.load(std::memory_order_relaxed);
+        std::cerr << "[ETW] Warning: DxgKrnl MMIOFlip VidPnSourceId decoded as "
+                  << vidpn << " (expected 0-64). Suspected offset drift in dxgkrnl_layout.hpp on this Windows build.\n";
+    }
+    if (filetime_fallback_pending_.exchange(false, std::memory_order_acq_rel)) {
+        std::cerr << "[ETW] Warning: EventHeader.TimeStamp arrived in FILETIME domain despite RAW_TIMESTAMP; normalizing to QPC at ingestion.\n";
+    }
 }
 
 void EtwSessionManager::flush_buffers() noexcept {
@@ -525,6 +553,8 @@ void EtwSessionManager::active_flush_worker_loop() {
             last_flip_table_.evict_stale(current_qpc, last_present_max_age_qpc, [](const LastFlipEntry& e) { return e.last_flip_qpc; });
             trigger_engine_.evict_stale_pacing_entries(current_qpc, last_present_max_age_qpc);
         }
+
+        drain_hotpath_warnings();
 
         // Periodic wall-clock clock resynchronization (~3 seconds regardless of flush interval)
         if (current_qpc >= last_resync_qpc && (current_qpc - last_resync_qpc) >= (3 * qpc_freq_)) {
@@ -644,10 +674,8 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
         if (norm > 0) {
             timestamp = norm;
         }
-        static std::atomic<bool> filetime_fallback_logged{false};
-        bool expected = false;
-        if (filetime_fallback_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-            std::cerr << "[ETW] Warning: EventHeader.TimeStamp arrived in FILETIME domain despite RAW_TIMESTAMP; normalizing to QPC at ingestion.\n";
+        if (!mgr->filetime_fallback_latched_.exchange(true, std::memory_order_relaxed)) {
+            mgr->filetime_fallback_pending_.store(true, std::memory_order_release);
         }
     }
     const uint32_t pid = p_event->EventHeader.ProcessId;

@@ -12,13 +12,11 @@
 
 namespace stuttometer {
 
-inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
+inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view text, std::string_view username) {
     if (text.empty()) return {};
 
     std::string result;
     result.reserve(text.size());
-
-    const std::string username = get_current_username();
 
     size_t i = 0;
     while (i < text.size()) {
@@ -145,8 +143,9 @@ inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
             continue;
         }
 
-        // Check for case-insensitive username match
-        if (!username.empty() && (i + username.size() <= text.size())) {
+        // Check for case-insensitive username match (skip <= 3 char usernames in prose to
+        // avoid corrupting units/terms like "ms", "id", "io", "gpu"; path regex still covers C:\Users\<short>\...)
+        if (username.size() >= 4 && (i + username.size() <= text.size())) {
             bool matches_user = true;
             for (size_t u = 0; u < username.size(); ++u) {
                 if (std::tolower(static_cast<unsigned char>(text[i + u])) !=
@@ -172,6 +171,11 @@ inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
     }
 
     return result;
+}
+
+inline std::string redact_paths_and_usernames_in_text(std::string_view text) {
+    if (text.empty()) return {};
+    return redact_paths_and_usernames_in_text_with_user(text, get_current_username());
 }
 
 inline std::string redact_id_in_text(std::string_view text, uint32_t id) {

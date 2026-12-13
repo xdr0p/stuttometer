@@ -368,7 +368,7 @@ static void update_settings_dependencies(SettingsDialogState* state) {
     EnableWindow(state->h_edit_spike_mult, enable_spike_edits);
     EnableWindow(state->h_edit_min_delta, enable_spike_edits);
 
-    bool enable_judder_alt = (state->advanced_unlocked && state->current_profile == PacingProfile::CUSTOM && (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED));
+    bool enable_judder_alt = (state->advanced_unlocked && state->current_preset == DetectionPreset::CUSTOM && (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED));
     EnableWindow(state->h_edit_judder_min_alt, enable_judder_alt);
 
     if (mode == FrameTriggerMode::STATIC_ONLY) {
@@ -698,19 +698,33 @@ static constexpr PacingProfile combo_index_to_profile(int idx) noexcept {
     }
 }
 
+static _locale_t get_cached_c_locale() noexcept {
+    struct CachedCLocale {
+        _locale_t loc{nullptr};
+        CachedCLocale() noexcept : loc(_create_locale(LC_ALL, "C")) {}
+        ~CachedCLocale() { if (loc) _free_locale(loc); }
+    };
+    static CachedCLocale s_c_locale;
+    return s_c_locale.loc;
+}
+
 static void apply_profile_edit_texts(SettingsDialogState* state, PacingProfile profile) {
     if (!state) return;
+    wchar_t sm_buf[32]{}, md_buf[32]{};
     if (profile == PacingProfile::AUTO_ADAPTIVE) {
         SetWindowTextW(state->h_edit_spike_mult, L"Auto");
         SetWindowTextW(state->h_edit_min_delta, L"Auto");
     } else if (profile == PacingProfile::HIGH_REFRESH) {
-        SetWindowTextW(state->h_edit_spike_mult, L"1.4");
-        SetWindowTextW(state->h_edit_min_delta, L"1.5");
+        swprintf_s(sm_buf, L"%.1f", HIGH_REFRESH_SPIKE_MULTIPLIER);
+        swprintf_s(md_buf, L"%.1f", HIGH_REFRESH_MIN_DELTA_MS);
+        SetWindowTextW(state->h_edit_spike_mult, sm_buf);
+        SetWindowTextW(state->h_edit_min_delta, md_buf);
     } else if (profile == PacingProfile::CONSERVATIVE) {
-        SetWindowTextW(state->h_edit_spike_mult, L"2.0");
-        SetWindowTextW(state->h_edit_min_delta, L"4.0");
+        swprintf_s(sm_buf, L"%.1f", CONSERVATIVE_SPIKE_MULTIPLIER);
+        swprintf_s(md_buf, L"%.1f", CONSERVATIVE_MIN_DELTA_MS);
+        SetWindowTextW(state->h_edit_spike_mult, sm_buf);
+        SetWindowTextW(state->h_edit_min_delta, md_buf);
     } else {
-        wchar_t sm_buf[32], md_buf[32];
         swprintf_s(sm_buf, L"%.1f", state->custom_spike_mult);
         swprintf_s(md_buf, L"%.1f", state->custom_min_delta);
         SetWindowTextW(state->h_edit_spike_mult, sm_buf);
@@ -863,9 +877,10 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
         std::wstring w_fps_chk = w_fps_cur;
         std::replace(w_fps_chk.begin(), w_fps_chk.end(), L',', L'.');
         wchar_t* end_chk = nullptr;
-        _locale_t c_locale = _create_locale(LC_ALL, "C");
-        double target_fps_val = _wcstod_l(w_fps_chk.c_str(), &end_chk, c_locale);
-        _free_locale(c_locale);
+        _locale_t c_locale = get_cached_c_locale();
+        double target_fps_val = c_locale
+            ? _wcstod_l(w_fps_chk.c_str(), &end_chk, c_locale)
+            : wcstod(w_fps_chk.c_str(), &end_chk);
         if (target_fps_val > 83.0) {
             SetTextColor(mem_dc, COLOR_TEXT_MUTED);
             DrawTextW(mem_dc, L"10 \u2013 500 FPS (High floor: high sensitivity)", -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -1332,9 +1347,14 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_pacing_profile, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
             SendMessageW(state->h_combo_pacing_profile, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_dpi(20));
             SendMessageW(state->h_combo_pacing_profile, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_dpi(22));
+            wchar_t hr_label[96]{}, cons_label[96]{};
+            swprintf_s(hr_label, L"High-Refresh / Low-Latency (%.1fx / %.1fms)",
+                       HIGH_REFRESH_SPIKE_MULTIPLIER, HIGH_REFRESH_MIN_DELTA_MS);
+            swprintf_s(cons_label, L"Standard Presentation (Console Parity: %.1fx / %.1fms)",
+                       CONSERVATIVE_SPIKE_MULTIPLIER, CONSERVATIVE_MIN_DELTA_MS);
             SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Auto-Adaptive (Dynamic Baseline)");
-            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"High-Refresh / Low-Latency (1.4x / 1.5ms)");
-            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Standard Presentation (Console Parity: 2.0x / 4.0ms)");
+            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)hr_label);
+            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)cons_label);
             SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Custom");
 
             state->current_profile = g_settings_config.pacing_profile;
@@ -1369,9 +1389,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             if (state->current_profile == PacingProfile::AUTO_ADAPTIVE) {
                 wcscpy_s(num_buf, L"Auto");
             } else if (state->current_profile == PacingProfile::HIGH_REFRESH) {
-                wcscpy_s(num_buf, L"1.4");
+                swprintf_s(num_buf, L"%.1f", HIGH_REFRESH_SPIKE_MULTIPLIER);
             } else if (state->current_profile == PacingProfile::CONSERVATIVE) {
-                wcscpy_s(num_buf, L"2.0");
+                swprintf_s(num_buf, L"%.1f", CONSERVATIVE_SPIKE_MULTIPLIER);
             } else {
                 swprintf_s(num_buf, L"%.1f", state->custom_spike_mult);
             }
@@ -1382,9 +1402,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             if (state->current_profile == PacingProfile::AUTO_ADAPTIVE) {
                 wcscpy_s(num_buf, L"Auto");
             } else if (state->current_profile == PacingProfile::HIGH_REFRESH) {
-                wcscpy_s(num_buf, L"1.5");
+                swprintf_s(num_buf, L"%.1f", HIGH_REFRESH_MIN_DELTA_MS);
             } else if (state->current_profile == PacingProfile::CONSERVATIVE) {
-                wcscpy_s(num_buf, L"4.0");
+                swprintf_s(num_buf, L"%.1f", CONSERVATIVE_MIN_DELTA_MS);
             } else {
                 swprintf_s(num_buf, L"%.1f", state->custom_min_delta);
             }
@@ -1715,10 +1735,12 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     state->previous_preset = new_profile;
                     state->current_profile = new_profile;
                     apply_profile_edit_texts(state, new_profile);
-                    TriggerConfig dummy_tc;
-                    GuiConfig cur_gc;
-                    apply_detection_preset(state->current_preset, dummy_tc, cur_gc);
-                    SetWindowTextW(state->h_edit_judder_min_alt, std::to_wstring(cur_gc.judder_min_alternations).c_str());
+                    if (state->current_preset != DetectionPreset::CUSTOM) {
+                        TriggerConfig dummy_tc;
+                        GuiConfig cur_gc;
+                        apply_detection_preset(state->current_preset, dummy_tc, cur_gc);
+                        SetWindowTextW(state->h_edit_judder_min_alt, std::to_wstring(cur_gc.judder_min_alternations).c_str());
+                    }
                 }
                 update_settings_dependencies(state);
                 if (state->h_content) InvalidateRect(state->h_content, NULL, TRUE);
@@ -1880,6 +1902,68 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     new_present_threshold_ms = fps_to_present_threshold_ms(v_fps);
                 }
 
+                // Strictly validate custom pacing / judder inputs before mutating g_settings_config
+                double new_custom_spike_mult = g_settings_config.spike_multiplier;
+                double new_custom_min_delta = g_settings_config.min_spike_delta_ms;
+                uint8_t new_custom_judder_alt = g_settings_config.judder_min_alternations;
+                const bool effective_custom_preset =
+                    (state->current_preset == DetectionPreset::CUSTOM || state->current_profile == PacingProfile::CUSTOM);
+                {
+                    _locale_t c_loc = get_cached_c_locale();
+                    auto parse_strict_double = [c_loc](HWND h_edit, double min_v, double max_v, double& out_v) -> bool {
+                        wchar_t buf[64]{};
+                        if (GetWindowTextW(h_edit, buf, 64) <= 0) return false;
+                        std::wstring s(buf);
+                        size_t a = s.find_first_not_of(L" \t\r\n");
+                        if (a == std::wstring::npos) return false;
+                        size_t b = s.find_last_not_of(L" \t\r\n");
+                        s = s.substr(a, b - a + 1);
+                        std::replace(s.begin(), s.end(), L',', L'.');
+                        wchar_t* end_p = nullptr;
+                        const double v = c_loc ? _wcstod_l(s.c_str(), &end_p, c_loc) : wcstod(s.c_str(), &end_p);
+                        if (end_p == s.c_str() || *end_p != L'\0' || std::isnan(v) || std::isinf(v) || v < min_v || v > max_v) {
+                            return false;
+                        }
+                        out_v = v;
+                        return true;
+                    };
+                    auto parse_strict_int = [c_loc](HWND h_edit, long long min_v, long long max_v, long long& out_v) -> bool {
+                        wchar_t buf[64]{};
+                        if (GetWindowTextW(h_edit, buf, 64) <= 0) return false;
+                        std::wstring s(buf);
+                        size_t a = s.find_first_not_of(L" \t\r\n");
+                        if (a == std::wstring::npos) return false;
+                        size_t b = s.find_last_not_of(L" \t\r\n");
+                        s = s.substr(a, b - a + 1);
+                        wchar_t* end_p = nullptr;
+                        const long long v = c_loc ? _wcstoll_l(s.c_str(), &end_p, 10, c_loc) : wcstoll(s.c_str(), &end_p, 10);
+                        if (end_p == s.c_str() || *end_p != L'\0' || v < min_v || v > max_v) {
+                            return false;
+                        }
+                        out_v = v;
+                        return true;
+                    };
+
+                    if (state->current_profile == PacingProfile::CUSTOM) {
+                        if (!parse_strict_double(state->h_edit_spike_mult, 1.2, 10.0, new_custom_spike_mult)) {
+                            show_centered_message_box(hwnd, L"Please enter a valid Spike Multiplier between 1.2 and 10.0.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            return 0;
+                        }
+                        if (!parse_strict_double(state->h_edit_min_delta, 1.0, 50.0, new_custom_min_delta)) {
+                            show_centered_message_box(hwnd, L"Please enter a valid Min Spike Delta between 1.0 and 50.0 ms.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            return 0;
+                        }
+                    }
+                    if (effective_custom_preset) {
+                        long long parsed_alt = 0;
+                        if (!parse_strict_int(state->h_edit_judder_min_alt, 1, 50, parsed_alt)) {
+                            show_centered_message_box(hwnd, L"Please enter a valid Judder Min Alternations integer between 1 and 50.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            return 0;
+                        }
+                        new_custom_judder_alt = static_cast<uint8_t>(parsed_alt);
+                    }
+                }
+
                 s_settings_saved = true;
                 g_hotkey_vk = state->hotkey_vk;
                 g_hotkey_mods = state->hotkey_mods;
@@ -1962,20 +2046,8 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
                 g_settings_config.pacing_profile = state->current_profile;
                 if (state->current_profile == PacingProfile::CUSTOM) {
-                    wchar_t buf[64]{};
-                    GetWindowTextW(state->h_edit_spike_mult, buf, 64);
-                    std::wstring w_sm(buf); std::replace(w_sm.begin(), w_sm.end(), L',', L'.');
-                    double v_sm = _wtof(w_sm.c_str());
-                    g_settings_config.spike_multiplier = std::clamp(v_sm, 1.2, 10.0);
-
-                    GetWindowTextW(state->h_edit_min_delta, buf, 64);
-                    std::wstring w_md(buf); std::replace(w_md.begin(), w_md.end(), L',', L'.');
-                    double v_md = _wtof(w_md.c_str());
-                    g_settings_config.min_spike_delta_ms = std::clamp(v_md, 1.0, 50.0);
-
-                    GetWindowTextW(state->h_edit_judder_min_alt, buf, 64);
-                    int v_j = _wtoi(buf);
-                    g_settings_config.judder_min_alternations = static_cast<uint8_t>(std::clamp(v_j, 1, 50));
+                    g_settings_config.spike_multiplier = new_custom_spike_mult;
+                    g_settings_config.min_spike_delta_ms = new_custom_min_delta;
                 } else if (state->current_profile == PacingProfile::HIGH_REFRESH) {
                     g_settings_config.spike_multiplier = HIGH_REFRESH_SPIKE_MULTIPLIER;
                     g_settings_config.min_spike_delta_ms = HIGH_REFRESH_MIN_DELTA_MS;
@@ -1983,8 +2055,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     g_settings_config.spike_multiplier = CONSERVATIVE_SPIKE_MULTIPLIER;
                     g_settings_config.min_spike_delta_ms = CONSERVATIVE_MIN_DELTA_MS;
                 } else {
-                    g_settings_config.spike_multiplier = 2.0;
-                    g_settings_config.min_spike_delta_ms = 4.0;
+                    g_settings_config.spike_multiplier = DEFAULT_SPIKE_MULTIPLIER;
+                    g_settings_config.min_spike_delta_ms = DEFAULT_MIN_SPIKE_DELTA_MS;
+                }
+                if (g_settings_config.detection_preset == DetectionPreset::CUSTOM) {
+                    g_settings_config.judder_min_alternations = new_custom_judder_alt;
                 }
 
                 g_settings_config.enable_judder_detection = (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2082,10 +2157,11 @@ void ShowSettingsDialog(HWND hParent) {
     register_window_class_once(s_content_class_registered, L"StuttometerSettingsContentClass", SettingsContentWindowProc, hInstance);
 
     const DWORD dwStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-    const RECT rc = compute_centered_dialog_rect(hParent, 960, 592, dwStyle);
+    const DWORD dwExStyle = WS_EX_DLGMODALFRAME;
+    const RECT rc = compute_centered_dialog_rect(hParent, 960, 592, dwStyle, dwExStyle);
 
     HWND hSettingsDlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        dwExStyle,
         L"StuttometerSettingsWindowClass",
         L"Stuttometer Settings",
         dwStyle,

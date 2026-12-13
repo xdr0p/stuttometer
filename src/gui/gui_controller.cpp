@@ -314,7 +314,7 @@ void GuiController::refresh_display_timing_for_pid(uint32_t pid) noexcept {
 void GuiController::session_worker_loop(GuiConfig config) {
     try {
         if (!enable_system_profile_privilege()) {
-            std::cerr << "[STUTTOMETER] Warning: Failed to enable SeSystemprofilePrivilege. Kernel session may be degraded.\n";
+            std::cerr << "[STUTTOMETER] Warning: Failed to enable SeSystemProfilePrivilege. Kernel session may be degraded.\n";
         }
 
         const uint64_t qpc_freq = get_qpc_frequency();
@@ -456,6 +456,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
     }
 
     JsonReporter reporter;
+    // Declared strictly before async_writer so it outlives async_writer.stop();
+    // mutated exclusively on async_writer's single worker thread for per-trigger saves.
+    IdRemapper per_trigger_remapper;
     session_helpers::AsyncReportWriter async_writer;
     uint32_t report_count = 0;
     uint32_t loop_counter = 0;
@@ -615,6 +618,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
                                           current_qpc,
                                           redact = config.redact,
                                           &reporter,
+                                          &per_trigger_remapper,
                                           &bundle_writer]() {
                         if (use_bundle) {
                             if (bundle_open && bundle_writer.is_open() && !bundle_writer.write_report(report_copy, redact)) {
@@ -622,7 +626,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
                             }
                         } else {
                             session_helpers::save_per_trigger_reports(
-                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter, "[STUTTOMETER] Warning: ");
+                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter,
+                                "[STUTTOMETER] Warning: ", redact ? &per_trigger_remapper : nullptr);
                         }
                     });
                 }
@@ -664,7 +669,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
     if (bundle_writer.is_open()) {
         if (session_benchmark_) {
-            bundle_writer.write_summary(session_benchmark_->get_summary(config.redact));
+            // Pass unredacted summary so SessionBundleWriter::write_summary remaps target_pid
+            // through the shared session IdRemapper (aligning summary.target_pid with reports[]).
+            bundle_writer.write_summary(session_benchmark_->get_summary(false));
         } else {
             bundle_writer.write_cli_summary(report_count, 0.0);
         }

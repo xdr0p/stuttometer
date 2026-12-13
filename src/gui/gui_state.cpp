@@ -233,7 +233,7 @@ void update_metrics_text() {
 
     std::wostringstream oss;
     oss << L"Time: " << format_duration(elapsed_secs)
-        << L"  |  Stutters: " << stutters;
+        << L"  |  Events: " << stutters;
     if (g_settings_config.enable_audio) {
         oss << L"  |  Audio: " << g_session_audio_count;
     }

@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
     }
 
     if (!stuttometer::enable_system_profile_privilege()) {
-        std::cerr << "warn: [STUTTOMETER] Failed to enable SeSystemprofilePrivilege. Kernel trace session may fail or be degraded.\n";
+        std::cerr << "warn: [STUTTOMETER] Failed to enable SeSystemProfilePrivilege. Kernel trace session may fail or be degraded.\n";
     }
 
     info << "info: [STUTTOMETER] Initializing Stuttometer v" << stuttometer::TOOL_VERSION << " (Elevated Mode)...\n";
@@ -331,6 +331,9 @@ int main(int argc, char** argv) {
 
     stuttometer::CorrelationEngine correlator(driver_resolver, thresholds, &session_mgr);
     stuttometer::JsonReporter reporter(config.redact_addresses);
+    // Declared strictly before async_writer so it outlives async_writer.stop();
+    // mutated exclusively on async_writer's single worker thread for per-trigger saves.
+    stuttometer::IdRemapper per_trigger_remapper;
     stuttometer::session_helpers::AsyncReportWriter async_writer;
 
     stuttometer::SessionBundleWriter bundle_writer;
@@ -347,11 +350,22 @@ int main(int argc, char** argv) {
             {"session_file", config.session_file}
         };
         if (!config.session_file.empty()) {
-            if (!bundle_writer.open(std::filesystem::path(config.session_file), cfg_snap, redact)) {
+            if (!bundle_writer.open(
+                    std::filesystem::path(config.session_file),
+                    cfg_snap,
+                    redact,
+                    stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
+                    false,
+                    config.redact_addresses)) {
                 std::cerr << "error: [STUTTOMETER] Failed to open session file '" << config.session_file << "'\n";
             }
         } else {
-            if (!bundle_writer.open_in_dir(std::filesystem::path(output_dir), cfg_snap, redact)) {
+            if (!bundle_writer.open_in_dir(
+                    std::filesystem::path(output_dir),
+                    cfg_snap,
+                    redact,
+                    stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
+                    config.redact_addresses)) {
                 std::cerr << "error: [STUTTOMETER] Failed to open session bundle in '" << output_dir << "'\n";
             }
         }
@@ -520,8 +534,10 @@ int main(int argc, char** argv) {
                                           current_qpc,
                                           redact,
                                           &reporter,
+                                          &per_trigger_remapper,
                                           &bundle_writer]() {
                         if (!output_file.empty()) {
+                            // Standalone overwritten --output file uses a fresh local remapper (nullptr)
                             if (!reporter.save_to_file(report_copy, std::filesystem::path(output_file), redact)) {
                                 std::cerr << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
                             }
@@ -538,7 +554,8 @@ int main(int argc, char** argv) {
                         }
                         if (!output_dir.empty() && auto_save_mode == "per_trigger") {
                             stuttometer::session_helpers::save_per_trigger_reports(
-                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter, "error: [STUTTOMETER] ");
+                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter,
+                                "error: [STUTTOMETER] ", redact ? &per_trigger_remapper : nullptr);
                         }
                     });
                 }

@@ -51,8 +51,9 @@ bool collect_session_export_data(
     if (g_controller) {
         auto bench = g_controller->get_session_benchmark();
         if (bench) {
-            // Note: SessionBundleExporter::serialize_summary_json also enforces serialization-time redaction.
-            summary = bench->get_summary(g_settings_config.redact);
+            // Pass unredacted summary so SessionBundleExporter::serialize_summary_json remaps
+            // target_pid through the shared IdRemapper (aligning summary.target_pid with reports[]).
+            summary = bench->get_summary(false);
         }
     }
     return true;
@@ -176,6 +177,7 @@ void copy_selected_report_card(HWND hwnd) {
         return;
     }
     CardRenderOptions opts;
+    opts.redact = g_settings_config.redact;
     bool ok = CardRenderer::copy_card_to_clipboard(hwnd, *item.report, opts);
 
     show_button_feedback(hwnd, g_h_btn_copy_card, ok ? L"Copied \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
@@ -193,6 +195,7 @@ void export_selected_report_card(HWND hwnd) {
     wchar_t filename_buf[MAX_PATH] = L"stutto_card.png";
     if (prompt_save_file(hwnd, L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0", L"png", filename_buf)) {
         CardRenderOptions opts;
+        opts.redact = g_settings_config.redact;
         bool ok = CardRenderer::save_card_to_png(*item.report, std::filesystem::path(filename_buf), opts);
         show_button_feedback(hwnd, g_h_btn_export_card, ok ? L"Exported \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
     }

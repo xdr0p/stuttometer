@@ -405,6 +405,108 @@ static void test_config_snapshot_nested_arrays_and_strings() {
     STUTTO_ASSERT(prof_name.find("[PATH_REDACTED]") != std::string::npos);
 }
 
+static void test_annotation_utf8_truncation_and_redact_addresses() {
+    std::cout << "[TEST] Verifying UTF-8 annotation truncation & redact_addresses plumbing...\n";
+
+    // 1. Multi-byte UTF-8 note truncated at 200 bytes + malformed UTF-8 bytes must not throw
+    stuttometer::DiagnosticReport rep{};
+    rep.trigger.target_pid = 4321;
+    rep.target_process = "Game.exe";
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "dpc_isr_spike";
+    diag.confidence = 0.85;
+    stuttometer::EvidenceItem ev{};
+    ev.event_type = "DPC";
+    ev.driver_module = "nvlddmkm.sys";
+    ev.routine_address = "0xFFFFF801DEADBEEF";
+    diag.evidence.push_back(ev);
+    rep.diagnoses.push_back(diag);
+
+    std::vector<stuttometer::DiagnosticReport> reports{rep};
+    stuttometer::BenchmarkSummary summary{};
+    summary.target_pid = 4321;
+    summary.target_process = "Game.exe";
+
+    stuttometer::EtwEventRecord dpc_raw{};
+    dpc_raw.category = static_cast<uint16_t>(stuttometer::EventCategory::DPC);
+    dpc_raw.pid = 4;
+    dpc_raw.payload.routine_addr = 0xFFFFF801DEADBEEFULL;
+    std::vector<std::vector<stuttometer::EtwEventRecord>> raw_windows{ { dpc_raw } };
+
+    stuttometer::BundleAnnotation ann{};
+    ann.context = "gameplay";
+    ann.verdict = "correct";
+    // 199 ASCII bytes + 3-byte UTF-8 Euro sign (\xE2\x82\xAC) split at byte 200
+    ann.note = std::string(199, 'a') + "\xE2\x82\xAC" + "tail";
+
+    // Export with redact=true, redact_addresses=true -> zeroes routine_address & DPC raw_window p
+    std::string out_addr_redacted;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_addr_redacted, reports, summary, /*redact=*/true, &ann, nullptr, &raw_windows, /*redact_addresses=*/true
+    ));
+    const auto j_ra = nlohmann::json::parse(out_addr_redacted);
+    STUTTO_ASSERT(j_ra["annotation"]["note"].get<std::string>().size() <= 199);
+    STUTTO_ASSERT(j_ra["reports"][0]["diagnoses"][0]["evidence"][0]["routine_address"] == "0x0000000000000000");
+    STUTTO_ASSERT(j_ra["reports"][0]["raw_window"][0]["p"].get<uint64_t>() == 0ULL);
+    // Summary target_pid remaps to match report trigger.target_pid
+    STUTTO_ASSERT(j_ra["benchmark_summary"]["target_pid"] == j_ra["reports"][0]["trigger"]["target_pid"]);
+
+    // Export with redact=true, redact_addresses=false -> keeps raw_window DPC p lossless
+    std::string out_std_redacted;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_std_redacted, reports, summary, /*redact=*/true, &ann, nullptr, &raw_windows, /*redact_addresses=*/false
+    ));
+    const auto j_std = nlohmann::json::parse(out_std_redacted);
+    STUTTO_ASSERT(j_std["reports"][0]["raw_window"][0]["p"].get<uint64_t>() == 0xFFFFF801DEADBEEFULL);
+
+    // Malformed UTF-8 bytes earlier in note must also not throw
+    stuttometer::BundleAnnotation bad_ann{};
+    bad_ann.context = "gameplay";
+    bad_ann.verdict = "unsure";
+    bad_ann.note = "bad\xFF\xFEutf8";
+    std::string out_bad;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_bad, reports, summary, /*redact=*/false, &bad_ann, nullptr, nullptr, false
+    ));
+    STUTTO_ASSERT(!nlohmann::json::parse(out_bad)["annotation"]["note"].get<std::string>().empty());
+
+    // SessionBundleWriter::open with redact_addresses=true zeroes routine_address, and resets on close()
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_bundle_ra";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    const auto f1 = tmp_dir / "ra_on.jsonl";
+    const auto f2 = tmp_dir / "ra_off.jsonl";
+    stuttometer::SessionBundleWriter writer;
+    STUTTO_ASSERT(writer.open(f1, nlohmann::json::object(), /*redact=*/true, 20, false, /*redact_addresses=*/true));
+    STUTTO_ASSERT(writer.write_report(rep, true));
+    writer.close();
+    // Reusing writer with redact_addresses=false must not leak previous true state
+    STUTTO_ASSERT(writer.open(f2, nlohmann::json::object(), /*redact=*/true, 20, false, /*redact_addresses=*/false));
+    STUTTO_ASSERT(writer.write_report(rep, true));
+    writer.close();
+
+    auto read_second_line = [](const std::filesystem::path& p) {
+        std::ifstream in(p);
+        std::string l1, l2;
+        std::getline(in, l1);
+        std::getline(in, l2);
+        return nlohmann::json::parse(l2);
+    };
+    STUTTO_ASSERT(read_second_line(f1)["report"]["diagnoses"][0]["evidence"][0]["routine_address"] == "0x0000000000000000");
+    STUTTO_ASSERT(read_second_line(f2)["report"]["diagnoses"][0]["evidence"][0]["routine_address"] == "0xFFFFF801DEADBEEF");
+
+    // Also verify SessionBundleWriter::open_in_dir propagates redact_addresses=true
+    const auto dir_ra = tmp_dir / "in_dir_ra";
+    STUTTO_ASSERT(writer.open_in_dir(dir_ra, nlohmann::json::object(), /*redact=*/true, 20, /*redact_addresses=*/true));
+    const auto created_bundle = writer.path();
+    STUTTO_ASSERT(writer.write_report(rep, true));
+    writer.close();
+    STUTTO_ASSERT(read_second_line(created_bundle)["report"]["diagnoses"][0]["evidence"][0]["routine_address"] == "0x0000000000000000");
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    std::cout << "  -> UTF-8 annotation truncation & redact_addresses plumbing PASSED.\n";
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
@@ -412,6 +514,7 @@ int main() {
     test_exporter_v1_1_annotation_and_raw_window();
     test_summary_pid_correlation_and_string_scrubbing();
     test_config_snapshot_nested_arrays_and_strings();
+    test_annotation_utf8_truncation_and_redact_addresses();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

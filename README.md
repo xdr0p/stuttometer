@@ -50,7 +50,7 @@ cmake --build build --config Release
 ## How It Works
 
 - **Zero-Allocation Flight Recorder:** Events stream into a pre-allocated lock-free ring buffer (262,144 slots × 64 bytes, one seqlock per slot). No heap allocations on the ETW hot path (`FlightRecorder::push`, `FixedInFlightTable`, `FilteredEventRing`, `SessionBenchmark::ingest_frame`). Report correlation and export occur off the hot path and may allocate.
-- **Active ETW Flushing:** A dedicated worker thread issues kernel flush commands (`ControlTraceW` with `EVENT_TRACE_CONTROL_FLUSH`) every 100 ms (internally configurable via `EtwSessionConfig::flush_interval_ms`; not exposed through CLI or GUI) so events reach the flight recorder with minimal delivery latency. Periodic clock resynchronization bounds the age of the last UTC↔QPC snapshot to ≤ 3 seconds + flush interval (default: ~3.1 seconds), ensuring tear-free alignment between wall-clock timestamps and hardware query performance counters.
+- **Active ETW Flushing:** A dedicated worker thread flushes the user-mode ETW session (`ControlTraceW` with `EVENT_TRACE_CONTROL_FLUSH`) every 100 ms (internally configurable via `EtwSessionConfig::flush_interval_ms`; not exposed through CLI or GUI) so presentation events reach the flight recorder with minimal delivery latency, while the kernel session batches passively (1 s `FlushTimer`) and is flushed on demand when a trigger fires. Periodic clock resynchronization bounds the age of the last UTC↔QPC snapshot to ≤ 3 seconds + flush interval (default: ~3.1 seconds), ensuring tear-free alignment between wall-clock timestamps and hardware query performance counters.
 - **Dynamic Display Refresh & VBlank Cadence:** Automatically queries the active monitor's physical refresh rate (Hz) and vblank interval (ms) via Win32 display APIs for the target game window, dynamically scaling Present stutter thresholds, DWM compositor glitch evaluations, and hardware SMI stall limits to the hardware cadence (e.g. 4.17 ms at 240 Hz, 6.94 ms at 144 Hz, 16.67 ms at 60 Hz).
 - **Hybrid Trigger Engine:** Tracks a zero-allocation rolling-mean frametime baseline with outlier quarantine and dynamic cadence adaptation to catch relative spikes (`--spike-multiplier`) and detects cadence variance ("judder")—the micro-stutters that never cross a fixed millisecond threshold. Static and dynamic trigger modes are also supported.
 - **Three-Tier Presentation Timing:**
@@ -101,9 +101,9 @@ Stuttometer is engineered for continuous background monitoring during active gam
 | :--- | ---:| :--- |
 | **Diagnostic Flight Recorder** | 16 MiB | 262,144 slots × 64 bytes (`Slot` cache-line aligned seqlocks; 16,777,216 bytes) |
 | **Session Benchmark Pacing Buffer** | 16 MiB | 262,144 slots × 64 bytes (`FrameSlot` cache-line aligned seqlocks; 16,777,216 bytes) |
-| **In-Flight Tracking Tables** | 6.61 MB | 9 pre-allocated lock-free open-addressing hash tables |
+| **In-Flight Tracking Tables** | ~4 MB | 8 pre-allocated lock-free open-addressing hash tables + 2 single-threaded 8-way LRU set-associative caches |
 | **ETW Consumer Buffers & Win32 GUI** | ~8–10 MB | Kernel-mapped consumer pages (capped at 8 MB per session: 128 KB × 64 buffers, not all committed up front), GDI objects, and control state |
-| **Total Active Working Set** | **~48–50 MB** | Highly stable memory working set throughout long gaming sessions |
+| **Total Baseline Active Working Set** | **~48–50 MB** | Pre-allocated hot-path baseline; active GUI sessions dynamically retain up to 500 `DiagnosticReport` entries and 8 raw event windows as triggers accumulate |
 
 Buffer capacity can be adjusted with `--buffer-slots` (65,536 to 1,048,576).
 
@@ -144,7 +144,7 @@ Stuttometer includes a standalone native Win32 GUI built on Common Controls v6 w
 
   ![Stuttometer Visual Stutter Card](assets/dummy_card_game_engine.png)
 
-- **In-Game OSD Toast:** Non-intrusive on-screen notification (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT`) displaying stall duration, attribution tag, culprit driver/module, and diagnosis summary when a stutter occurs, without stealing game focus or input. *(Note: In-game notifications may be suppressed by some games running in exclusive fullscreen mode; borderless-windowed mode is recommended for guaranteed visibility).*
+- **In-Game OSD Toast:** Non-intrusive on-screen notification (`WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`) displaying stall duration, attribution tag, culprit driver/module, and diagnosis summary when a stutter occurs, without stealing game focus or input. *(Note: In-game notifications may be suppressed by some games running in exclusive fullscreen mode; borderless-windowed mode is recommended for guaranteed visibility).*
 
   ![Stuttometer In-Game OSD Toast](assets/osd_toast_ingame.png)
 - **Process Picker:** Discovers running graphical games and applications via `EnumWindows`.
@@ -235,7 +235,9 @@ Targeting:
 
 Output:
   -o, --output PATH               Output file path for JSON reports (overwritten on each trigger if max-reports != 1; use --output-dir to save all reports)
-  --output-dir PATH               Directory to save individual trigger reports (auto-saves paired JSON and CSV capped to 100 latest)
+  --output-dir PATH               Directory to save trigger reports (per_trigger: paired JSON+CSV capped to 100; session_bundle: JSONL capped to 20)
+  --session-file PATH             Append incremental JSONL session bundle to an explicit file path (header + per-trigger reports + summary)
+  --auto-save-mode TEXT           Auto-save mode when --output-dir is set: per_trigger, session_bundle (default: per_trigger)
   --max-reports INT               Maximum number of reports before exiting (default: 0 = continuous)
   --dump-events PATH              Stream real-time ETW events to NDJSON file (or - for stdout; can be combined with --output-dir)
   --dump-max-mb INT               Maximum size per NDJSON file before rotation in MB (default: 100) [10 - 1024]
@@ -245,7 +247,8 @@ Output:
 General:
   -c, --config PATH               Load settings from a JSON config file (CLI options override file values)
   --tier TEXT                     Provider tier: minimal, standard, full (default: standard)
-  -r, --redact                    Redact process names, file paths, and user identifiers
+  -r, --redact                    Scrub file paths & usernames and remap numeric PIDs/TIDs in JSON (preserves game/driver names; console/cards also mask process/driver names)
+  --redact-addresses              Zero kernel routine addresses (routine_address and DPC/ISR raw_window payloads) in JSON output
   -v, --verbose                   Print detailed event stream metrics to console (mutually exclusive with -q)
   -q, --quiet                     Suppress stdout startup banners and progress notices (errors still print to stderr; mutually exclusive with -v)
   -V, --version                   Print version information and exit
@@ -298,7 +301,7 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 
 - `--export-csv <path>` writes the retained frame pacing timeline in RFC 4180 CRLF format.
 - When `--output-dir <dir>` is specified (default `--auto-save-mode per_trigger`), Stuttometer automatically writes both `stutto_report_<count>_<qpc>.json` (Diagnostic Report JSON Schema v1.6) and `stutto_pacing_<count>_<qpc>.csv` for every trigger, applying an automated 100-file rolling retention cap per prefix. DiagnosticReport (v1.6) and BenchmarkSummary (v1.5) version independently as a matter of policy.
-- When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, optional user annotation (`context`/`verdict`/`note`), and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1).
+- When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS_<pid>.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, optional user annotation (`context`/`verdict`/`note`), and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1).
 - **Contributing Traces & Feedback:** See [Help Calibrate Stuttometer](#help-calibrate-stuttometer-send-a-trace) below.
 
 ---

@@ -96,15 +96,32 @@ void draw_table(HDC hdc, const RECT& table_rc, int dpi,
 
     int cur_x = table_rc.left + outer;
     const int table_inner_right = table_rc.right - outer;
+    const int available_w = std::max(0, table_inner_right - cur_x);
 
     int fixed_total = 0;
     for (size_t i = 1; i < num_columns; ++i) fixed_total += columns[i].width_px;
-    const int col0_w = std::max(scale(150), (table_inner_right - cur_x) - fixed_total);
+
+    const int min_col0 = std::min(scale(150), available_w);
+    std::vector<int> col_widths(num_columns, 0);
+    if (fixed_total + min_col0 > available_w && fixed_total > 0) {
+        // Proportionally shrink fixed columns so total width never overflows table_inner_right
+        const int budget_fixed = std::max(0, available_w - min_col0);
+        int assigned_fixed = 0;
+        for (size_t i = 1; i < num_columns; ++i) {
+            col_widths[i] = static_cast<int>((static_cast<long long>(columns[i].width_px) * budget_fixed) / fixed_total);
+            assigned_fixed += col_widths[i];
+        }
+        col_widths[0] = std::max(0, available_w - assigned_fixed);
+    } else {
+        col_widths[0] = std::max(min_col0, available_w - fixed_total);
+        for (size_t i = 1; i < num_columns; ++i) {
+            col_widths[i] = columns[i].width_px;
+        }
+    }
 
     for (size_t i = 0; i < num_columns; ++i) {
-        const int w = (i == 0) ? col0_w : columns[i].width_px;
-        col_bounds.push_back({cur_x, cur_x + w});
-        cur_x += w;
+        col_bounds.push_back({cur_x, cur_x + col_widths[i]});
+        cur_x += col_widths[i];
     }
 
     // 1. Header (ALWAYS drawn)
@@ -115,7 +132,7 @@ void draw_table(HDC hdc, const RECT& table_rc, int dpi,
         RECT rc = { col_bounds[i].first + pad, hdr_y,
                     col_bounds[i].second - pad, hdr_y + hdr_h };
         DrawTextW(hdc, columns[i].header, -1, &rc,
-                  align_to_dt(columns[i].align) | DT_VCENTER | DT_SINGLELINE);
+                  align_to_dt(columns[i].align) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     // 2. Dividers (ALWAYS drawn)
@@ -275,7 +292,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
             int margin = scale(16);
             int btn_h = scale(34); // Standard 34px dialog action button height matching Settings dialog
-            int btn_y = height - margin - btn_h;
+            int btn_y = std::max(0, height - margin - btn_h);
 
             int btn_copy_w = scale(130);
             int btn_export_w = scale(120);
@@ -832,12 +849,13 @@ void ShowBenchmarkView(
     register_window_class_once(s_class_registered, L"StuttometerBenchmarkWindowClass", BenchmarkWindowProc, hInstance);
 
     const DWORD dwStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
-    const RECT rc = compute_centered_dialog_rect(parent_hwnd, 840, 670, dwStyle);
+    const DWORD dwExStyle = WS_EX_DLGMODALFRAME;
+    const RECT rc = compute_centered_dialog_rect(parent_hwnd, 840, 670, dwStyle, dwExStyle);
 
     BenchmarkInitParams params{ benchmark, redact, is_capturing_fn };
 
     HWND hDlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
+        dwExStyle,
         L"StuttometerBenchmarkWindowClass",
         L"Session Summary",
         dwStyle,

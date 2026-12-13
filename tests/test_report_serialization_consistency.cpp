@@ -209,7 +209,7 @@ static void test_file_save_and_load() {
 }
 
 static void test_schema_1_2_benchmark_summary_serialization() {
-    std::cout << "[TEST] Validating Schema 1.2 JSON Serialization (BenchmarkSummary)...\n";
+    std::cout << "[TEST] Validating Schema 1.5 JSON Serialization (BenchmarkSummary)...\n";
 
     stuttometer::BenchmarkSummary summary;
     summary.target_process = "Cyberpunk2077.exe";
@@ -287,7 +287,7 @@ static void test_schema_1_2_benchmark_summary_serialization() {
     STUTTO_ASSERT(s3_cad["rolling_fps"].is_null());
     STUTTO_ASSERT(std::abs(s3_cad["static_floor_ms"].get<double>() - 17.5) < 1e-4);
 
-    std::cout << "  -> Schema 1.2 BenchmarkSummary JSON serialization PASSED.\n";
+    std::cout << "  -> Schema 1.5 BenchmarkSummary JSON serialization PASSED.\n";
 }
 
 static void test_cli_to_json_profile_string_mapping() {
@@ -333,7 +333,7 @@ static void test_cli_to_json_profile_string_mapping() {
 }
 
 static void test_schema_1_5_report_and_event_context_serialization() {
-    std::cout << "[TEST] Validating Schema 1.5 Default Serialization & Event Context Shape...\n";
+    std::cout << "[TEST] Validating Schema 1.6 Default Serialization & Event Context Shape...\n";
 
     stuttometer::JsonReporter reporter;
     stuttometer::DiagnosticReport default_report;
@@ -377,7 +377,7 @@ static void test_schema_1_5_report_and_event_context_serialization() {
     STUTTO_ASSERT(root_pop["event_context"]["signals"]["disk_post_bytes"] == 4194304);
     STUTTO_ASSERT(root_pop["event_context"]["signals"]["voluntary_available"] == true);
 
-    std::cout << "  -> Schema 1.5 Report & Event Context Shape PASSED.\n";
+    std::cout << "  -> Schema 1.6 Report & Event Context Shape PASSED.\n";
 }
 
 int main() {

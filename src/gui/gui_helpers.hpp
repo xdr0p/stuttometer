@@ -150,7 +150,7 @@ struct NumericEditDef {
 int show_centered_message_box(HWND hOwner, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType) noexcept;
 
 bool register_window_class_once(bool& registered, const wchar_t* class_name, WNDPROC wnd_proc, HINSTANCE hInstance) noexcept;
-[[nodiscard]] RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwStyle) noexcept;
+[[nodiscard]] RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwStyle, DWORD dwExStyle = 0) noexcept;
 std::optional<int> run_modal_message_loop(HWND hDlg, HWND hParent) noexcept;
 void dismiss_modal_dialog(HWND hDlg) noexcept;
 

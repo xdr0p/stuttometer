@@ -251,6 +251,7 @@ public:
 
         for (size_t retry = 0; retry < MAX_RETRIES; ++retry) {
             bool saw_writing = false;
+            bool retry_needed = false;
 
             for (size_t probe = 0; probe < MAX_PROBES; ++probe) {
                 const size_t idx = (start_idx + probe) & MASK;
@@ -277,7 +278,8 @@ public:
 
                     if (current_state == STATE_EMPTY) {
                         if (saw_writing) {
-                            break; // Re-probe if writer was seen
+                            retry_needed = true;
+                            break; // Re-probe from start_idx if writer was seen
                         }
                         return false; // Key not present in table
                     }
@@ -306,8 +308,13 @@ public:
                     // Slot is tombstone or different key, advance probe
                     break;
                 }
+                if (retry_needed) break;
             }
 
+            if (retry_needed) {
+                cpu_pause();
+                continue;
+            }
             if (!saw_writing) {
                 break;
             }
@@ -489,6 +496,7 @@ public:
 
         for (size_t retry = 0; retry < MAX_RETRIES; ++retry) {
             bool saw_writing = false;
+            bool retry_needed = false;
 
             for (size_t probe = 0; probe < MAX_PROBES; ++probe) {
                 const size_t idx = (start_idx + probe) & MASK;
@@ -516,7 +524,8 @@ public:
 
                     if (current_state == STATE_EMPTY) {
                         if (saw_writing) {
-                            break; // Re-probe if writer was seen
+                            retry_needed = true;
+                            break; // Re-probe from start_idx if writer was seen
                         }
                         return false; // Key not present in table
                     }
@@ -546,8 +555,13 @@ public:
                     // Slot is tombstone or different key, advance probe
                     break;
                 }
+                if (retry_needed) break;
             }
 
+            if (retry_needed) {
+                cpu_pause();
+                continue;
+            }
             if (!saw_writing) {
                 break;
             }
@@ -566,6 +580,7 @@ public:
 
         for (size_t retry = 0; retry < MAX_RETRIES; ++retry) {
             bool saw_writing = false;
+            bool retry_needed = false;
 
             for (size_t probe = 0; probe < MAX_PROBES; ++probe) {
                 const size_t idx = (start_idx + probe) & MASK;
@@ -591,7 +606,8 @@ public:
 
                     if (current_state == STATE_EMPTY) {
                         if (saw_writing) {
-                            break; // Re-probe if writer was seen
+                            retry_needed = true;
+                            break; // Re-probe from start_idx if writer was seen
                         }
                         return false;
                     }
@@ -619,8 +635,13 @@ public:
                     // Slot is tombstone or different key, advance probe
                     break;
                 }
+                if (retry_needed) break;
             }
 
+            if (retry_needed) {
+                cpu_pause();
+                continue;
+            }
             if (!saw_writing) {
                 break;
             }

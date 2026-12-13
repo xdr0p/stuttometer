@@ -25,11 +25,11 @@ public:
     nlohmann::json to_json(const DiagnosticReport& report, bool redact = false, IdRemapper* remapper = nullptr) const;
 
     // Serializes report to formatted JSON string
-    std::string to_json_string(const DiagnosticReport& report, bool redact = false, int indent = 2) const;
+    std::string to_json_string(const DiagnosticReport& report, bool redact = false, int indent = 2, IdRemapper* remapper = nullptr) const;
 
     // Writes report to file path
-    bool save_to_file(const DiagnosticReport& report, const std::filesystem::path& file_path, bool redact = false) const;
-    bool save_to_file(const DiagnosticReport& report, const std::string& file_path, bool redact = false) const;
+    bool save_to_file(const DiagnosticReport& report, const std::filesystem::path& file_path, bool redact = false, IdRemapper* remapper = nullptr) const;
+    bool save_to_file(const DiagnosticReport& report, const std::string& file_path, bool redact = false, IdRemapper* remapper = nullptr) const;
 
     // Prints human-readable summary to standard console with optional redaction
     void print_console_summary(const DiagnosticReport& report, std::ostream& out = std::cout, bool redact = false) const;

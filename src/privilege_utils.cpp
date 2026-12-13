@@ -357,8 +357,9 @@ struct ProcessResolveCacheEntry {
 
 uint32_t resolve_process_name_to_pid(const std::string& process_name) {
     if (process_name.empty()) return 0;
-    std::filesystem::path p(process_name);
-    std::string clean_name = p.filename().string();
+    // Slice filename directly on UTF-8 bytes to avoid Windows ANSI code-page conversion via std::filesystem::path.
+    const size_t sep = process_name.find_last_of("/\\:");
+    std::string clean_name = (sep != std::string::npos) ? process_name.substr(sep + 1) : process_name;
     if (clean_name.empty()) clean_name = process_name;
 
     static std::unordered_map<std::string, ProcessResolveCacheEntry> s_resolve_cache;

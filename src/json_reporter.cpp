@@ -230,11 +230,11 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
     return root;
 }
 
-std::string JsonReporter::to_json_string(const DiagnosticReport& report, bool redact, int indent) const {
-    return to_json(report, redact).dump(indent);
+std::string JsonReporter::to_json_string(const DiagnosticReport& report, bool redact, int indent, IdRemapper* remapper) const {
+    return to_json(report, redact, remapper).dump(indent);
 }
 
-bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::filesystem::path& file_path, bool redact) const {
+bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::filesystem::path& file_path, bool redact, IdRemapper* remapper) const {
     if (file_path.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(file_path.parent_path(), ec);
@@ -243,20 +243,20 @@ bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::files
     if (!out.is_open()) {
         return false;
     }
-    out << to_json_string(report, redact, 2);
+    out << to_json_string(report, redact, 2, remapper);
     return out.good();
 }
 
-bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::string& file_path, bool redact) const {
+bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::string& file_path, bool redact, IdRemapper* remapper) const {
 #if defined(_WIN32)
     int num_chars = MultiByteToWideChar(CP_UTF8, 0, file_path.c_str(), static_cast<int>(file_path.length()), NULL, 0);
     if (num_chars > 0) {
         std::wstring wpath(num_chars, 0);
         MultiByteToWideChar(CP_UTF8, 0, file_path.c_str(), static_cast<int>(file_path.length()), wpath.data(), num_chars);
-        return save_to_file(report, std::filesystem::path(wpath), redact);
+        return save_to_file(report, std::filesystem::path(wpath), redact, remapper);
     }
 #endif
-    return save_to_file(report, std::filesystem::path(file_path), redact);
+    return save_to_file(report, std::filesystem::path(file_path), redact, remapper);
 }
 
 void JsonReporter::print_console_summary(const DiagnosticReport& report, std::ostream& out, bool redact) const {

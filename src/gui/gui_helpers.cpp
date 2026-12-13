@@ -177,7 +177,7 @@ bool register_window_class_once(bool& registered, const wchar_t* class_name, WND
     return registered;
 }
 
-RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwStyle) noexcept {
+RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwStyle, DWORD dwExStyle) noexcept {
     UINT dpi = parent ? GetDpiForWindow(parent) : 96;
     if (dpi == 0) dpi = 96;
 
@@ -185,12 +185,20 @@ RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwS
     int client_h = scale_px(base_h, dpi);
 
     RECT rc = { 0, 0, client_w, client_h };
-    AdjustWindowRectEx(&rc, dwStyle, FALSE, 0);
+    AdjustWindowRectExForDpi(&rc, dwStyle, FALSE, dwExStyle, dpi);
     int outer_w = rc.right - rc.left;
     int outer_h = rc.bottom - rc.top;
 
     RECT rc_work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc_work, 0);
+    HMONITOR hMon = parent ? MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) : nullptr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        rc_work = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc_work, 0);
+    }
+
     int work_w = rc_work.right - rc_work.left;
     int work_h = rc_work.bottom - rc_work.top;
     if (outer_h > work_h - 20) outer_h = work_h - 20;
@@ -204,6 +212,12 @@ RECT compute_centered_dialog_rect(HWND parent, int base_w, int base_h, DWORD dwS
         pos_x = rc_parent.left + ((rc_parent.right - rc_parent.left) - outer_w) / 2;
         pos_y = rc_parent.top + ((rc_parent.bottom - rc_parent.top) - outer_h) / 2;
     }
+
+    // Clamp to the active monitor's work area so the dialog never opens partially off-screen
+    if (pos_x + outer_w > rc_work.right)  pos_x = rc_work.right - outer_w;
+    if (pos_y + outer_h > rc_work.bottom) pos_y = rc_work.bottom - outer_h;
+    if (pos_x < rc_work.left) pos_x = rc_work.left;
+    if (pos_y < rc_work.top)  pos_y = rc_work.top;
 
     return { pos_x, pos_y, pos_x + outer_w, pos_y + outer_h };
 }

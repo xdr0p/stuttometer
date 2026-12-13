@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 #include "stuttometer/json_reporter.hpp"
+#include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <iostream>
 #include <sstream>
@@ -428,7 +429,7 @@ static void test_comprehensive_pii_path_redaction() {
 }
 
 static void test_schema_1_5_report_and_event_context() {
-    std::cout << "[TEST] Validating Default Schema 1.5, Fallback Literal & EventContext Shape...\n";
+    std::cout << "[TEST] Validating Default Schema 1.6, Fallback Literal & EventContext Shape...\n";
     stuttometer::JsonReporter reporter;
 
     // 1. Default-constructed report
@@ -503,7 +504,27 @@ static void test_schema_1_5_report_and_event_context() {
     auto j_loading = reporter.to_json(pop_report, false);
     STUTTO_ASSERT(j_loading["event_context"]["classification"] == "LOADING_SCREEN");
 
-    std::cout << "  -> Schema 1.5 & EventContext Shape in test_json_schema PASSED.\n";
+    std::cout << "  -> Schema 1.6 & EventContext Shape in test_json_schema PASSED.\n";
+}
+
+static void test_short_username_prose_guard() {
+    std::cout << "[TEST] Verifying short (<= 3 char) Windows username prose redaction guard...\n";
+    // 2-char username ("ms"): prose "45.0 ms" must NOT be corrupted, while C:\Users\ms\... path is still redacted.
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user("Stall 45.0 ms in C:\\Users\\ms\\game.exe", "ms")
+        == "Stall 45.0 ms in [PATH_REDACTED]"
+    );
+    // 3-char username ("gpu"): standalone "GPU" in prose must NOT be corrupted.
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user("GPU stall 30.0 ms", "gpu")
+        == "GPU stall 30.0 ms"
+    );
+    // 4-char username ("Alex"): standalone prose match IS still redacted.
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user("User Alex hit stall", "Alex")
+        == "User REDACTED hit stall"
+    );
+    std::cout << "  -> Short username prose redaction guard PASSED.\n";
 }
 
 int main() {
@@ -518,6 +539,7 @@ int main() {
         test_audio_glitch_json_serialization();
         test_save_to_file_non_ascii_path();
         test_schema_1_5_report_and_event_context();
+        test_short_username_prose_guard();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

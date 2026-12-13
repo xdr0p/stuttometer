@@ -107,10 +107,11 @@ inline void save_per_trigger_reports(
     uint64_t current_qpc,
     bool redact,
     JsonReporter& reporter,
-    std::string_view log_prefix)
+    std::string_view log_prefix,
+    IdRemapper* remapper = nullptr)
 {
     const std::string json_name = "stutto_report_" + std::to_string(report_count + 1) + "_" + std::to_string(current_qpc) + ".json";
-    if (reporter.save_to_file(report, dir / json_name, redact)) {
+    if (reporter.save_to_file(report, dir / json_name, redact, remapper)) {
         rotate_directory_by_prefix(dir, "stutto_report_", ".json", 100);
     } else {
         std::cerr << log_prefix << "Failed to write report to '" << (dir / json_name).generic_string() << "'\n";

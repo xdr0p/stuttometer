@@ -39,31 +39,35 @@ public:
 
     /**
      * @brief Generates a timestamped session filename in the given directory:
-     *        `<dir>/stutto_session_YYYYMMDD_HHMMSS.jsonl`
+     *        `<dir>/stutto_session_YYYYMMDD_HHMMSS_<pid>.jsonl`
      */
     static std::filesystem::path make_session_filename(const std::filesystem::path& dir);
 
     /**
      * @brief Opens an explicit session file in append mode.
      *        Writes the header line only if the file is newly created or empty.
+     *        Note: When redact is true, IdRemapper scope is strictly per-session-run
+     *        (appending to an existing redacted file starts a fresh ID mapping table).
      */
     bool open(
         const std::filesystem::path& file_path,
         const nlohmann::json& config_snapshot = nlohmann::json::object(),
         bool redact = false,
         size_t max_retained_files = DEFAULT_MAX_RETAINED_FILES,
-        bool rotate_dir = false
+        bool rotate_dir = false,
+        bool redact_addresses = false
     );
 
     /**
-     * @brief Convenience helper that creates `<dir>/stutto_session_YYYYMMDD_HHMMSS.jsonl`
+     * @brief Convenience helper that creates `<dir>/stutto_session_YYYYMMDD_HHMMSS_<pid>.jsonl`
      *        and rotates older `stutto_session_*.jsonl` files to `max_retained_files`.
      */
     bool open_in_dir(
         const std::filesystem::path& dir,
         const nlohmann::json& config_snapshot = nlohmann::json::object(),
         bool redact = false,
-        size_t max_retained_files = DEFAULT_MAX_RETAINED_FILES
+        size_t max_retained_files = DEFAULT_MAX_RETAINED_FILES,
+        bool redact_addresses = false
     );
 
     bool write_report(const DiagnosticReport& report, bool redact = false);
@@ -80,6 +84,7 @@ private:
     std::filesystem::path path_;
     IdRemapper remapper_;
     bool redact_{false};
+    bool redact_addresses_{false};
 };
 
 /**
@@ -110,7 +115,8 @@ public:
         bool redact,
         const BundleAnnotation* annotation,
         const nlohmann::json* config_snapshot = nullptr,
-        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr
+        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr,
+        bool redact_addresses = false
     );
 
     static bool export_session_string(
@@ -127,7 +133,8 @@ public:
         bool redact,
         const BundleAnnotation* annotation,
         const nlohmann::json* config_snapshot = nullptr,
-        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr
+        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr,
+        bool redact_addresses = false
     );
 
     static bool export_session(
@@ -144,7 +151,8 @@ public:
         bool redact,
         const BundleAnnotation* annotation,
         const nlohmann::json* config_snapshot = nullptr,
-        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr
+        const std::vector<std::vector<EtwEventRecord>>* raw_windows = nullptr,
+        bool redact_addresses = false
     );
 };
 

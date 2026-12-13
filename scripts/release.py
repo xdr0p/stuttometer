@@ -72,9 +72,10 @@ VERSION_TARGETS = [
 
 
 def run_cmd(cmd, check=True, cwd=ROOT_DIR):
-    """Executes a shell command and streams output."""
+    """Executes a command (list with shell=False, or string with shell=True) and streams output."""
+    use_shell = isinstance(cmd, str)
     print(f"\n[EXEC] {cmd} (cwd={cwd})")
-    res = subprocess.run(cmd, shell=True, cwd=cwd, text=True, capture_output=True)
+    res = subprocess.run(cmd, shell=use_shell, cwd=cwd, text=True, capture_output=True)
     if res.stdout:
         print(res.stdout.strip())
     if res.stderr:
@@ -161,6 +162,10 @@ def audit_codebase_for_stray_versions(old_version, allow_stray=False):
         ":!src/gui/stuttometer_gui.manifest"
     ]
     res = subprocess.run(cmd, cwd=ROOT_DIR, text=True, capture_output=True)
+    if res.returncode not in (0, 1):
+        raise RuntimeError(
+            f"git grep failed with exit code {res.returncode}: {res.stderr.strip()}"
+        )
     matches = res.stdout.strip()
     if matches:
         print(f"[ERROR] Found hardcoded old version literal(s) in codebase:")
@@ -434,9 +439,12 @@ def publish_github_release(version, title, body_text, skip_vt=False):
     html_url = rel_data["html_url"]
     print(f"  -> GitHub Release: {html_url}")
 
+    upload_failures = []
     for fpath, aname, ctype in assets:
         if not os.path.exists(fpath):
-            print(f"WARNING: Asset not found: {fpath}")
+            msg = f"Asset not found: {fpath}"
+            print(f"[ERROR] {msg}", file=sys.stderr)
+            upload_failures.append(msg)
             continue
         size = os.path.getsize(fpath)
         print(f"[ASSET] Uploading {aname} ({size} bytes)...")
@@ -456,7 +464,16 @@ def publish_github_release(version, title, body_text, skip_vt=False):
                 asset_data = json.loads(resp.read().decode())
                 print(f"  -> Uploaded: {asset_data.get('browser_download_url')}")
         except urllib.error.HTTPError as e:
-            print(f"  -> Asset upload notice ({e.code}): {e.read().decode()}")
+            err_body = e.read().decode()
+            msg = f"Failed to upload {aname} (HTTP {e.code}): {err_body}"
+            print(f"  -> [ERROR] {msg}", file=sys.stderr)
+            upload_failures.append(msg)
+
+    if upload_failures:
+        raise RuntimeError(
+            f"GitHub release {tag_name} had {len(upload_failures)} asset upload failure(s):\n"
+            + "\n".join(f"  - {m}" for m in upload_failures)
+        )
 
     print(f"\n[DONE] Successfully published {tag_name} release to GitHub!")
 
@@ -469,6 +486,7 @@ def main():
     parser.add_argument("--notes", "-n", default="", help="Custom markdown release notes or path to notes file")
     parser.add_argument("--dry-run", action="store_true", help="Perform version replacement check without writing files or pushing")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake build and tests (e.g. for testing version replacement)")
+    parser.add_argument("--force-stale-binaries", action="store_true", help="Allow publishing with --skip-build (ships existing binaries on disk)")
     parser.add_argument("--skip-push", action="store_true", help="Skip git commit, tag, push, and GitHub release publication")
     parser.add_argument("--allow-stray-versions", action="store_true", help="Allow release even if stray old version literals are found")
     parser.add_argument("--allow-downgrade", action="store_true", help="Allow target version <= current version")
@@ -483,6 +501,12 @@ def main():
             notes = f.read().strip()
     elif notes:
         notes = notes.replace("\\r\\n", "\n").replace("\\n", "\n")
+
+    if not args.dry_run and not args.skip_push and args.skip_build and not args.force_stale_binaries:
+        parser.error(
+            "--skip-build cannot be combined with publishing unless --force-stale-binaries is also passed "
+            "(risks shipping binaries built before the version bump)."
+        )
 
     if not args.dry_run and not args.skip_push and not args.allow_empty_notes and not notes:
         parser.error(
@@ -543,15 +567,15 @@ def main():
     if args.title:
         commit_msg += f" - {args.title}"
 
-    run_cmd("git add -u")
-    run_cmd(f'git commit -m "{commit_msg}"')
+    run_cmd(["git", "add", "-u"])
+    run_cmd(["git", "commit", "-m", commit_msg])
     tag_msg = f"Stuttometer v{target_ver}" + (f" - {args.title}" if args.title else "")
-    run_cmd(f'git tag -a v{target_ver} -m "{tag_msg}"')
+    run_cmd(["git", "tag", "-a", f"v{target_ver}", "-m", tag_msg])
 
     # Step 6: Git Push
     print("\n=== Step 5: Pushing Commit and Tag to Remote ===")
-    run_cmd("git push origin main")
-    run_cmd(f"git push origin v{target_ver}")
+    run_cmd(["git", "push", "origin", "main"])
+    run_cmd(["git", "push", "origin", f"v{target_ver}"])
 
     # Step 7: Publish GitHub Release
     print("\n=== Step 6: Publishing GitHub Release ===")

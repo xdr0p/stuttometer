@@ -195,7 +195,7 @@ AttributionTag attribution_tag_for_hypothesis(std::string_view hypothesis) noexc
 }
 
 
-MetricSeverity classify_severity(const TriggerInfo& trigger, double present_threshold_ms) noexcept {
+MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_interval_ms) noexcept {
     // Invariant: TriggerEngine::on_audio_glitch rejects glitch_count == 0, so audio triggers are unconditionally DANGER.
     if (trigger.source == TriggerSource::AUDIO_GLITCH) {
         return MetricSeverity::DANGER;
@@ -203,7 +203,7 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double present_thre
 
     // Hardware vblank interval reference: pinned to physical display timing.
     // Note: hardware_vblank_ms is currently a session-start snapshot from the primary monitor.
-    const double vblank_ref = (present_threshold_ms > 0.0) ? present_threshold_ms : DEFAULT_60HZ_VBLANK_MS;
+    const double vblank_ref = (vblank_interval_ms > 0.0) ? vblank_interval_ms : DEFAULT_60HZ_VBLANK_MS;
 
     if (trigger.reason == TriggerReason::CADENCE_JUDDER || trigger.source == TriggerSource::FRAME_PACING_JUDDER) {
         if (trigger.baseline_avg_ms <= 0.0 || trigger.judder_alternations < 1) {
@@ -281,7 +281,12 @@ AttributionResult compute_attribution(const DiagnosticReport& report, uint32_t c
             process = ev_pid ? get_process_name_by_pid(ev_pid) : "System Disk I/O";
             if (process.empty()) process = "System Disk I/O";
         } else if (h == "context_switch_interference") {
-            pid = (ev0 && ev0->secondary_pid) ? ev0->secondary_pid : ev_pid;
+            if (ev0 && ev0->is_initiation) {
+                // Initiation-only record: ev0->pid is the incoming preemptor, ev0->secondary_pid is the outgoing victim.
+                pid = ev_pid;
+            } else {
+                pid = (ev0 && ev0->secondary_pid) ? ev0->secondary_pid : ev_pid;
+            }
             process = pid ? get_process_name_by_pid(pid) : "Unknown (preempting thread PID unresolved)";
             if (process.empty()) process = "Unknown (preempting thread PID unresolved)";
         } else if (h == "gpu_pipeline_stall" || h == "d3d12_shader_pso_compilation_stall" || h == "frame_pacing_judder") {
@@ -716,6 +721,7 @@ DiagnosticReport CorrelationEngine::correlate(
             ev.routine_address = "0x0000000000000000";
             ev.secondary_tid = cand.record.payload.cswitch.prev_tid;
             ev.secondary_pid = cand.record.payload.cswitch.prev_pid;
+            ev.is_initiation = !cand.is_resumption;
             if (cand.is_resumption) {
                 std::stringstream ev_ss;
                 ev_ss << "Resumed TID " << cand.record.tid << " after " << std::fixed << std::setprecision(1) 

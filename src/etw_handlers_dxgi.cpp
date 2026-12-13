@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <iostream>
 #include "stuttometer/etw_session.hpp"
 #include "stuttometer/privilege_utils.hpp"
 
@@ -38,21 +37,17 @@ void EtwSessionManager::handle_dxgi_event(
                 sync_interval = raw_sync;
                 present_flags = raw_flags;
             } else {
-                static std::atomic<bool> layout_drift_logged{false};
-                bool expected = false;
-                if (layout_drift_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-                    std::cerr << "[ETW] Warning: DXGI event " << ctx.event_id
-                              << " SyncInterval decoded as " << raw_sync
-                              << " (expected 0-4). Suspected layout drift; using sentinel.\n";
+                if (!dxgi_layout_drift_latched_.exchange(true, std::memory_order_relaxed)) {
+                    dxgi_layout_drift_event_id_.store(ctx.event_id, std::memory_order_relaxed);
+                    dxgi_layout_drift_raw_sync_.store(raw_sync, std::memory_order_relaxed);
+                    dxgi_layout_drift_pending_.store(true, std::memory_order_release);
                 }
             }
         } else {
-            static std::atomic<bool> short_payload_logged{false};
-            bool expected = false;
-            if (short_payload_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-                std::cerr << "[ETW] Warning: DXGI event " << ctx.event_id
-                          << " UserDataLength=" << p_event->UserDataLength
-                          << " (< 16). Using sentinel for sync_interval/present_flags.\n";
+            if (!dxgi_short_payload_latched_.exchange(true, std::memory_order_relaxed)) {
+                dxgi_short_payload_event_id_.store(ctx.event_id, std::memory_order_relaxed);
+                dxgi_short_payload_len_.store(p_event->UserDataLength, std::memory_order_relaxed);
+                dxgi_short_payload_pending_.store(true, std::memory_order_release);
             }
         }
 

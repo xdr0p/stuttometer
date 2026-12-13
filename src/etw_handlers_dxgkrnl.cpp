@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cstring>
-#include <iostream>
 #include "stuttometer/constants.hpp"
 #include "stuttometer/internal/dxgkrnl_layout.hpp"
 #include "stuttometer/etw_session.hpp"
@@ -33,12 +32,9 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
     // Log once per process and continue emitting the event for data fidelity.
     constexpr uint32_t VIDPN_SOURCE_ID_SANITY_MAX = 64;
     if (vidpn_source_id > VIDPN_SOURCE_ID_SANITY_MAX) {
-        static std::atomic<bool> offset_drift_logged{false};
-        bool expected = false;
-        if (offset_drift_logged.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
-            std::cerr << "[ETW] Warning: DxgKrnl MMIOFlip VidPnSourceId decoded as "
-                      << vidpn_source_id << " (expected 0-" << VIDPN_SOURCE_ID_SANITY_MAX
-                      << "). Suspected offset drift in dxgkrnl_layout.hpp on this Windows build.\n";
+        if (!dxgkrnl_offset_drift_latched_.exchange(true, std::memory_order_relaxed)) {
+            dxgkrnl_offset_drift_vidpn_.store(vidpn_source_id, std::memory_order_relaxed);
+            dxgkrnl_offset_drift_pending_.store(true, std::memory_order_release);
         }
         // Continue — the event is still emitted below; this is observability only.
     }
@@ -101,8 +97,8 @@ void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD p_event, EtwE
 
     // Key last_flip_table_ on (pid, tid) to isolate per-thread present streams.
     // Note: Sharing last_flip_table_ between Task 68 (make_thread_key with PID/TID) and
-    // Task 17 (make_flip_key with VidPn/PID) is collision-safe because they operate on
-    // disjoint hash domains with distinct seeds.
+    // Task 17 (make_flip_key with VidPn/PID) relies on full 64-bit key comparison, distinct
+    // SplitMix64 seeds, and practical PID vs. VidPnSourceId input ranges.
     const uint64_t flip_key = make_thread_key(ctx.pid, ctx.tid);
     LastFlipEntry last_entry{};
     bool has_prev = last_flip_table_.lookup(flip_key, last_entry);

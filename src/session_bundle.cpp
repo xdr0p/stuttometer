@@ -135,7 +135,8 @@ bool SessionBundleWriter::open(
     const nlohmann::json& config_snapshot,
     bool redact,
     size_t max_retained_files,
-    bool rotate_dir
+    bool rotate_dir,
+    bool redact_addresses
 ) {
     close();
     remapper_ = IdRemapper{};
@@ -146,6 +147,7 @@ bool SessionBundleWriter::open(
         std::filesystem::create_directories(parent, ec);
         if (ec) {
             redact_ = false;
+            redact_addresses_ = false;
             return false;
         }
     }
@@ -161,11 +163,13 @@ bool SessionBundleWriter::open(
     file_.open(file_path, std::ios::out | std::ios::app);
     if (!file_.is_open()) {
         redact_ = false;
+        redact_addresses_ = false;
         return false;
     }
 
     path_ = file_path;
     redact_ = redact;
+    redact_addresses_ = redact_addresses;
 
     if (needs_header) {
         nlohmann::json header = {
@@ -182,6 +186,7 @@ bool SessionBundleWriter::open(
             close();
             remapper_ = IdRemapper{};
             redact_ = false;
+            redact_addresses_ = false;
             return false;
         }
     }
@@ -197,9 +202,10 @@ bool SessionBundleWriter::open_in_dir(
     const std::filesystem::path& dir,
     const nlohmann::json& config_snapshot,
     bool redact,
-    size_t max_retained_files
+    size_t max_retained_files,
+    bool redact_addresses
 ) {
-    return open(make_session_filename(dir), config_snapshot, redact, max_retained_files, true);
+    return open(make_session_filename(dir), config_snapshot, redact, max_retained_files, true, redact_addresses);
 }
 
 bool SessionBundleWriter::write_report(const DiagnosticReport& report, bool redact) {
@@ -208,7 +214,7 @@ bool SessionBundleWriter::write_report(const DiagnosticReport& report, bool reda
     }
 
     const bool effective_redact = redact_ || redact;
-    JsonReporter reporter;
+    JsonReporter reporter(redact_addresses_);
     nlohmann::json line = {
         {"type", "report"},
         {"report", reporter.to_json(report, effective_redact, effective_redact ? &remapper_ : nullptr)}
@@ -259,6 +265,7 @@ void SessionBundleWriter::close() {
     }
     path_.clear();
     redact_ = false;
+    redact_addresses_ = false;
 }
 
 namespace {
@@ -288,6 +295,28 @@ nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
         }
         if (clean_note.size() >= 200) break;
     }
+    // Trim any incomplete trailing UTF-8 sequence caused by the 200-byte cap
+    if (!clean_note.empty()) {
+        size_t len = clean_note.size();
+        size_t cont = 0;
+        while (len > 0 && (static_cast<unsigned char>(clean_note[len - 1]) & 0xC0u) == 0x80u) {
+            --len;
+            ++cont;
+        }
+        if (len > 0) {
+            const unsigned char lead = static_cast<unsigned char>(clean_note[len - 1]);
+            size_t expected_len = 1;
+            if ((lead & 0x80u) == 0x00u) expected_len = 1;
+            else if ((lead & 0xE0u) == 0xC0u) expected_len = 2;
+            else if ((lead & 0xF0u) == 0xE0u) expected_len = 3;
+            else if ((lead & 0xF8u) == 0xF0u) expected_len = 4;
+            if (cont + 1 < expected_len) {
+                clean_note.resize(len - 1);
+            }
+        } else {
+            clean_note.clear();
+        }
+    }
     clean_note = redact_paths_and_usernames_in_text(clean_note);
 
     return {
@@ -297,7 +326,7 @@ nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
     };
 }
 
-nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, IdRemapper* remapper) {
+nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, IdRemapper* remapper, bool redact_addresses) {
     uint32_t pid = rec.pid;
     uint32_t tid = rec.tid;
     uint64_t payload_u64 = 0;
@@ -312,6 +341,12 @@ nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, I
             tmp.payload.cswitch.prev_tid = remapper->map_id(rec.payload.cswitch.prev_tid);
             std::memcpy(&payload_u64, &tmp.payload, sizeof(payload_u64));
         }
+    }
+
+    if (redact_addresses &&
+        (rec.category == static_cast<uint16_t>(EventCategory::DPC) ||
+         rec.category == static_cast<uint16_t>(EventCategory::ISR))) {
+        payload_u64 = 0;
     }
 
     const std::string_view cat_sv = category_to_string(static_cast<EventCategory>(rec.category));
@@ -349,7 +384,8 @@ bool SessionBundleExporter::export_session_to_stream(
     bool redact,
     const BundleAnnotation* annotation,
     const nlohmann::json* config_snapshot,
-    const std::vector<std::vector<EtwEventRecord>>* raw_windows
+    const std::vector<std::vector<EtwEventRecord>>* raw_windows,
+    bool redact_addresses
 ) {
     IdRemapper remapper;
     nlohmann::json summary_json = serialize_summary_json(summary, redact, redact ? &remapper : nullptr);
@@ -368,7 +404,9 @@ bool SessionBundleExporter::export_session_to_stream(
     }
     out << "  \"redacted\": " << (redact ? "true" : "false") << ",\n";
     if (annotation != nullptr) {
-        out << "  \"annotation\": " << sanitize_annotation_json(*annotation).dump() << ",\n";
+        out << "  \"annotation\": "
+            << sanitize_annotation_json(*annotation).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+            << ",\n";
     }
     if (config_snapshot != nullptr) {
         out << "  \"config_snapshot\": " << sanitize_config_snapshot(*config_snapshot, redact).dump() << ",\n";
@@ -376,7 +414,7 @@ bool SessionBundleExporter::export_session_to_stream(
     out << "  \"benchmark_summary\": " << summary_json.dump() << ",\n"
         << "  \"reports\": [";
 
-    JsonReporter reporter;
+    JsonReporter reporter(redact_addresses);
     for (size_t i = 0; i < reports.size(); ++i) {
         if (i > 0) {
             out << ',';
@@ -387,7 +425,7 @@ bool SessionBundleExporter::export_session_to_stream(
                 rep_json["raw_coverage"] = "full";
                 nlohmann::json raw_arr = nlohmann::json::array();
                 for (const auto& rec : (*raw_windows)[i]) {
-                    raw_arr.push_back(serialize_raw_record_v2(rec, redact, redact ? &remapper : nullptr));
+                    raw_arr.push_back(serialize_raw_record_v2(rec, redact, redact ? &remapper : nullptr, redact_addresses));
                 }
                 rep_json["raw_window"] = std::move(raw_arr);
             } else {
@@ -411,7 +449,7 @@ bool SessionBundleExporter::export_session_string(
     const BenchmarkSummary& summary,
     bool redact
 ) {
-    return export_session_string(out_json, reports, summary, redact, nullptr, nullptr, nullptr);
+    return export_session_string(out_json, reports, summary, redact, nullptr, nullptr, nullptr, false);
 }
 
 bool SessionBundleExporter::export_session_string(
@@ -421,10 +459,11 @@ bool SessionBundleExporter::export_session_string(
     bool redact,
     const BundleAnnotation* annotation,
     const nlohmann::json* config_snapshot,
-    const std::vector<std::vector<EtwEventRecord>>* raw_windows
+    const std::vector<std::vector<EtwEventRecord>>* raw_windows,
+    bool redact_addresses
 ) {
     std::ostringstream oss;
-    if (!export_session_to_stream(oss, reports, summary, redact, annotation, config_snapshot, raw_windows)) {
+    if (!export_session_to_stream(oss, reports, summary, redact, annotation, config_snapshot, raw_windows, redact_addresses)) {
         return false;
     }
     out_json = oss.str();
@@ -437,7 +476,7 @@ bool SessionBundleExporter::export_session(
     const BenchmarkSummary& summary,
     bool redact
 ) {
-    return export_session(file_path, reports, summary, redact, nullptr, nullptr, nullptr);
+    return export_session(file_path, reports, summary, redact, nullptr, nullptr, nullptr, false);
 }
 
 bool SessionBundleExporter::export_session(
@@ -447,7 +486,8 @@ bool SessionBundleExporter::export_session(
     bool redact,
     const BundleAnnotation* annotation,
     const nlohmann::json* config_snapshot,
-    const std::vector<std::vector<EtwEventRecord>>* raw_windows
+    const std::vector<std::vector<EtwEventRecord>>* raw_windows,
+    bool redact_addresses
 ) {
     std::error_code ec;
     const std::filesystem::path parent = file_path.parent_path();
@@ -463,7 +503,7 @@ bool SessionBundleExporter::export_session(
         return false;
     }
 
-    return export_session_to_stream(out, reports, summary, redact, annotation, config_snapshot, raw_windows);
+    return export_session_to_stream(out, reports, summary, redact, annotation, config_snapshot, raw_windows, redact_addresses);
 }
 
 } // namespace stuttometer

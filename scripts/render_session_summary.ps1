@@ -22,8 +22,8 @@ function S([int]$v) { return [int]($v * $Scale) }
 $emdash = [char]0x2014
 $gte = [char]0x2265
 
-$baseW = 780
-$baseH = 640
+$baseW = 840
+$baseH = 670
 $w = [int]($baseW * $Scale)
 $h = [int]($baseH * $Scale)
 
@@ -102,10 +102,10 @@ if ($Populated) {
 $g.DrawString($procTitle, $fontTitle, $brPri, (New-Object System.Drawing.RectangleF(($margin + (S 16)), ($bannerY + (S 12)), ($w - (S 200)), (S 24))), $sfLeft)
 $g.DrawString($procSub, $fontRegular, $brMuted, (New-Object System.Drawing.RectangleF(($margin + (S 16)), ($bannerY + (S 38)), ($w - 2 * $margin - (S 32)), (S 22))), $sfLeft)
 
-# --- Metrics Grid (5 Cards side-by-side) ---
+# --- Metrics Grid (6 Cards side-by-side, matching benchmark_view.cpp) ---
 $gridY = $bannerY + $bannerH + (S 12)
 $gridH = (S 76)
-$numCards = 5
+$numCards = 6
 $cardGap = (S 8)
 $totalCardW = ($w - 2 * $margin - ($numCards - 1) * $cardGap)
 $cardW = [int]($totalCardW / $numCards)
@@ -116,7 +116,8 @@ $cards = if ($Populated) {
         @{ Label = "1% Low FPS"; Val = "98 FPS"; Brush = $brLabel },
         @{ Label = "0.1% Low FPS"; Val = "62 FPS"; Brush = $brLabel },
         @{ Label = "Net Stall"; Val = "142.5 ms"; Brush = $brDanger },
-        @{ Label = "Worst Stutter"; Val = "68.4 ms"; Brush = $brDanger }
+        @{ Label = "Worst Stutter"; Val = "68.4 ms"; Brush = $brDanger },
+        @{ Label = "Minor (Filtered)"; Val = "4"; Brush = $brMuted }
     )
 } else {
     @(
@@ -124,7 +125,8 @@ $cards = if ($Populated) {
         @{ Label = "1% Low FPS"; Val = "$emdash"; Brush = $brMuted },
         @{ Label = "0.1% Low FPS"; Val = "$emdash"; Brush = $brMuted },
         @{ Label = "Net Stall"; Val = "$emdash"; Brush = $brMuted },
-        @{ Label = "Worst Stutter"; Val = "$emdash"; Brush = $brMuted }
+        @{ Label = "Worst Stutter"; Val = "$emdash"; Brush = $brMuted },
+        @{ Label = "Minor (Filtered)"; Val = "$emdash"; Brush = $brMuted }
     )
 }
 

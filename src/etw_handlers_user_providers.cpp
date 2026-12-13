@@ -272,9 +272,9 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
         if (target_pid != 0) {
             rec.pid = target_pid;
 
-            // Guard placed immediately before string parsing block:
-            // If target is already attached or in monitor-all mode, skip all image parsing.
-            if (trigger_engine_.is_target_waiting() && p_event->UserDataLength >= 12) {
+            // Hoist pure pointer-arithmetic UTF-16 scan/extraction so dwm.exe restarts are
+            // tracked immediately without Win32 calls even while attached or in monitor-all mode.
+            if (p_event->UserDataLength >= 12) {
                 const auto* raw_bytes = static_cast<const uint8_t*>(p_event->UserData) + 8;
                 const auto* p_ws = reinterpret_cast<const wchar_t*>(raw_bytes);
                 const size_t max_wchars = (p_event->UserDataLength - 8) / sizeof(wchar_t);
@@ -299,20 +299,39 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
                         exe_name_w.remove_prefix(slash + 1);
                     }
 
-                    char utf8_buf[4 * MAX_PATH + 1];
-                    int utf8_len = WideCharToMultiByte(
-                        CP_UTF8, 0,
-                        exe_name_w.data(), static_cast<int>(exe_name_w.size()),
-                        utf8_buf, static_cast<int>(sizeof(utf8_buf) - 1),
-                        nullptr, nullptr
-                    );
-                    if (utf8_len > 0 && utf8_len < static_cast<int>(sizeof(utf8_buf))) {
-                        utf8_buf[utf8_len] = '\0';
-                        const std::string_view exe_name_utf8(utf8_buf, static_cast<size_t>(utf8_len));
-                        if (equals_case_insensitive(exe_name_utf8, "dwm.exe")) {
+                    // Zero-Win32 case-insensitive UTF-16 check for L"dwm.exe" (7 chars)
+                    if (exe_name_w.size() == 7) {
+                        constexpr wchar_t kDwmLower[7] = { L'd', L'w', L'm', L'.', L'e', L'x', L'e' };
+                        bool is_dwm = true;
+                        for (size_t i = 0; i < 7; ++i) {
+                            wchar_t c = exe_name_w[i];
+                            if (c >= L'A' && c <= L'Z') {
+                                c = static_cast<wchar_t>(c + (L'a' - L'A'));
+                            }
+                            if (c != kDwmLower[i]) {
+                                is_dwm = false;
+                                break;
+                            }
+                        }
+                        if (is_dwm) {
                             cached_dwm_pid_.store(target_pid, std::memory_order_relaxed);
                         }
-                        trigger_engine_.on_process_launched(target_pid, exe_name_utf8);
+                    }
+
+                    // Gate WideCharToMultiByte + process-launch matching strictly on waiting state.
+                    if (trigger_engine_.is_target_waiting()) {
+                        char utf8_buf[4 * MAX_PATH + 1];
+                        int utf8_len = WideCharToMultiByte(
+                            CP_UTF8, 0,
+                            exe_name_w.data(), static_cast<int>(exe_name_w.size()),
+                            utf8_buf, static_cast<int>(sizeof(utf8_buf) - 1),
+                            nullptr, nullptr
+                        );
+                        if (utf8_len > 0 && utf8_len < static_cast<int>(sizeof(utf8_buf))) {
+                            utf8_buf[utf8_len] = '\0';
+                            const std::string_view exe_name_utf8(utf8_buf, static_cast<size_t>(utf8_len));
+                            trigger_engine_.on_process_launched(target_pid, exe_name_utf8);
+                        }
                     }
                 }
             }

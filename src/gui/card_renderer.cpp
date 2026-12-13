@@ -389,9 +389,11 @@ static void draw_card(
         g.DrawString(ver_badge.c_str(), -1, &font_tag, rc_ver, &fmt_center, &br_ver_txt);
     }
 
+    const bool effective_redact = options.redact || report.redacted;
+
     // Target process name (subtractive header: "Target: <process>")
     {
-        std::string proc_name = report.redacted ? "Process_REDACTED" : report.target_process;
+        std::string proc_name = effective_redact ? "Process_REDACTED" : report.target_process;
         if (proc_name.empty()) proc_name = "System Telemetry Event";
         std::wstring proc_w = L"Target: " + utf8_to_wide(proc_name);
         RectF rc_proc(side_margin + 138.0f * s, top_margin, 600.0f * s, 22.0f * s);
@@ -458,7 +460,7 @@ static void draw_card(
     // Culprit process / driver
     {
         std::string culprit = report.attribution_process;
-        if (report.redacted || report.attribution_redacted) {
+        if (effective_redact || report.attribution_redacted) {
             culprit = get_redacted_module_name(culprit, true);
         }
         if (culprit.empty()) culprit = "Unattributed Anomaly";
@@ -488,7 +490,7 @@ static void draw_card(
         std::string summary = report.diagnoses.empty()
             ? "No conclusive diagnosis available for this event."
             : report.diagnoses[0].summary;
-        if (report.redacted || report.attribution_redacted) {
+        if (effective_redact || report.attribution_redacted) {
             auto ids = collect_report_ids(report);
             summary = redact_text_with_ids(summary, ids);
         }
@@ -603,7 +605,7 @@ static void draw_card(
     {
         std::wstring core_main = L"CPU Core " + std::to_wstring(static_cast<int>(report.trigger.cpu_index));
         std::wstring tid_sub;
-        if (report.redacted) {
+        if (effective_redact) {
             tid_sub = L"TID: [REDACTED]";
         } else if (report.trigger.target_tid == 0) {
             tid_sub = L"TID: N/A";

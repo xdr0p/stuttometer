@@ -4,6 +4,7 @@
 
 #include "stuttometer/ndjson_writer.hpp"
 #include "stuttometer/fixed_table.hpp"
+#include "stuttometer/privilege_utils.hpp"
 #include <system_error>
 #include <cstring>
 #include <cerrno>
@@ -185,46 +186,85 @@ void NdjsonWriter::rotate_files() {
     }
     file_ = nullptr;
 
-    std::error_code ec;
-    if (max_files_ == 1) {
-        // Truncate active file - will be reopened below
-    } else if (max_files_ > 1) {
-        // Delete oldest rotated file if it exists: base.(max_files - 1)
-        std::filesystem::path oldest = base_path_.string() + "." + std::to_string(max_files_ - 1);
-        std::filesystem::remove(oldest, ec);
+    auto make_rotated_path = [this](size_t idx) -> std::filesystem::path {
+        std::filesystem::path p(base_path_);
+#if defined(_WIN32)
+        p.concat(L"." + std::to_wstring(idx));
+#else
+        p.concat("." + std::to_string(idx));
+#endif
+        return p;
+    };
 
-        // Rename base.i -> base.(i+1) for i = max_files - 2 down to 1
-        for (size_t i = max_files_ - 2; i >= 1; --i) {
-            std::filesystem::path src = base_path_.string() + "." + std::to_string(i);
-            std::filesystem::path dst = base_path_.string() + "." + std::to_string(i + 1);
-            if (std::filesystem::exists(src, ec)) {
-                std::filesystem::rename(src, dst, ec);
+    auto format_base_path_utf8 = [this]() -> std::string {
+#if defined(_WIN32)
+        return utf16_to_utf8(base_path_.native());
+#else
+        return base_path_.string();
+#endif
+    };
+
+    try {
+        std::error_code ec;
+        if (max_files_ == 1) {
+            // Truncate active file - will be reopened below
+        } else if (max_files_ > 1) {
+            // Delete oldest rotated file if it exists: base.(max_files - 1)
+            std::filesystem::remove(make_rotated_path(max_files_ - 1), ec);
+
+            // Rename base.i -> base.(i+1) for i = max_files - 2 down to 1
+            for (size_t i = max_files_ - 2; i >= 1; --i) {
+                std::filesystem::path src = make_rotated_path(i);
+                std::filesystem::path dst = make_rotated_path(i + 1);
+                if (std::filesystem::exists(src, ec)) {
+                    std::filesystem::rename(src, dst, ec);
+                }
+            }
+
+            // Rename base -> base.1
+            if (std::filesystem::exists(base_path_, ec)) {
+                std::filesystem::rename(base_path_, make_rotated_path(1), ec);
             }
         }
 
-        // Rename base -> base.1
-        if (std::filesystem::exists(base_path_, ec)) {
-            std::filesystem::path dst1 = base_path_.string() + ".1";
-            std::filesystem::rename(base_path_, dst1, ec);
-        }
-    }
-
-    // Reopen base_path_
+        // Reopen base_path_
 #if defined(_WIN32)
-    file_ = _wfopen(base_path_.c_str(), L"wb");
+        file_ = _wfopen(base_path_.c_str(), L"wb");
 #else
-    file_ = std::fopen(base_path_.string().c_str(), "wb");
+        file_ = std::fopen(base_path_.string().c_str(), "wb");
 #endif
-    if (!file_) {
-        if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
-            std::cerr << "[NDJSON] Error: Failed to reopen file after rotation: " << base_path_.string() << "\n";
+        if (!file_) {
+            if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                std::cerr << "[NDJSON] Error: Failed to reopen file after rotation: " << format_base_path_utf8() << "\n";
+            }
+        } else {
+            (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
         }
-    } else {
-        (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
-    }
-    current_file_bytes_ = 0;
-    if (file_) {
-        emit_meta_line();
+        current_file_bytes_ = 0;
+        if (file_) {
+            emit_meta_line();
+        }
+    } catch (const std::exception& ex) {
+        io_errors_.fetch_add(1, std::memory_order_relaxed);
+        if (!rotate_exception_logged_.exchange(true, std::memory_order_relaxed)) {
+            std::cerr << "[NDJSON] Error: Exception during file rotation (" << format_base_path_utf8()
+                      << "): " << ex.what() << "\n";
+        }
+        // Attempt fallback reopen only if base_path_ is not already open (prevents FILE* leak).
+        if (!file_) {
+#if defined(_WIN32)
+            file_ = _wfopen(base_path_.c_str(), L"wb");
+#else
+            file_ = std::fopen(base_path_.string().c_str(), "wb");
+#endif
+            if (file_) {
+                (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
+                current_file_bytes_ = 0;
+                try {
+                    emit_meta_line();
+                } catch (...) {}
+            }
+        }
     }
 }
 

@@ -25,7 +25,7 @@ This document defines standing invariants and operational constraints for automa
   - Producers claim a monotonic write ticket via `write_pos_.fetch_add(1, std::memory_order_relaxed)`.
   - Stale generations are rejected using the writer-relative check (`cur_w > w && (cur_w - w) >= CAPACITY`).
   - Slots are claimed atomically via `compare_exchange_weak` into an odd sequence before publishing, and events are written strictly inside the CAS-success branch.
-  - Readers must never advance `read_pos_` past an in-flight cell (`seq1 < expected_writing`), and must `continue` (never prematurely abort the drain loop) on lapped or torn cells.
+  - Readers must never advance `read_pos_` past an in-flight cell (`seq1 < expected_writing`) unless it is lapped (`(cur_w - r) >= CAPACITY`) or explicitly marked abandoned by its own producer (`abandoned_ticket_[r & MASK] == r + 1`), and must `continue` (never prematurely abort the drain loop) on lapped, torn, or abandoned cells.
 
 ---
 

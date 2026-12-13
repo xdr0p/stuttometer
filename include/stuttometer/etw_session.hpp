@@ -329,7 +329,7 @@ static inline uint64_t make_swapchain_key(uint32_t pid, uint64_t swapchain_ptr) 
 // conflate delivery intervals or share pacing state.
 static inline uint64_t make_flip_key(uint32_t vidpn_source_id, uint64_t /*allocation_ptr*/ = 0, uint32_t pid = 0) noexcept {
     uint64_t k = (static_cast<uint64_t>(vidpn_source_id) << 32) | pid;
-    k ^= 0x9E3779B97F4A7C15ULL;
+    k ^= 0xD1B54A32D192ED03ULL;
     k ^= (k >> 30);
     k *= 0xbf58476d1ce4e5b9ULL;
     k ^= (k >> 27);
@@ -589,6 +589,7 @@ private:
     std::atomic<NdjsonWriter*> ndjson_writer_{nullptr};
 
     void active_flush_worker_loop();
+    void drain_hotpath_warnings();
     void user_trace_consumer_loop();
     void kernel_trace_consumer_loop();
 
@@ -614,6 +615,24 @@ private:
     std::atomic<uint64_t> short_dpc_drops_{0};
     std::atomic<uint32_t> short_dpc_first_info_{0};
     std::atomic<uint32_t> cached_dwm_pid_{0};
+
+    // One-shot hot-path warning latches (set on ETW callbacks, drained on flush worker & stop())
+    std::atomic<bool> dxgi_layout_drift_latched_{false};
+    std::atomic<bool> dxgi_layout_drift_pending_{false};
+    std::atomic<uint16_t> dxgi_layout_drift_event_id_{0};
+    std::atomic<uint32_t> dxgi_layout_drift_raw_sync_{0};
+
+    std::atomic<bool> dxgi_short_payload_latched_{false};
+    std::atomic<bool> dxgi_short_payload_pending_{false};
+    std::atomic<uint16_t> dxgi_short_payload_event_id_{0};
+    std::atomic<uint16_t> dxgi_short_payload_len_{0};
+
+    std::atomic<bool> dxgkrnl_offset_drift_latched_{false};
+    std::atomic<bool> dxgkrnl_offset_drift_pending_{false};
+    std::atomic<uint32_t> dxgkrnl_offset_drift_vidpn_{0};
+
+    std::atomic<bool> filetime_fallback_latched_{false};
+    std::atomic<bool> filetime_fallback_pending_{false};
 
     std::atomic<bool> user_consumer_failed_{false};
     std::atomic<bool> kernel_consumer_failed_{false};
@@ -642,7 +661,7 @@ private:
 };
 
 // Runs non-destructive environment and ETW provider diagnostics to the specified output stream.
-// Returns true if all critical requirements pass (exit code 0), or false if any critical component fails (exit code 1).
+// Returns true if all critical requirements pass (exit code 0), or false if any critical component fails (exit code 3).
 bool run_environment_self_check(std::ostream& out);
 
 } // namespace stuttometer

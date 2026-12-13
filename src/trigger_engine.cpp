@@ -305,7 +305,9 @@ bool TriggerEngine::evaluate_frame_pacing_common(
 
     if (!upsert_ok) {
         // Fallback if table is at capacity or CAS retry exhausted: evaluate static threshold
-        if (duration_ms >= effective_static_threshold) {
+        // (suppressed in DYNAMIC_ONLY mode where static triggers must not fire)
+        if (config_.frame_trigger_mode != FrameTriggerMode::DYNAMIC_ONLY &&
+            duration_ms >= effective_static_threshold) {
             out_pacing_res.is_stutter = true;
             out_pacing_res.reason = TriggerReason::STATIC_THRESHOLD;
             out_pacing_res.baseline_avg_ms = 0.0;

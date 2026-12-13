@@ -223,7 +223,6 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     }
 
     // Load configuration overlay from JSON config file if specified
-    DetectionPreset file_preset = DetectionPreset::BALANCED;
     bool has_file_preset = false;
     bool file_present_threshold_manual = false;
     bool file_smi_threshold_manual = false;
@@ -234,6 +233,12 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     bool file_has_pacing_profile = false;
     bool file_pacing_profile_is_custom = false;
     bool file_has_min_report_sev = false;
+    bool file_has_osd_min_sev = false;
+    const bool cli_has_valid_non_custom_preset =
+        (app.count("--preset") > 0) &&
+        (preset_str == "balanced" || preset_str == "competitive" ||
+         preset_str == "conservative" || preset_str == "forensic");
+    bool file_preset_fields_suppressed = false;
 
     if (!config_path.empty()) {
         std::ifstream config_file(config_path);
@@ -316,20 +321,42 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
             apply_if_unset("--mem-physical-latency-us", mem_physical_latency_us, j["mem_physical_latency_us"].get<uint32_t>());
         }
         if (j.contains("spike_multiplier") && j["spike_multiplier"].is_number()) {
-            apply_if_unset("--spike-multiplier", spike_multiplier, j["spike_multiplier"].get<double>());
-            if (app.count("--spike-multiplier") == 0) file_has_spike_mult = true;
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else {
+                apply_if_unset("--spike-multiplier", spike_multiplier, j["spike_multiplier"].get<double>());
+                if (app.count("--spike-multiplier") == 0) file_has_spike_mult = true;
+            }
         }
         if (j.contains("min_spike_delta_ms") && j["min_spike_delta_ms"].is_number()) {
-            apply_if_unset("--min-spike-delta-ms", min_spike_delta_ms, j["min_spike_delta_ms"].get<double>());
-            if (app.count("--min-spike-delta-ms") == 0) file_has_min_delta = true;
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else {
+                apply_if_unset("--min-spike-delta-ms", min_spike_delta_ms, j["min_spike_delta_ms"].get<double>());
+                if (app.count("--min-spike-delta-ms") == 0) file_has_min_delta = true;
+            }
         }
         if (j.contains("judder_swing_ratio") && j["judder_swing_ratio"].is_number()) {
-            apply_if_unset("--judder-swing-ratio", judder_swing_ratio, j["judder_swing_ratio"].get<double>());
-            if (app.count("--judder-swing-ratio") == 0) file_has_swing_ratio = true;
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else {
+                apply_if_unset("--judder-swing-ratio", judder_swing_ratio, j["judder_swing_ratio"].get<double>());
+                if (app.count("--judder-swing-ratio") == 0) file_has_swing_ratio = true;
+            }
         }
         if (j.contains("judder_min_alternations") && j["judder_min_alternations"].is_number_integer()) {
-            apply_if_unset("--judder-min-alternations", judder_min_alternations, static_cast<uint32_t>(j["judder_min_alternations"].get<int64_t>()));
-            if (app.count("--judder-min-alternations") == 0) file_has_judder_alt = true;
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else if (app.count("--judder-min-alternations") == 0) {
+                const int64_t raw_alt = j["judder_min_alternations"].get<int64_t>();
+                if (raw_alt < 1 || raw_alt > 50) {
+                    err << "[STUTTOMETER] Error: Config value for 'judder_min_alternations' (--judder-min-alternations) out of range: "
+                        << raw_alt << " (valid: 1 - 50)\n";
+                    return CliParseResult::ERROR_USAGE;
+                }
+                judder_min_alternations = static_cast<uint32_t>(raw_alt);
+                file_has_judder_alt = true;
+            }
         }
         if (j.contains("enable_judder_detection") && j["enable_judder_detection"].is_boolean()) {
             apply_if_unset("--judder-detection", enable_judder, j["enable_judder_detection"].get<bool>());
@@ -354,33 +381,52 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         }
         if (j.contains("min_osd_severity") && j["min_osd_severity"].is_string()) {
             apply_if_unset("--osd-min-severity", osd_min_severity_str, j["min_osd_severity"].get<std::string>());
+            if (app.count("--osd-min-severity") == 0) file_has_osd_min_sev = true;
         }
         if (j.contains("min_report_severity") && j["min_report_severity"].is_string()) {
-            apply_if_unset("--min-report-severity", min_report_severity_str, j["min_report_severity"].get<std::string>());
-            if (app.count("--min-report-severity") == 0) file_has_min_report_sev = true;
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else {
+                apply_if_unset("--min-report-severity", min_report_severity_str, j["min_report_severity"].get<std::string>());
+                if (app.count("--min-report-severity") == 0) file_has_min_report_sev = true;
+            }
         }
+        bool file_present_threshold_manual_explicit_false = false;
+        bool file_has_valid_min_fps = false;
         if (j.contains("present_threshold_manual") && j["present_threshold_manual"].is_boolean()) {
             file_present_threshold_manual = j["present_threshold_manual"].get<bool>();
+            file_present_threshold_manual_explicit_false = !file_present_threshold_manual;
         }
         if (j.contains("min_fps_threshold") && j["min_fps_threshold"].is_number()) {
             double fps = j["min_fps_threshold"].get<double>();
             if (fps > 0.0) {
-                apply_if_unset("--present-threshold-ms", present_threshold_ms, fps_to_present_threshold_ms(fps));
-                if (app.count("--present-threshold-ms") == 0) {
-                    file_present_threshold_manual = true;
-                }
-            }
-        }
-        if (j.contains("pacing_profile") && j["pacing_profile"].is_string()) {
-            std::string pp = j["pacing_profile"].get<std::string>();
-            if (pp == "custom") {
-                if (app.count("--pacing-profile") == 0) {
-                    file_has_pacing_profile = true;
-                    file_pacing_profile_is_custom = true;
+                if (!file_present_threshold_manual_explicit_false) {
+                    file_has_valid_min_fps = true;
+                    apply_if_unset("--present-threshold-ms", present_threshold_ms, fps_to_present_threshold_ms(fps));
+                    if (app.count("--present-threshold-ms") == 0) {
+                        file_present_threshold_manual = true;
+                    }
                 }
             } else {
-                apply_if_unset("--pacing-profile", pacing_profile_str, pp);
-                if (app.count("--pacing-profile") == 0) file_has_pacing_profile = true;
+                err << "[Config] Warning: Ignoring non-positive min_fps_threshold (" << fps << ") in config file.\n";
+            }
+        }
+        if (file_present_threshold_manual && !file_has_valid_min_fps && app.count("--present-threshold-ms") == 0) {
+            err << "[Config] Warning: Config file has present_threshold_manual=true without a valid min_fps_threshold; reverting to automatic refresh-rate detection.\n";
+            file_present_threshold_manual = false;
+        }
+        if (j.contains("pacing_profile") && j["pacing_profile"].is_string()) {
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else if (app.count("--pacing-profile") == 0 && app.count("--high-refresh") == 0) {
+                std::string pp = j["pacing_profile"].get<std::string>();
+                if (pp == "custom") {
+                    file_has_pacing_profile = true;
+                    file_pacing_profile_is_custom = true;
+                } else {
+                    pacing_profile_str = pp;
+                    file_has_pacing_profile = true;
+                }
             }
         }
         if (j.contains("frame_trigger_mode") && j["frame_trigger_mode"].is_string()) {
@@ -388,11 +434,13 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         }
         if (j.contains("detection_preset") && j["detection_preset"].is_string()) {
             std::string dp = j["detection_preset"].get<std::string>();
-            file_preset = detection_preset_from_string(dp);
             has_file_preset = true;
             if (app.count("--preset") == 0) {
                 preset_str = dp;
             }
+        }
+        if (file_preset_fields_suppressed) {
+            err << "[Config] Note: --preset " << preset_str << " overrides config-file pacing fields.\n";
         }
 
         // Process targeting from config file: CLI targeting beats file targeting
@@ -518,7 +566,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     }
 
     // 2. Apply explicit or file-sourced pacing profile
-    if (file_pacing_profile_is_custom && app.count("--pacing-profile") == 0) {
+    if (file_pacing_profile_is_custom && !has_pacing_profile && !has_high_refresh) {
         resolved_profile = PacingProfile::CUSTOM;
     } else if (has_pacing_profile_effective) {
         auto opt = pacing_profile_from_cli_string(pacing_profile_str);
@@ -528,7 +576,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
             return CliParseResult::ERROR_USAGE;
         }
         resolved_profile = *opt;
-        if (has_high_refresh) {
+        if (has_pacing_profile && has_high_refresh) {
             err << "[Config] Note: --pacing-profile took precedence over --high-refresh\n";
         }
     } else if (has_high_refresh) {
@@ -638,13 +686,13 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     }
 
     // Unconditional source-agnostic validation of trigger mode and tier
-    const std::set<std::string> valid_trigger_modes = { "hybrid", "dynamic", "static" };
+    static const std::set<std::string> valid_trigger_modes = { "hybrid", "dynamic", "static" };
     if (valid_trigger_modes.find(trigger_mode_str) == valid_trigger_modes.end()) {
         err << "[STUTTOMETER] Error: Invalid trigger mode '" << trigger_mode_str << "'. Must be 'hybrid', 'dynamic', or 'static'.\n";
         return CliParseResult::ERROR_USAGE;
     }
 
-    const std::set<std::string> valid_tiers = { "minimal", "standard", "full" };
+    static const std::set<std::string> valid_tiers = { "minimal", "standard", "full" };
     if (valid_tiers.find(provider_tier) == valid_tiers.end()) {
         err << "[STUTTOMETER] Error: Invalid provider tier '" << provider_tier << "'. Must be 'minimal', 'standard', or 'full'.\n";
         return CliParseResult::ERROR_USAGE;
@@ -688,7 +736,6 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     out_config.redact_addresses = redact_addresses;
     out_config.verbose = verbose;
     out_config.quiet = quiet;
-    out_config.print_version = print_version;
     out_config.run_self_check = run_self_check;
     out_config.trigger_mode_str = trigger_mode_str;
     out_config.pacing_profile = resolved_profile;
@@ -702,13 +749,13 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     out_config.dump_max_files = dump_max_files;
     out_config.export_csv_path = export_csv_path;
     out_config.preset = resolved_preset;
-    out_config.preset_manual = has_preset;
+    out_config.preset_manual = has_preset || has_file_preset;
     out_config.min_report_severity = resolved_min_report_sev;
-    out_config.min_report_severity_manual = has_min_report_sev;
+    out_config.min_report_severity_manual = has_min_report_sev || file_has_min_report_sev;
     out_config.osd_min_severity = report_severity_from_string(osd_min_severity_str);
-    out_config.osd_min_severity_manual = has_osd_min_sev;
+    out_config.osd_min_severity_manual = has_osd_min_sev || file_has_osd_min_sev;
     out_config.judder_min_alternations = static_cast<uint8_t>(judder_min_alternations);
-    out_config.judder_min_alternations_manual = has_judder_alt;
+    out_config.judder_min_alternations_manual = has_judder_alt || file_has_judder_alt;
     out_config.dwm_min_missed_vblanks = trig_defaults.dwm_min_missed_vblanks;
     out_config.kernel_frame_stall_min_missed_vblanks = trig_defaults.kernel_frame_stall_min_missed_vblanks;
     out_config.target_pid_manual = (app.count("--target-pid") > 0);
@@ -718,6 +765,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     if (dump_effective_config) {
         nlohmann::json eff;
         eff["preset"] = detection_preset_to_string(out_config.preset);
+        eff["preset_manual"] = out_config.preset_manual;
         eff["pacing_profile"] = pacing_profile_to_string(out_config.pacing_profile);
         eff["trigger_mode"] = out_config.trigger_mode_str;
         eff["spike_multiplier"] = out_config.spike_multiplier;
@@ -726,6 +774,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         eff["present_threshold_manual"] = out_config.present_threshold_manual;
         eff["judder_swing_ratio"] = out_config.judder_swing_ratio;
         eff["judder_min_alternations"] = out_config.judder_min_alternations;
+        eff["judder_min_alternations_manual"] = out_config.judder_min_alternations_manual;
         eff["enable_judder"] = out_config.enable_judder;
         eff["enable_transition_salience"] = out_config.enable_transition_salience;
         eff["enable_audio"] = out_config.enable_audio;
@@ -744,7 +793,9 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         eff["provider_tier"] = out_config.provider_tier;
         eff["redact_addresses"] = out_config.redact_addresses;
         eff["min_report_severity"] = report_severity_to_string(out_config.min_report_severity);
+        eff["min_report_severity_manual"] = out_config.min_report_severity_manual;
         eff["osd_min_severity"] = report_severity_to_string(out_config.osd_min_severity);
+        eff["osd_min_severity_manual"] = out_config.osd_min_severity_manual;
         eff["dpc_threshold_us"] = out_config.dpc_threshold_us;
         eff["isr_threshold_us"] = out_config.isr_threshold_us;
         eff["disk_threshold_ms"] = out_config.disk_threshold_ms;

@@ -78,6 +78,7 @@ struct EvidenceItem {
     uint32_t secondary_tid{0};
     uint32_t secondary_pid{0};
     uint32_t pid{0}; // Originating/culprit process ID
+    bool is_initiation{false}; // In-memory only: true for CSwitch initiation records (pid = preemptor, secondary_pid = victim)
 };
 
 struct Diagnosis {
@@ -153,7 +154,7 @@ enum class MetricSeverity : uint8_t { NORMAL = 0, WARNING = 1, DANGER = 2 };
 }
 
 [[nodiscard]] AttributionTag attribution_tag_for_hypothesis(std::string_view hypothesis) noexcept;
-[[nodiscard]] MetricSeverity classify_severity(const TriggerInfo& trigger, double present_threshold_ms = DEFAULT_60HZ_VBLANK_MS) noexcept;
+[[nodiscard]] MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_interval_ms = DEFAULT_60HZ_VBLANK_MS) noexcept;
 
 constexpr std::string_view attribution_to_string(AttributionTag tag) noexcept {
     switch (tag) {

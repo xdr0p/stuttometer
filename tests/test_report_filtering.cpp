@@ -410,6 +410,44 @@ static void test_saturating_double_to_unsigned_conversions() {
     std::cout << "  -> Saturating double-to-unsigned conversions PASSED.\n";
 }
 
+void test_abandoned_ticket_spin_timeout_no_stall() {
+    std::cout << "[TEST] Running test_abandoned_ticket_spin_timeout_no_stall...\n";
+    FilteredEventRing ring;
+
+    // Force cell 0 to an odd (in-flight) sequence from an earlier generation,
+    // so push() for ticket 0 hits MAX_SPINS and marks ticket 0 explicitly abandoned.
+    ring.set_cell_sequence_for_test(0, 1); // odd sequence; wait: writing_seq for w=0 is 1, so start at w=CAPACITY
+    ring.set_write_pos_for_test(FilteredEventRing::CAPACITY);
+    ring.set_read_pos_for_test(FilteredEventRing::CAPACITY);
+    // Slot 0 has odd sequence 1 (< writing_seq for w=256 which is 513) -> push(256) spins and abandons!
+    FilteredEvent ev0{};
+    ev0.qpc_timestamp = 111;
+    ring.push(ev0); // claims w=256, spins on odd seq=1, publishes abandoned_ticket_[0] = 257
+
+    // Next ticket (w=257) lands on slot 1 (even sequence 0) and publishes cleanly.
+    FilteredEvent ev1{};
+    ev1.qpc_timestamp = 222;
+    ring.push(ev1);
+
+    // Even with cur_w - r == 2 (< CAPACITY), pop() must skip abandoned ticket 256 and drain ticket 257!
+    FilteredEvent out{};
+    STUTTO_ASSERT(ring.pop(out));
+    STUTTO_ASSERT(out.qpc_timestamp == 222);
+    STUTTO_ASSERT(ring.dropped_filtered() == 1);
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == FilteredEventRing::CAPACITY + 2);
+
+    // Verify exact-match (ab == r + 1): a stale earlier-generation abandoned marker (257) in slot 0
+    // must NEVER skip a slow in-flight producer for a later generation (r = 2 * CAPACITY = 512).
+    const uint64_t next_gen_r = FilteredEventRing::CAPACITY * 2;
+    ring.set_read_pos_for_test(next_gen_r);
+    ring.set_write_pos_for_test(next_gen_r + 1); // cur_w - r == 1 < CAPACITY
+    // Slot 0 still holds seq=1 (< expected_writing = 1025) and stale abandoned_ticket_[0] == 257 (!= 513).
+    STUTTO_ASSERT(!ring.pop(out));
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == next_gen_r);
+    STUTTO_ASSERT(ring.dropped_filtered() == 1);
+    std::cout << "  -> Abandoned ticket spin-timeout recovery & exact-match guard PASSED.\n";
+}
+
 int main() {
     try {
         test_filtered_event_layout();
@@ -423,6 +461,7 @@ int main() {
         test_diagnostic_toggles();
         test_trigger_engine_judder_filtered_stall_exclusion();
         test_saturating_double_to_unsigned_conversions();
+        test_abandoned_ticket_spin_timeout_no_stall();
         std::cout << "[PASS] All test_report_filtering tests passed successfully!\n";
         return 0;
     } catch (const std::exception& ex) {

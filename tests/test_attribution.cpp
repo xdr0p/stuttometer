@@ -844,6 +844,79 @@ static void test_vram_attribution_flag_filtering() {
     std::cout << "  -> test_vram_attribution_flag_filtering PASSED.\n";
 }
 
+static void test_cswitch_initiation_attribution_names_preemptor() {
+    std::cout << "[TEST] Verifying CSwitch initiation-only attribution names preemptor, not victim...\n";
+    stuttometer::DriverSymbolResolver resolver;
+    stuttometer::CorrelatorThresholds thresh{};
+    stuttometer::CorrelationEngine correlator(resolver, thresh);
+
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    const uint32_t victim_pid = 4242;
+    const uint32_t victim_tid = 4243;
+    const uint32_t preemptor_pid = 8888;
+    const uint32_t preemptor_tid = 8889;
+
+    // Case A: Initiation-only switch-out with known incoming preemptor PID
+    {
+        stuttometer::TriggerInfo trigger{};
+        trigger.source = stuttometer::TriggerSource::MANUAL;
+        trigger.reason = stuttometer::TriggerReason::NONE;
+        trigger.trigger_timestamp_qpc = base_qpc + stuttometer::ms_to_qpc_delta(250.0, qpc_freq);
+        trigger.duration_ms = 40.0;
+        trigger.target_pid = victim_pid;
+        trigger.target_tid = victim_tid;
+
+        std::vector<stuttometer::EtwEventRecord> snapshot;
+        stuttometer::EtwEventRecord cs{};
+        cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+        cs.qpc_timestamp = trigger.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        cs.pid = preemptor_pid;
+        cs.tid = preemptor_tid;
+        cs.payload.cswitch.prev_pid = victim_pid;
+        cs.payload.cswitch.prev_tid = victim_tid;
+        cs.flags = 0; // involuntary switch-out
+        snapshot.push_back(cs);
+
+        stuttometer::ProviderContext p_ctx{};
+        auto report = correlator.correlate(snapshot, trigger, qpc_freq, p_ctx);
+        report.target_process = "GameVictim.exe";
+
+        STUTTO_ASSERT(!report.diagnoses.empty());
+        STUTTO_ASSERT(report.diagnoses[0].hypothesis == "context_switch_interference");
+        STUTTO_ASSERT(!report.diagnoses[0].evidence.empty());
+        STUTTO_ASSERT(report.diagnoses[0].evidence[0].is_initiation == true);
+
+        auto attr = stuttometer::compute_attribution(report, 0);
+        STUTTO_ASSERT(attr.tag == stuttometer::AttributionTag::EXTERNAL_CONTENTION);
+        STUTTO_ASSERT(attr.pid == preemptor_pid);
+        STUTTO_ASSERT(attr.pid != victim_pid);
+    }
+
+    // Case B: Initiation-only switch-out with unresolved incoming PID (0) -> must fall back to Unknown, not victim
+    {
+        stuttometer::DiagnosticReport rep{};
+        rep.target_process = "GameVictim.exe";
+        rep.trigger.target_pid = victim_pid;
+        stuttometer::Diagnosis diag{};
+        diag.hypothesis = "context_switch_interference";
+        diag.confidence = 0.55;
+        stuttometer::EvidenceItem ev{};
+        ev.event_type = "CSWITCH";
+        ev.pid = 0;
+        ev.secondary_pid = victim_pid;
+        ev.is_initiation = true;
+        diag.evidence.push_back(ev);
+        rep.diagnoses.push_back(diag);
+
+        auto attr = stuttometer::compute_attribution(rep, 0);
+        STUTTO_ASSERT(attr.pid == 0);
+        STUTTO_ASSERT(attr.process.find("Unknown") != std::string::npos);
+    }
+
+    std::cout << "  -> test_cswitch_initiation_attribution_names_preemptor PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Attribution Unit Tests ===\n";
     try {
@@ -854,6 +927,7 @@ int main() {
         test_compute_attribution_pid_override();
         test_classify_severity();
         test_vram_attribution_flag_filtering();
+        test_cswitch_initiation_attribution_names_preemptor();
         std::cout << ">>> All Attribution tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

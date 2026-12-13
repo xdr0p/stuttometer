@@ -2611,7 +2611,28 @@ int main() {
         test_variable_framerate_baseline_adaptation_with_hysteresis();
         test_non_finite_and_extreme_durations();
 
-        std::cout << "\n>>> ALL 45 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
+        // Regression (Phase 1.2): DYNAMIC_ONLY must not emit STATIC_THRESHOLD when pacing_table_ is full
+        {
+            std::cout << "[TEST] Verifying DYNAMIC_ONLY suppresses static fallback when pacing_table_ is saturated...\n";
+            stuttometer::TriggerConfig cfg{};
+            cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::DYNAMIC_ONLY;
+            cfg.present_threshold_ms = 16.67;
+            cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+            const uint64_t qpc_freq = 10000000ULL;
+            stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+            // Saturate all 256 slots of pacing_table_ with distinct stream keys (short clean frames)
+            const uint64_t base_qpc = 100000000ULL;
+            for (uint64_t s = 1; s <= 300; ++s) {
+                (void)engine.on_dxgi_present(1000 + static_cast<uint32_t>(s), 1, 8.0, base_qpc + s * 1000, s, 0);
+            }
+            // Overflow stream with 80ms frame (> static threshold) must NOT trigger STATIC_THRESHOLD in DYNAMIC_ONLY
+            const bool fired = engine.on_dxgi_present(9999, 1, 80.0, base_qpc + 400000, 99999ULL, 0);
+            STUTTO_ASSERT(!fired);
+            std::cout << "  -> DYNAMIC_ONLY saturated-table suppression PASSED.\n";
+        }
+
+        std::cout << "\n>>> ALL 46 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "\n[TEST FAILED] Exception: " << e.what() << "\n";

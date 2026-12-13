@@ -41,8 +41,7 @@ namespace eviction_age_ms {
     inline constexpr double PRESENT_TABLE          = 5000.0;
     inline constexpr double DISK_TABLE             = 3000.0;
     inline constexpr double SCAN_TABLE             = 12000.0;
-    inline constexpr double THREAD_TABLE           = 5000.0;
-    inline constexpr double TID_PID_TABLE          = 15000.0;
+    // Note: in_flight_threads_ and tid_to_pid_ use 8-way LRU SetAssociativeCache replacement (no time-based aging).
     inline constexpr double PRESENT_AND_FLIP_TABLE = 30000.0;
     inline constexpr double PSO_TABLE              = 12000.0;
     inline constexpr double WS_TRIM_TABLE          = 12000.0;

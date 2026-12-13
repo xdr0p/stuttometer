@@ -71,10 +71,10 @@ private:
     const size_t capacity_;
     const size_t mask_;
     std::unique_ptr<Slot[]> slots_;
+    uint64_t qpc_freq_{0};
     alignas(64) std::atomic<uint64_t> head_{0};
     alignas(64) std::atomic<uint64_t> dropped_events_{0};
-    uint64_t qpc_freq_{0};
-    mutable std::atomic<uint64_t> last_snapshot_dropped_{0};
+    alignas(64) mutable std::atomic<uint64_t> last_snapshot_dropped_{0};
     mutable std::atomic<size_t> last_snapshot_scanned_count_{0};
 };
 

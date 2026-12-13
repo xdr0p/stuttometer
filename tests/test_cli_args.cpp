@@ -1263,7 +1263,99 @@ static void test_config_file_support() {
         STUTTO_ASSERT(cfg2.enable_transition_salience == false);
     }
 
-    std::cout << "  -> All 14 configuration file support cases passed.\n";
+    std::cout << "  -> All 15 configuration file support cases passed.\n";
+}
+
+static void test_cli_config_precedence_and_manual_regressions() {
+    std::cout << "[TEST] Testing CLI > config precedence, present_threshold_manual, and judder_min_alternations bounds...\n";
+    using namespace stuttometer;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_cli_reg";
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1. CLI --high-refresh must beat config-file pacing_profile (both named and "custom")
+    {
+        const auto f = tmp_dir / "hr_vs_file.json";
+        std::ofstream(f) << R"({"pacing_profile": "conservative"})";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str(), "--high-refresh" };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(4, argv, cfg, out, err) == CliParseResult::OK);
+        STUTTO_ASSERT(cfg.pacing_profile == PacingProfile::HIGH_REFRESH);
+        STUTTO_ASSERT(err.str().find("--pacing-profile took precedence over --high-refresh") == std::string::npos);
+    }
+    {
+        const auto f = tmp_dir / "hr_vs_custom.json";
+        std::ofstream(f) << R"({"pacing_profile": "custom"})";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str(), "--high-refresh" };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(4, argv, cfg, out, err) == CliParseResult::OK);
+        STUTTO_ASSERT(cfg.pacing_profile == PacingProfile::HIGH_REFRESH);
+    }
+
+    // 2. CLI --preset competitive beats config-file Balanced pacing fields
+    {
+        const auto f = tmp_dir / "preset_vs_file.json";
+        std::ofstream(f) << R"({
+            "detection_preset": "balanced",
+            "pacing_profile": "conservative",
+            "spike_multiplier": 3.5,
+            "min_spike_delta_ms": 6.0,
+            "judder_min_alternations": 9
+        })";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str(), "--preset", "competitive" };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(5, argv, cfg, out, err) == CliParseResult::OK);
+        STUTTO_ASSERT(cfg.preset == DetectionPreset::COMPETITIVE);
+        STUTTO_ASSERT(cfg.pacing_profile == PacingProfile::AUTO_ADAPTIVE);
+        STUTTO_ASSERT(cfg.judder_min_alternations == 3);
+        STUTTO_ASSERT(err.str().find("overrides config-file pacing fields") != std::string::npos);
+    }
+
+    // 3. present_threshold_manual: false + numeric min_fps_threshold stays false
+    {
+        const auto f = tmp_dir / "manual_false_with_fps.json";
+        std::ofstream(f) << R"({"present_threshold_manual": false, "min_fps_threshold": 60.0})";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str() };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(3, argv, cfg, out, err) == CliParseResult::OK);
+        STUTTO_ASSERT(cfg.present_threshold_manual == false);
+    }
+
+    // 4. present_threshold_manual: true + null min_fps_threshold resets to false with warning
+    {
+        const auto f = tmp_dir / "manual_true_null_fps.json";
+        std::ofstream(f) << R"({"present_threshold_manual": true, "min_fps_threshold": null})";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str() };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(3, argv, cfg, out, err) == CliParseResult::OK);
+        STUTTO_ASSERT(cfg.present_threshold_manual == false);
+        STUTTO_ASSERT(err.str().find("present_threshold_manual=true without a valid min_fps_threshold") != std::string::npos);
+    }
+
+    // 5. Negative judder_min_alternations in JSON is rejected cleanly (no uint32_t wrap)
+    {
+        const auto f = tmp_dir / "neg_judder_alt.json";
+        std::ofstream(f) << R"({"judder_min_alternations": -1})";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str() };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(3, argv, cfg, out, err) == CliParseResult::ERROR_USAGE);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> CLI config precedence & manual-flag regressions PASSED.\n";
 }
 
 static void test_cli_balanced_defaults_and_custom_preset_seeding() {
@@ -1304,6 +1396,7 @@ int main() {
         test_min_report_severity_flag();
         test_presets_and_cli_flags();
         test_config_file_support();
+        test_cli_config_precedence_and_manual_regressions();
         test_process_watcher_lifecycle();
         test_process_watcher_parity();
         test_process_watcher_cadence();

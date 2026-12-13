@@ -68,6 +68,14 @@ public:
             if ((seq_val % 2) != 0) {
                 // Previous writer still in-flight on this cell.
                 if (++spins > MAX_SPINS) {
+                    // Mark ticket w explicitly abandoned (encoded as w + 1; 0 = none) via monotonic-max CAS
+                    // so a delayed older abandoner cannot regress a newer generation and pop() won't stall.
+                    auto& ab_slot = abandoned_ticket_[w & MASK];
+                    const uint64_t ab_val = w + 1;
+                    uint64_t prev = ab_slot.load(std::memory_order_acquire);
+                    while (prev < ab_val &&
+                           !ab_slot.compare_exchange_weak(prev, ab_val, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    }
                     return;
                 }
                 cpu_pause();
@@ -119,6 +127,13 @@ public:
                         const uint64_t safe_r = cur_w - CAPACITY + 1;
                         dropped_filtered_.fetch_add(safe_r - r, std::memory_order_relaxed);
                         read_pos_.store(safe_r, std::memory_order_release);
+                        continue;
+                    }
+                    // Exact-match abandoned ticket check (encoded as ticket + 1):
+                    // only advance past r if its own producer explicitly abandoned it on spin-timeout.
+                    if (abandoned_ticket_[r & MASK].load(std::memory_order_acquire) == (r + 1)) {
+                        dropped_filtered_.fetch_add(1, std::memory_order_relaxed);
+                        read_pos_.store(r + 1, std::memory_order_release);
                         continue;
                     }
                     return false;
@@ -191,6 +206,7 @@ private:
     static_assert(sizeof(Cell) == 64, "Cell must be exactly one cache line");
 
     std::unique_ptr<Cell[]> ring_ = std::make_unique<Cell[]>(CAPACITY);
+    std::unique_ptr<std::atomic<uint64_t>[]> abandoned_ticket_ = std::make_unique<std::atomic<uint64_t>[]>(CAPACITY);
     alignas(64) std::atomic<uint64_t> write_pos_{0};
     alignas(64) std::atomic<uint64_t> read_pos_{0};
     alignas(64) std::atomic<uint64_t> dropped_filtered_{0};
