@@ -5,9 +5,14 @@
 #include "stuttometer/json_reporter.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/session_benchmark.hpp"
+#include "stuttometer/ndjson_writer.hpp"
 #include <stuttometer/internal/dxgkrnl_layout.hpp>
 #include "stuttometer/internal/transition_thresholds.hpp"
+#include <nlohmann/json.hpp>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <string>
 #include <unordered_set>
 
 static void test_make_flip_key_distribution() {
@@ -1911,6 +1916,81 @@ static void test_dwm_glitch_non_finite_duration_rejected() {
     std::cout << "  -> on_dwm_glitch non-finite duration guard (C2-12) PASSED.\n";
 }
 
+static void test_dxgkrnl_task68_ndjson_only_no_retention() {
+    std::cout << "[TEST] Validating DxgKrnl Task 68 (Event 106) is NDJSON-only with zero FlightRecorder/flip-table retention...\n";
+
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / "stutto_test_task68_ndjson_only.ndjson";
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    stuttometer::FlightRecorder recorder(1024);
+    stuttometer::TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 4321;
+    stuttometer::TriggerEngine engine(trig_cfg, 10000000);
+
+    stuttometer::EtwSessionConfig cfg{};
+    cfg.enable_dxgkrnl = true;
+
+    stuttometer::EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    auto writer = stuttometer::NdjsonWriter::create_for_file(tmp_path, 10 * 1024 * 1024, 1, 1024);
+    STUTTO_ASSERT(writer != nullptr);
+    mgr.set_ndjson_writer(writer.get());
+
+    const uint32_t present_ids[2] = { 0x12345678U, 0x12345679U };
+    for (int i = 0; i < 2; ++i) {
+        uint32_t pid_payload = present_ids[i];
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = stuttometer::DXGKRNL_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = 68;
+        ev.EventHeader.EventDescriptor.Id = 106;
+        ev.EventHeader.EventDescriptor.Opcode = 2; // Present_Stop
+        ev.EventHeader.ProcessId = 4321;
+        ev.EventHeader.ThreadId = 8765;
+        ev.EventHeader.TimeStamp.QuadPart = 10000000LL + i * 50000LL;
+        ev.UserData = &pid_payload;
+        ev.UserDataLength = sizeof(pid_payload);
+        stuttometer::EtwSessionManager::on_event_record(&ev);
+    }
+
+    mgr.set_ndjson_writer(nullptr);
+    writer->stop();
+    writer.reset();
+
+    // 1. Zero FlightRecorder retention
+    uint64_t drops = 0;
+    auto snap = recorder.snapshot(0, UINT64_MAX, &drops);
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(snap.empty());
+
+    // 2. Zero last_flip_table_ eviction/failure pressure
+    STUTTO_ASSERT(mgr.unpaired_evictions() == 0);
+    STUTTO_ASSERT(mgr.insertion_failures() == 0);
+
+    // 3. NDJSON stream fidelity preserved (cat: DXGKRNL_PRESENT, dur_us: 0)
+    std::ifstream ifs(tmp_path);
+    STUTTO_ASSERT(ifs.is_open());
+    int matched = 0;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty()) continue;
+        auto j = nlohmann::json::parse(line);
+        if (j.value("cat", "") == "DXGKRNL_PRESENT") {
+            STUTTO_ASSERT(j.value("dur_us", 999999) == 0);
+            STUTTO_ASSERT(j.value("pid", 0U) == 4321U);
+            ++matched;
+        }
+    }
+    STUTTO_ASSERT(matched == 2);
+
+    ifs.close();
+    std::filesystem::remove(tmp_path, ec);
+    std::cout << "  -> DxgKrnl Task 68 NDJSON-only / zero retention PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Kernel Present & GPU Tracking Tests ===\n";
     try {
@@ -1941,6 +2021,7 @@ int main() {
         test_dwm_glitch_symmetric_suppression_before_vblank_floor();
         test_monitor_all_per_pid_dxgi_isolation_and_eviction();
         test_dwm_glitch_non_finite_duration_rejected();
+        test_dxgkrnl_task68_ndjson_only_no_retention();
         std::cout << ">>> All Kernel Present & GPU Tracking tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

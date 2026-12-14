@@ -122,11 +122,12 @@ void FlightRecorder::snapshot(
     size_t global_retries = 0;
 
     // Cushion constraints.
-    // Residual limitation: under --tier full CSwitch storms, a 1 s passive kernel batch can still
-    // exceed MAX_OUT_OF_WINDOW_SLOTS (2048) consecutive out-of-window slots and terminate the
-    // backward scan early. Keeping MAX_OUT_OF_WINDOW_SLOTS at 2048 bounds worst-case scan latency.
+    // Scale the fallback out-of-window cushion with ring capacity (16,384 at default 262,144
+    // slots; 2,048 floor for small buffers) so flushed 1 s kernel batches do not truncate
+    // the backward scan before reaching older in-window user records, while keeping worst-case
+    // scan latency strictly bounded off the hot path under --tier full CSwitch storms.
     constexpr size_t MIN_OUT_OF_WINDOW_SLOTS = 64;
-    constexpr size_t MAX_OUT_OF_WINDOW_SLOTS = 2048;
+    const size_t max_out_of_window_slots = std::max<size_t>(2048, capacity_ / 16);
 
     // Cross-session skew threshold: 1500.0 ms (1.5 * ETW_FLUSH_TIMER_SEC).
     // The user session actively flushes every 100 ms, whereas the kernel session batches passively
@@ -233,7 +234,7 @@ void FlightRecorder::snapshot(
                         break;
                     }
                 }
-                if (out_of_window_count >= MAX_OUT_OF_WINDOW_SLOTS) {
+                if (out_of_window_count >= max_out_of_window_slots) {
                     seq = start_seq; // Terminate outer loop
                     break;
                 }

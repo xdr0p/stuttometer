@@ -764,6 +764,52 @@ static void test_driver_symbol_resolver_span_cap_and_overflow() {
     std::cout << "  -> DriverSymbolResolver 128MB span cap & overflow guard (C4-9) PASSED.\n";
 }
 
+static void test_flight_recorder_capacity_scaled_cushion() {
+    std::cout << "[TEST] Running FlightRecorder capacity-scaled cushion test (capacity=65536 -> cap=4096)...\n";
+
+    // 1. In-window record preceded in backward scan by 3000 older-than-window records
+    //    (exceeds legacy 2048 cap, within scaled 65536/16 = 4096 cap) must be recovered.
+    {
+        stuttometer::FlightRecorder recorder(65536, 0);
+        stuttometer::EtwEventRecord in_win{};
+        in_win.qpc_timestamp = 2500;
+        in_win.pid = 7777;
+        recorder.push(in_win);
+
+        for (uint64_t i = 0; i < 3000; ++i) {
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = 1000; // Outside [2000, 3000], delta 1000 ticks << max_skew_qpc
+            recorder.push(rec);
+        }
+
+        std::vector<stuttometer::EtwEventRecord> buffer;
+        uint64_t drops = 0;
+        recorder.snapshot(2000, 3000, buffer, &drops);
+        STUTTO_ASSERT(drops == 0);
+        STUTTO_ASSERT(buffer.size() == 1);
+        STUTTO_ASSERT(buffer[0].pid == 7777);
+    }
+
+    // 2. Hard cap still terminates scan at capacity / 16 == 4096 when no in-window records exist.
+    {
+        stuttometer::FlightRecorder recorder(65536, 0);
+        for (uint64_t i = 0; i < 5000; ++i) {
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = 1000;
+            recorder.push(rec);
+        }
+
+        std::vector<stuttometer::EtwEventRecord> buffer;
+        uint64_t drops = 0;
+        recorder.snapshot(2000, 3000, buffer, &drops);
+        STUTTO_ASSERT(drops == 0);
+        STUTTO_ASSERT(buffer.empty());
+        STUTTO_ASSERT(recorder.last_snapshot_scanned_count_for_test() == 4096);
+    }
+
+    std::cout << "  -> Capacity-scaled cushion (4096 at 65536 slots) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Flight Recorder & Concurrency Tests ===\n";
     try {
@@ -785,6 +831,7 @@ int main() {
         test_multithreaded_flight_recorder();
         test_driver_symbol_resolver_thread_safety();
         test_driver_symbol_resolver_span_cap_and_overflow();
+        test_flight_recorder_capacity_scaled_cushion();
         std::cout << ">>> All Flight Recorder tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

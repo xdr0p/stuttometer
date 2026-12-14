@@ -196,27 +196,39 @@ uint32_t ProcessWatcher::find_target_pid_snapshot() const noexcept {
 void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
     const std::string_view name_view{target_process_};
 
-    // Subtlety note: If ETW wins the attach race (on_process_launched -> try_attach_pid),
-    // TriggerEngine state is already attached. On the next watcher poll (up to 250ms later),
-    // idempotent try_attach(found_pid) returns true, allowing the watcher to record attached_pid_,
-    // fire on_attach_success, and notify the GUI within the 250ms window.
+    // Invariant: All engine/local PID divergences—including ETW-won attach/detach races
+    // (100ms user-session flush beating the watcher poll)—are routed through the same
+    // idempotent try_attach / try_detach callbacks. This guarantees GUI side effects
+    // (WM_STUTTO_TARGET_ATTACHED/DETACHED, benchmark retarget/freeze, auto-stop)
+    // execute exactly once regardless of which subsystem observed the transition first.
     // Edge case note: If a target launches and terminates within a single 250ms watcher interval,
     // ETW handles both transitions in the engine, but the GUI never sees the transient process.
     while (!stop_flag_.load(std::memory_order_relaxed)) {
         poll_count_for_test_.fetch_add(1, std::memory_order_relaxed);
 
         // Reconcile local attached_pid_ against TriggerEngine's live active PID on every poll,
-        // preserving ETW-won attach/detach/fast-restart notifications.
+        // routing ETW-won transitions through the idempotent transition callbacks.
         if (callbacks.get_active_pid) {
             const uint32_t engine_pid = callbacks.get_active_pid(callbacks.user_data);
             const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
             if (engine_pid != current_attached) {
-                attached_pid_.store(engine_pid, std::memory_order_release);
-                if (current_attached != 0 && callbacks.on_detach_success) {
-                    callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                bool detached_ok = (current_attached == 0);
+                if (current_attached != 0) {
+                    detached_ok = callbacks.try_detach &&
+                                  callbacks.try_detach(current_attached, callbacks.user_data);
+                    if (detached_ok && callbacks.on_detach_success) {
+                        callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                    }
                 }
-                if (engine_pid != 0 && callbacks.on_attach_success) {
-                    callbacks.on_attach_success(engine_pid, name_view, callbacks.user_data);
+                if (engine_pid != 0) {
+                    if (callbacks.try_attach && callbacks.try_attach(engine_pid, callbacks.user_data)) {
+                        attached_pid_.store(engine_pid, std::memory_order_release);
+                        if (callbacks.on_attach_success) {
+                            callbacks.on_attach_success(engine_pid, name_view, callbacks.user_data);
+                        }
+                    }
+                } else if (detached_ok) {
+                    attached_pid_.store(0, std::memory_order_release);
                 }
             }
         }
@@ -235,19 +247,9 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
                         }
-                    } else if (callbacks.get_active_pid) {
-                        // ETW may have already detached or switched PID concurrently; reconcile without stalling.
-                        const uint32_t live_pid = callbacks.get_active_pid(callbacks.user_data);
-                        if (live_pid != current_attached) {
-                            attached_pid_.store(live_pid, std::memory_order_release);
-                            if (callbacks.on_detach_success) {
-                                callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
-                            }
-                            if (live_pid != 0 && callbacks.on_attach_success) {
-                                callbacks.on_attach_success(live_pid, name_view, callbacks.user_data);
-                            }
-                        }
                     }
+                    // If try_detach failed (e.g., ETW switched PID concurrently), leave attached_pid_
+                    // unchanged so the next poll's reconciliation resolves it with full GUI callbacks.
                 }
 
                 // Case 2a: Initial attach or re-attach after restart
@@ -268,15 +270,9 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
                         }
-                    } else if (callbacks.get_active_pid) {
-                        const uint32_t live_pid = callbacks.get_active_pid(callbacks.user_data);
-                        if (live_pid == 0) {
-                            attached_pid_.store(0, std::memory_order_release);
-                            if (callbacks.on_detach_success) {
-                                callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
-                            }
-                        }
                     }
+                    // If try_detach failed, leave attached_pid_ unchanged so the next poll's
+                    // reconciliation resolves it through the standard transition callbacks.
                 }
                 // Case 3b: Steady state waiting (found_pid == 0 and attached_pid_ == 0) -> no-op
             }

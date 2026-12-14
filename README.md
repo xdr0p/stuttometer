@@ -103,9 +103,9 @@ Stuttometer is engineered for continuous background monitoring during active gam
 | **Session Benchmark Pacing Buffer** | 16 MiB | 262,144 slots × 64 bytes (`FrameSlot` cache-line aligned seqlocks; 16,777,216 bytes) |
 | **In-Flight Tracking Tables** | ~4 MB | 8 pre-allocated lock-free open-addressing hash tables + 2 single-threaded 8-way LRU set-associative caches |
 | **ETW Consumer Buffers & Win32 GUI** | ~8–10 MB | Kernel-mapped consumer pages (capped at 8 MB per session: 128 KB × 64 buffers, not all committed up front), GDI objects, and control state |
-| **Total Baseline Active Working Set** | **~48–50 MB** | Pre-allocated hot-path baseline; active GUI sessions dynamically retain up to 500 `DiagnosticReport` entries and 8 raw event windows as triggers accumulate |
+| **Total Baseline Active Working Set** | **~48–50 MB** | Pre-allocated hot-path baseline; active GUI sessions dynamically retain up to 500 `DiagnosticReport` entries and up to 8 raw event windows (capped at 16 MiB total) as triggers accumulate |
 
-Buffer capacity can be adjusted with `--buffer-slots` (65,536 to 1,048,576).
+Buffer capacity can be adjusted with `--buffer-slots` (65,536 to 1,048,576). Task 68 (`DXGKRNL_PRESENT`) is streamed NDJSON-only (`dur_us: 0`; report counter reads `0` by design) to preserve ring-buffer retention for `DXGI` and correlation events.
 
 </details>
 

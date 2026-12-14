@@ -21,6 +21,8 @@ This document defines standing invariants and operational constraints for automa
 
 - **Hot paths must never allocate.** `classify_severity`, `evaluate_frame_pacing`, `record_filtered_event`, and `FilteredEventRing::push` run directly on ETW callback producer threads. They must perform zero heap allocations, zero blocking synchronization, and no Win32 calls.
 - **`classify_severity` is strictly allocation-free and lock-free.** It evaluates candidates on the ETW producer thread and must never take locks or allocate memory.
+- **Task 68 (`DXGKRNL_PRESENT` / Event 106) is NDJSON-only.** `handle_dxgkrnl_present_event` must never push to `FlightRecorder` or insert into `last_flip_table_` without an explicit ring-budget design.
+- **`ProcessWatcher` reconciliation must route through idempotent `try_attach`/`try_detach`.** Log-only divergence pathways that bypass GUI attach/detach notifications are forbidden.
 - **`FilteredEventRing` is MPSC lock-free.**
   - Producers claim a monotonic write ticket via `write_pos_.fetch_add(1, std::memory_order_relaxed)`.
   - Stale generations are rejected using the writer-relative check (`cur_w > w && (cur_w - w) >= CAPACITY`).
@@ -34,6 +36,7 @@ This document defines standing invariants and operational constraints for automa
 - **`judder_max_swing_q100` represents ratio × 100.** 50% swing is encoded as `50`, 60% swing is `60` (integer percentage), not 5000 or basis points.
 - **Judder episodes anchor on the last alternation timestamp.** Cadence judder collapses into episodes with end-emission. The correlator window anchors at `trigger_timestamp_qpc` (= `last_alt_qpc`), ensuring the pre-window captures the episode and its cause rather than post-episode clean frames.
 - **Cadence state bridging:** `reset_cadence_state(RollingFrameStats& stats)` preserves `last_delta_us` while an episode is active (`judder_episode_active == 1`), bridging across relative spikes and threshold checks.
+- **Truthful timeline anchors:** `is_trigger_frame` requires a tolerance-matched trigger record (`found_anchor`); fabricated anchors on closest-preceding fallbacks or post-only timelines are forbidden.
 
 ---
 

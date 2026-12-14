@@ -439,11 +439,25 @@ static void handle_new_report(
     rec.raw_window = std::move(raw_window);
     g_stutters.push_back(std::move(rec));
 
-    // Retain raw event windows for the last 8 reports only (~2 MB worst case)
+    // Retain raw event windows for up to 8 newest reports and at most 16 MiB total
+    // so full-tier event storms cannot bloat GUI working set; cleared windows export
+    // as raw_coverage: "none".
     constexpr size_t MAX_RETAINED_RAW_WINDOWS = 8;
-    if (g_stutters.size() > MAX_RETAINED_RAW_WINDOWS) {
-        auto& old_rec = g_stutters[g_stutters.size() - MAX_RETAINED_RAW_WINDOWS - 1];
-        std::vector<EtwEventRecord>().swap(old_rec.raw_window);
+    constexpr size_t MAX_RETAINED_RAW_BYTES = 16ULL * 1024ULL * 1024ULL;
+    size_t retained_windows = 0;
+    size_t retained_bytes = 0;
+    for (auto it = g_stutters.rbegin(); it != g_stutters.rend(); ++it) {
+        if (it->raw_window.empty()) {
+            continue;
+        }
+        const size_t win_bytes = it->raw_window.size() * sizeof(EtwEventRecord);
+        if (retained_windows < MAX_RETAINED_RAW_WINDOWS &&
+            retained_bytes + win_bytes <= MAX_RETAINED_RAW_BYTES) {
+            ++retained_windows;
+            retained_bytes += win_bytes;
+        } else {
+            std::vector<EtwEventRecord>().swap(it->raw_window);
+        }
     }
 
     constexpr size_t MAX_STUTTER_HISTORY = 500;

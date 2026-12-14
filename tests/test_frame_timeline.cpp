@@ -309,6 +309,81 @@ static void test_high_refresh_timeline_tagging() {
     std::cout << "  -> High-refresh is_pacing_stall timeline tagging PASSED.\n";
 }
 
+static void test_anchor_lost_and_preceding_fallback_no_fabricated_trigger() {
+    std::cout << "[TEST] Validating anchor_lost & found_prec do not fabricate is_trigger_frame...\n";
+    const uint64_t qpc_freq = 10000000ULL; // 10 MHz (10,000 ticks/ms)
+    const uint64_t trig_qpc = 500000000ULL;
+    const uint32_t pid = 7777;
+
+    stuttometer::DriverSymbolResolver resolver;
+    stuttometer::CorrelationEngine correlator(resolver);
+
+    stuttometer::TriggerInfo trigger{};
+    trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+    trigger.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+    trigger.trigger_timestamp_qpc = trig_qpc;
+    trigger.duration_ms = 20.0;
+    trigger.baseline_avg_ms = 5.0;
+    trigger.spike_ratio = 4.0;
+    trigger.target_pid = pid;
+
+    stuttometer::CorrelateOptions opts{};
+    opts.present_threshold_ms = 5.0;
+    opts.hardware_vblank_ms = 5.0;
+
+    // Subcase A: anchor_lost — all surviving frames are strictly post-trigger (+65 ms .. +110 ms)
+    {
+        std::vector<stuttometer::EtwEventRecord> snap;
+        for (int i = 0; i < 10; ++i) {
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = trig_qpc + static_cast<uint64_t>(65 + i * 5) * 10000ULL;
+            rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+            rec.pid = pid;
+            rec.duration_us = 5000;
+            snap.push_back(rec);
+        }
+
+        auto report = correlator.correlate(snap, trigger, qpc_freq, opts);
+        STUTTO_ASSERT(report.frame_timeline.size() == 10);
+        for (size_t i = 0; i < report.frame_timeline.size(); ++i) {
+            STUTTO_ASSERT(!report.frame_timeline[i].is_trigger_frame);
+            STUTTO_ASSERT(report.frame_timeline[i].relative_index == static_cast<int32_t>(i) + 1);
+            STUTTO_ASSERT(report.frame_timeline[i].offset_from_trigger_ms > 0.0);
+        }
+        STUTTO_ASSERT(report.event_context.post_frame_samples == 10);
+    }
+
+    // Subcase B: found_prec only — preceding frames exist, but none within 1 ms of trig_qpc
+    {
+        const int offsets_ms[5] = { -30, -20, -10, 20, 30 };
+        std::vector<stuttometer::EtwEventRecord> snap;
+        for (int off : offsets_ms) {
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = (off >= 0)
+                ? (trig_qpc + static_cast<uint64_t>(off) * 10000ULL)
+                : (trig_qpc - static_cast<uint64_t>(-off) * 10000ULL);
+            rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+            rec.pid = pid;
+            rec.duration_us = 5000;
+            snap.push_back(rec);
+        }
+
+        auto report = correlator.correlate(snap, trigger, qpc_freq, opts);
+        STUTTO_ASSERT(report.frame_timeline.size() == 5);
+        for (const auto& pt : report.frame_timeline) {
+            STUTTO_ASSERT(!pt.is_trigger_frame);
+        }
+        // Closest preceding (-10 ms, index 2) anchors relative_index == 0 without being flagged
+        STUTTO_ASSERT(report.frame_timeline[0].relative_index == -2);
+        STUTTO_ASSERT(report.frame_timeline[1].relative_index == -1);
+        STUTTO_ASSERT(report.frame_timeline[2].relative_index == 0);
+        STUTTO_ASSERT(report.frame_timeline[3].relative_index == 1);
+        STUTTO_ASSERT(report.frame_timeline[4].relative_index == 2);
+    }
+
+    std::cout << "  -> Truthful anchor_lost & found_prec timeline flagging PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Frame Timeline Unit Tests ===\n";
     try {
@@ -318,6 +393,7 @@ int main() {
         test_asymmetric_expand_post();
         test_non_frame_trigger();
         test_high_refresh_timeline_tagging();
+        test_anchor_lost_and_preceding_fallback_no_fabricated_trigger();
         std::cout << ">>> All Frame Timeline tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

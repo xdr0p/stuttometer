@@ -1399,10 +1399,10 @@ DiagnosticReport CorrelationEngine::correlate(
                 }
             }
 
+            bool found_prec = false;
             if (!found_anchor) {
                 // Fallback: pick closest preceding record
                 size_t best_prec = 0;
-                bool found_prec = false;
                 for (size_t i = 0; i < present_stops.size(); ++i) {
                     if (present_stops[i].qpc_timestamp <= trigger.trigger_timestamp_qpc) {
                         best_prec = i;
@@ -1411,6 +1411,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 }
                 anchor_idx = found_prec ? best_prec : 0;
             }
+            const bool anchor_lost = (!found_anchor && !found_prec);
 
             // Balanced 512/512 capping around anchor frame with asymmetric expansion
             const size_t total_avail = present_stops.size();
@@ -1452,13 +1453,15 @@ DiagnosticReport CorrelationEngine::correlate(
                 const auto& rec = present_stops[i];
                 FrameTimelinePoint pt;
                 pt.frame_index = static_cast<uint32_t>(i - start_idx);
-                pt.relative_index = static_cast<int32_t>(i) - static_cast<int32_t>(anchor_idx);
+                pt.relative_index = anchor_lost
+                    ? (static_cast<int32_t>(i - start_idx) + 1)
+                    : (static_cast<int32_t>(i) - static_cast<int32_t>(anchor_idx));
                 pt.qpc_timestamp = rec.qpc_timestamp;
                 pt.duration_ms = rec.duration_us / 1000.0;
                 pt.offset_from_trigger_ms = (rec.qpc_timestamp >= trigger.trigger_timestamp_qpc)
                     ? qpc_delta_to_ms(rec.qpc_timestamp - trigger.trigger_timestamp_qpc, qpc_freq)
                     : -qpc_delta_to_ms(trigger.trigger_timestamp_qpc - rec.qpc_timestamp, qpc_freq);
-                pt.is_trigger_frame = (i == anchor_idx);
+                pt.is_trigger_frame = found_anchor && (i == anchor_idx);
                 pt.is_pacing_stall = has_baseline && (pt.duration_ms >= baseline_thresh_ms);
                 pt.is_relative_spike = (pt.duration_ms >= display_thresh_ms);
                 report.frame_timeline.push_back(pt);

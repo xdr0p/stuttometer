@@ -1395,7 +1395,7 @@ static void test_process_watcher_reconciliation_and_fast_switch() {
         STUTTO_ASSERT(w.get_poll_count_for_test() >= target_polls);
     };
 
-    // Subtest 1: Top-of-loop reconciliation (11111 -> 22222 -> 0) with is_waiting=true & try_detach=nullptr
+    // Subtest 1: Top-of-loop reconciliation (11111 -> 22222 -> 0) routed through idempotent try_attach/try_detach
     {
         struct MockState {
             std::atomic<uint32_t> active_pid{11111};
@@ -1409,7 +1409,13 @@ static void test_process_watcher_reconciliation_and_fast_switch() {
         cb.get_active_pid = [](void* ud) -> uint32_t {
             return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire);
         };
-        cb.try_detach = nullptr; // isolate top-of-loop reconciliation from Case 3a
+        cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire) == pid;
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            // Return true only when engine already transitioned away from pid (ETW-won detach/switch)
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire) != pid;
+        };
         cb.on_attach_success = [](uint32_t pid, std::string_view, void* ud) {
             auto* m = static_cast<MockState*>(ud);
             std::lock_guard<std::mutex> lk(m->mtx);
@@ -1467,11 +1473,16 @@ static void test_process_watcher_reconciliation_and_fast_switch() {
         cb.get_active_pid = [](void* ud) -> uint32_t {
             return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire);
         };
-        cb.try_detach = [](uint32_t, void* ud) -> bool {
+        cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire) == pid;
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
             auto* m = static_cast<MockState*>(ud);
-            // Simulate ETW concurrently switching engine to self_pid before try_detach completes
-            m->active_pid.store(m->self_pid, std::memory_order_release);
-            return false;
+            // First call simulates ETW concurrently switching engine to self_pid before try_detach completes;
+            // subsequent reconciliation call sees engine already switched away from old pid and succeeds.
+            return m->active_pid.exchange(m->self_pid, std::memory_order_acq_rel) != pid
+                ? true
+                : false;
         };
         cb.on_attach_success = [](uint32_t pid, std::string_view, void* ud) {
             auto* m = static_cast<MockState*>(ud);
@@ -1486,7 +1497,7 @@ static void test_process_watcher_reconciliation_and_fast_switch() {
 
         stuttometer::ProcessWatcher watcher;
         watcher.start(self_exe, cb);
-        wait_for_polls(watcher, 1);
+        wait_for_polls(watcher, 3);
         STUTTO_ASSERT(watcher.attached_pid_for_test() == self_pid);
         watcher.stop();
 
@@ -1515,9 +1526,13 @@ static void test_process_watcher_reconciliation_and_fast_switch() {
         cb.get_active_pid = [](void* ud) -> uint32_t {
             return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire);
         };
+        cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire) == pid;
+        };
         cb.try_detach = [](uint32_t, void* ud) -> bool {
-            static_cast<MockState*>(ud)->active_pid.store(0, std::memory_order_release);
-            return false;
+            // First call simulates concurrent ETW detach racing Case 3a;
+            // subsequent reconciliation call sees engine_pid == 0 and succeeds idempotently.
+            return static_cast<MockState*>(ud)->active_pid.exchange(0, std::memory_order_acq_rel) == 0;
         };
         cb.on_detach_success = [](uint32_t pid, std::string_view, void* ud) {
             auto* m = static_cast<MockState*>(ud);
@@ -1527,7 +1542,7 @@ static void test_process_watcher_reconciliation_and_fast_switch() {
 
         stuttometer::ProcessWatcher watcher;
         watcher.start("stutto_reconcile_case3a_999.exe", cb);
-        wait_for_polls(watcher, 1);
+        wait_for_polls(watcher, 3);
         STUTTO_ASSERT(watcher.attached_pid_for_test() == 0);
         watcher.stop();
 
@@ -1921,6 +1936,110 @@ static void test_config_vblank_floors_and_preset_intact() {
     std::cout << "  -> --config vblank floors & preset_intact (C4-13) PASSED.\n";
 }
 
+static void test_process_watcher_etw_won_reconciliation_with_trigger_engine() {
+    std::cout << "[TEST] Testing ProcessWatcher ETW-won attach/detach reconciliation with real TriggerEngine...\n";
+
+    auto wait_for_polls = [](const stuttometer::ProcessWatcher& w, uint64_t target_polls) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (w.get_poll_count_for_test() < target_polls && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        STUTTO_ASSERT(w.get_poll_count_for_test() >= target_polls);
+    };
+
+    stuttometer::TriggerConfig trig_cfg{};
+    trig_cfg.target_process_name = "stutto_fake_game_999.exe";
+    trig_cfg.target_pid = 0; // armed/waiting mode
+    stuttometer::TriggerEngine engine(trig_cfg, stuttometer::get_qpc_frequency());
+    STUTTO_ASSERT(engine.is_target_waiting());
+    STUTTO_ASSERT(engine.active_target_pid() == 0);
+
+    struct GuiMirrorState {
+        stuttometer::TriggerEngine* engine{nullptr};
+        std::atomic<int> gui_attach_posts{0};
+        std::atomic<int> gui_detach_posts{0};
+        std::atomic<int> on_attach_logs{0};
+        std::atomic<int> on_detach_logs{0};
+    } state;
+    state.engine = &engine;
+
+    stuttometer::WatcherCallbacks cb{};
+    cb.user_data = &state;
+    cb.is_waiting = [](void*) -> bool { return true; }; // fast 250ms cadence for deterministic test
+    cb.get_active_pid = [](void* ud) -> uint32_t {
+        return static_cast<GuiMirrorState*>(ud)->engine->active_target_pid();
+    };
+    cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+        auto* s = static_cast<GuiMirrorState*>(ud);
+        if (!s->engine->try_attach_pid(pid)) return false;
+        s->gui_attach_posts.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+        auto* s = static_cast<GuiMirrorState*>(ud);
+        if (!s->engine->try_detach_pid(pid)) return false;
+        s->gui_detach_posts.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    cb.on_attach_success = [](uint32_t, std::string_view, void* ud) {
+        static_cast<GuiMirrorState*>(ud)->on_attach_logs.fetch_add(1, std::memory_order_relaxed);
+    };
+    cb.on_detach_success = [](uint32_t, std::string_view, void* ud) {
+        static_cast<GuiMirrorState*>(ud)->on_detach_logs.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    // Case A: ETW wins launch race before watcher poll
+    STUTTO_ASSERT(engine.on_process_launched(42424, "stutto_fake_game_999.exe"));
+    STUTTO_ASSERT(engine.active_target_pid() == 42424);
+
+    stuttometer::ProcessWatcher watcher;
+    watcher.start("stutto_fake_game_999.exe", cb, /* exact_match_only= */ true);
+    wait_for_polls(watcher, 2);
+
+    // Watcher reconciles ETW-won attach via try_attach -> GUI attach notification fires once;
+    // since the fake PID is not running in OS snapshot, Case 3a on the same poll detaches it,
+    // so test ETW-won detach separately on a running-free engine transition after resetting.
+    STUTTO_ASSERT(state.gui_attach_posts.load(std::memory_order_relaxed) == 1);
+    STUTTO_ASSERT(state.on_attach_logs.load(std::memory_order_relaxed) == 1);
+    watcher.stop();
+
+    // Case B: ETW wins detach race (the auto-stop bug) while attached to self_pid
+    wchar_t exe_path[MAX_PATH]{};
+    STUTTO_ASSERT(GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0);
+    const std::string self_exe = stuttometer::utf16_to_utf8(std::filesystem::path(exe_path).filename().wstring());
+    const uint32_t self_pid = GetCurrentProcessId();
+
+    stuttometer::TriggerConfig trig_cfg2{};
+    trig_cfg2.target_process_name = self_exe;
+    trig_cfg2.target_pid = 0;
+    stuttometer::TriggerEngine engine2(trig_cfg2, stuttometer::get_qpc_frequency());
+
+    GuiMirrorState state2;
+    state2.engine = &engine2;
+    cb.user_data = &state2;
+
+    stuttometer::ProcessWatcher watcher2;
+    watcher2.start(self_exe, cb, /* exact_match_only= */ true);
+    wait_for_polls(watcher2, 2);
+    STUTTO_ASSERT(watcher2.attached_pid_for_test() == self_pid);
+    STUTTO_ASSERT(state2.gui_attach_posts.load(std::memory_order_relaxed) == 1);
+    STUTTO_ASSERT(state2.gui_detach_posts.load(std::memory_order_relaxed) == 0);
+
+    // Simulate ETW ProcessStop winning the detach race before watcher polls
+    engine2.on_process_terminated(self_pid);
+    STUTTO_ASSERT(engine2.is_target_waiting());
+    STUTTO_ASSERT(engine2.active_target_pid() == 0);
+
+    const uint64_t p_before_detach = watcher2.get_poll_count_for_test();
+    wait_for_polls(watcher2, p_before_detach + 2);
+    // Reconciliation MUST invoke try_detach -> gui_detach_posts == 1 and on_detach_logs == 1
+    STUTTO_ASSERT(state2.gui_detach_posts.load(std::memory_order_relaxed) == 1);
+    STUTTO_ASSERT(state2.on_detach_logs.load(std::memory_order_relaxed) == 1);
+
+    watcher2.stop();
+    std::cout << "  -> ProcessWatcher ETW-won attach/detach reconciliation with real TriggerEngine PASSED.\n";
+}
+
 int main() {
     try {
         test_pacing_profile_parsing();
@@ -1942,6 +2061,7 @@ int main() {
         test_process_watcher_cadence();
         test_process_watcher_zero_allocation();
         test_cli_balanced_defaults_and_custom_preset_seeding();
+        test_process_watcher_etw_won_reconciliation_with_trigger_engine();
         test_process_watcher_reconciliation_and_fast_switch();
         test_non_finite_double_cli_rejection();
         test_gui_settings_json_config_interop();

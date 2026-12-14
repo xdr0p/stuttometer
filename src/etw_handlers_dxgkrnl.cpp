@@ -95,31 +95,14 @@ void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD p_event, EtwE
     rec.payload.dxgi.present_flags = 0;
     rec.payload.dxgi.frame_index = present_id;
 
-    // Key last_flip_table_ on (pid, tid) to isolate per-thread present streams.
-    // Note: Sharing last_flip_table_ between Task 68 (make_thread_key with PID/TID) and
-    // Task 17 (make_flip_key with VidPn/PID) relies on full 64-bit key comparison, distinct
-    // SplitMix64 seeds, and practical PID vs. VidPnSourceId input ranges.
-    const uint64_t flip_key = make_thread_key(ctx.pid, ctx.tid);
-    LastFlipEntry last_entry{};
-    bool has_prev = last_flip_table_.lookup(flip_key, last_entry);
-    uint64_t prev_qpc = has_prev ? last_entry.last_flip_qpc : 0;
-
-    if (has_prev && prev_qpc > 0 && ctx.timestamp > prev_qpc) {
-        uint64_t delta_qpc = ctx.timestamp - prev_qpc;
-        double delta_us = qpc_delta_to_us(delta_qpc, qpc_freq_);
-        if (delta_us <= static_cast<double>(PAUSE_CEILING_US)) { // 2.0s ceiling for loading / Alt-Tab
-            rec.duration_us = static_cast<uint32_t>(delta_us);
-        }
-    }
-
-    last_flip_table_.insert(flip_key, { ctx.timestamp, ctx.pid, ctx.tid });
-
-    emit_event(rec);
-    // Task 68 / Event 106 represents WDDM kernel-side present completion callbacks, which modern
-    // graphics drivers distribute across worker thread and DPC completion pools. It is retained
-    // strictly for raw telemetry and flight recorder diagnostics (DXGKRNL_PRESENT). Frame pacing
-    // stall triggers are decoupled here to prevent false-positive stalls from worker thread sleep cycles;
-    // authoritative hardware frame pacing remains strictly in handle_dxgkrnl_flip_event (Task 17).
+    emit_ndjson_only(rec);
+    // Task 68 / Event 106 = WDDM kernel present-completion callbacks distributed across
+    // driver worker/DPC pools. Correlation-inert: the correlator only counts this category
+    // and frame_timeline excludes it. Retention flooded the 262,144-slot ring (~300k-790k
+    // ev/s observed), evicting DXGI/correlation evidence within <1 s. Stream-only fidelity
+    // via emit_ndjson_only; no FlightRecorder push, no last_flip_table_ churn.
+    // Authoritative hardware flip pacing remains exclusively in handle_dxgkrnl_flip_event
+    // (Task 17 / Event 116). Do NOT re-introduce retention here without a ring-budget design.
 }
 
 void EtwSessionManager::handle_dxgkrnl_vsync_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& rec, const EventContext& /*ctx*/) noexcept {

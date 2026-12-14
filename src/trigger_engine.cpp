@@ -732,7 +732,9 @@ bool TriggerEngine::try_attach_pid(uint32_t pid) noexcept {
     const uint32_t cur_pid = static_cast<uint32_t>(current >> 32);
     const bool waiting = (current & 1ULL) != 0;
 
-    // Idempotent success: already attached to this exact PID
+    // Idempotent success: already attached to this exact PID.
+    // Load-bearing for ProcessWatcher reconciliation when ETW wins the attach race;
+    // do not change return semantics without updating ProcessWatcher::worker_loop.
     if (!waiting && cur_pid == pid) {
         target_transition_lock_.clear(std::memory_order_release);
         return true;
@@ -759,7 +761,9 @@ bool TriggerEngine::try_detach_pid(uint32_t pid) noexcept {
     const uint32_t cur_pid = static_cast<uint32_t>(current >> 32);
     const bool waiting = (current & 1ULL) != 0;
     if (waiting) {
-        // Idempotent success: already waiting and matches the PID that was detached
+        // Idempotent success: already waiting and matches the PID that was detached.
+        // Load-bearing for ProcessWatcher reconciliation when ETW wins the detach race;
+        // do not change return semantics without updating ProcessWatcher::worker_loop.
         const bool was_this_pid = (last_detached_pid_.load(std::memory_order_acquire) == pid);
         target_transition_lock_.clear(std::memory_order_release);
         return was_this_pid;
