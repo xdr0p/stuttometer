@@ -1,8 +1,11 @@
 #include "test_common.hpp"
 #include "stuttometer/cli_parser.hpp"
+#include "stuttometer/gui_config.hpp"
+#include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/version.hpp"
 #include "stuttometer/internal/process_watcher.hpp"
 #include "stuttometer/privilege_utils.hpp"
+#include <nlohmann/json.hpp>
 #include <windows.h>
 #include <iostream>
 #include <sstream>
@@ -1381,6 +1384,543 @@ static void test_cli_balanced_defaults_and_custom_preset_seeding() {
     std::cout << "  -> CliConfig BALANCED defaults & --preset custom seeding PASSED.\n";
 }
 
+static void test_process_watcher_reconciliation_and_fast_switch() {
+    std::cout << "[TEST] Testing ProcessWatcher reconciliation, ETW-won notifications & Case 2c/3a (C4-2)...\n";
+
+    auto wait_for_polls = [](const stuttometer::ProcessWatcher& w, uint64_t target_polls) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (w.get_poll_count_for_test() < target_polls && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        STUTTO_ASSERT(w.get_poll_count_for_test() >= target_polls);
+    };
+
+    // Subtest 1: Top-of-loop reconciliation (11111 -> 22222 -> 0) with is_waiting=true & try_detach=nullptr
+    {
+        struct MockState {
+            std::atomic<uint32_t> active_pid{11111};
+            std::mutex mtx;
+            std::vector<std::string> log;
+        } mock;
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &mock;
+        cb.is_waiting = [](void*) -> bool { return true; }; // keep 250ms cadence
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire);
+        };
+        cb.try_detach = nullptr; // isolate top-of-loop reconciliation from Case 3a
+        cb.on_attach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* m = static_cast<MockState*>(ud);
+            std::lock_guard<std::mutex> lk(m->mtx);
+            m->log.push_back("ATTACH:" + std::to_string(pid));
+        };
+        cb.on_detach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* m = static_cast<MockState*>(ud);
+            std::lock_guard<std::mutex> lk(m->mtx);
+            m->log.push_back("DETACH:" + std::to_string(pid));
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_reconcile_none_999.exe", cb);
+        wait_for_polls(watcher, 1);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == 11111);
+
+        const uint64_t p1 = watcher.get_poll_count_for_test();
+        mock.active_pid.store(22222, std::memory_order_release);
+        wait_for_polls(watcher, p1 + 2);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == 22222);
+
+        const uint64_t p2 = watcher.get_poll_count_for_test();
+        mock.active_pid.store(0, std::memory_order_release);
+        wait_for_polls(watcher, p2 + 2);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == 0);
+
+        watcher.stop();
+
+        std::lock_guard<std::mutex> lk(mock.mtx);
+        STUTTO_ASSERT(mock.log.size() == 4);
+        STUTTO_ASSERT(mock.log[0] == "ATTACH:11111");
+        STUTTO_ASSERT(mock.log[1] == "DETACH:11111");
+        STUTTO_ASSERT(mock.log[2] == "ATTACH:22222");
+        STUTTO_ASSERT(mock.log[3] == "DETACH:22222");
+    }
+
+    // Subtest 2 (Case 2c): Concurrent ETW switch when try_detach(old) returns false
+    {
+        wchar_t exe_path[MAX_PATH]{};
+        STUTTO_ASSERT(GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0);
+        const std::string self_exe = stuttometer::utf16_to_utf8(std::filesystem::path(exe_path).filename().wstring());
+        const uint32_t self_pid = GetCurrentProcessId();
+
+        struct MockState {
+            std::atomic<uint32_t> active_pid{999999};
+            uint32_t self_pid{0};
+            std::mutex mtx;
+            std::vector<std::string> log;
+        } mock;
+        mock.self_pid = self_pid;
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &mock;
+        cb.is_waiting = [](void*) -> bool { return true; };
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire);
+        };
+        cb.try_detach = [](uint32_t, void* ud) -> bool {
+            auto* m = static_cast<MockState*>(ud);
+            // Simulate ETW concurrently switching engine to self_pid before try_detach completes
+            m->active_pid.store(m->self_pid, std::memory_order_release);
+            return false;
+        };
+        cb.on_attach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* m = static_cast<MockState*>(ud);
+            std::lock_guard<std::mutex> lk(m->mtx);
+            m->log.push_back("ATTACH:" + std::to_string(pid));
+        };
+        cb.on_detach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* m = static_cast<MockState*>(ud);
+            std::lock_guard<std::mutex> lk(m->mtx);
+            m->log.push_back("DETACH:" + std::to_string(pid));
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start(self_exe, cb);
+        wait_for_polls(watcher, 1);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == self_pid);
+        watcher.stop();
+
+        std::lock_guard<std::mutex> lk(mock.mtx);
+        bool saw_detach_old = false;
+        bool saw_attach_self = false;
+        for (const auto& s : mock.log) {
+            if (s == "DETACH:999999") saw_detach_old = true;
+            if (s == "ATTACH:" + std::to_string(self_pid)) saw_attach_self = true;
+        }
+        STUTTO_ASSERT(saw_detach_old);
+        STUTTO_ASSERT(saw_attach_self);
+    }
+
+    // Subtest 3 (Case 3a): found_pid == 0 and try_detach returns false after ETW already detached
+    {
+        struct MockState {
+            std::atomic<uint32_t> active_pid{33333};
+            std::mutex mtx;
+            std::vector<std::string> log;
+        } mock;
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &mock;
+        cb.is_waiting = [](void*) -> bool { return true; };
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            return static_cast<MockState*>(ud)->active_pid.load(std::memory_order_acquire);
+        };
+        cb.try_detach = [](uint32_t, void* ud) -> bool {
+            static_cast<MockState*>(ud)->active_pid.store(0, std::memory_order_release);
+            return false;
+        };
+        cb.on_detach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* m = static_cast<MockState*>(ud);
+            std::lock_guard<std::mutex> lk(m->mtx);
+            m->log.push_back("DETACH:" + std::to_string(pid));
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_reconcile_case3a_999.exe", cb);
+        wait_for_polls(watcher, 1);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == 0);
+        watcher.stop();
+
+        std::lock_guard<std::mutex> lk(mock.mtx);
+        STUTTO_ASSERT(std::find(mock.log.begin(), mock.log.end(), "DETACH:33333") != mock.log.end());
+    }
+
+    std::cout << "  -> ProcessWatcher reconciliation & fast switch (C4-2) PASSED.\n";
+}
+
+static void test_non_finite_double_cli_rejection() {
+    std::cout << "[TEST] Testing non-finite (NaN/Inf) rejection across all 8 double CLI flags (C4-5)...\n";
+    const char* flags[8] = {
+        "--window-ms",
+        "--post-trigger-ms",
+        "--cooldown-ms",
+        "--present-threshold-ms",
+        "--spike-multiplier",
+        "--min-spike-delta-ms",
+        "--judder-swing-ratio",
+        "--smi-threshold-ms"
+    };
+    const char* bad_vals[5] = {"nan", "NaN", "-nan", "inf", "-inf"};
+
+    for (const char* flag : flags) {
+        for (const char* val : bad_vals) {
+            const char* argv[] = {"stuttometer.exe", flag, val};
+            stuttometer::CliConfig cfg{};
+            std::ostringstream out, err;
+            const auto res = stuttometer::parse_cli_args(3, argv, cfg, out, err);
+            STUTTO_ASSERT(res == stuttometer::CliParseResult::ERROR_USAGE);
+            STUTTO_ASSERT(err.str().find("not in finite range") != std::string::npos);
+        }
+    }
+    std::cout << "  -> Non-finite double CLI rejection (C4-5) PASSED.\n";
+}
+
+static void test_gui_settings_json_config_interop() {
+    std::cout << "[TEST] Testing GUI settings.json --config interop & CLI pacing precedence (C4-6)...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c4_6_interop";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto write_json = [&](const std::string& name, const std::string& body) {
+        const auto p = tmp_dir / name;
+        std::ofstream ofs(p);
+        ofs << body;
+        return p.string();
+    };
+
+    // 1. Round-trip all 4 named presets from serialize_gui_settings_to_json
+    const stuttometer::DetectionPreset presets[4] = {
+        stuttometer::DetectionPreset::BALANCED,
+        stuttometer::DetectionPreset::COMPETITIVE,
+        stuttometer::DetectionPreset::CONSERVATIVE,
+        stuttometer::DetectionPreset::FORENSIC
+    };
+    for (auto p : presets) {
+        stuttometer::TriggerConfig trig_dummy{};
+        stuttometer::GuiConfig gc{};
+        stuttometer::apply_detection_preset(p, trig_dummy, gc);
+        const auto j = stuttometer::serialize_gui_settings_to_json(gc, 0, 0, false, false);
+        const std::string path_s = write_json(std::string(stuttometer::detection_preset_to_string(p)) + ".json", j.dump(2));
+
+        const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.preset == p);
+        STUTTO_ASSERT(cfg.pacing_profile == gc.pacing_profile);
+        STUTTO_ASSERT(err.str().find("demoting to CUSTOM") == std::string::npos);
+        STUTTO_ASSERT(err.str().find("operating in CUSTOM profile") == std::string::npos);
+    }
+
+    // 2. Divergent file spike/delta with named pacing_profile demotes to CUSTOM
+    {
+        const std::string path_s = write_json("divergent.json",
+            R"({"detection_preset":"balanced","pacing_profile":"auto_adaptive","spike_multiplier":2.5,"min_spike_delta_ms":4.0})");
+        const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.pacing_profile == stuttometer::PacingProfile::CUSTOM);
+        STUTTO_ASSERT(cfg.preset == stuttometer::DetectionPreset::CUSTOM);
+        STUTTO_ASSERT(err.str().find("operating in CUSTOM profile") != std::string::npos);
+    }
+
+    // 3. CLI --high-refresh and --pacing-profile auto beat CONSERVATIVE GUI settings.json spike/delta
+    {
+        stuttometer::TriggerConfig trig_dummy{};
+        stuttometer::GuiConfig gc{};
+        stuttometer::apply_detection_preset(stuttometer::DetectionPreset::CONSERVATIVE, trig_dummy, gc);
+        const std::string path_s = write_json("conservative_gui.json",
+            stuttometer::serialize_gui_settings_to_json(gc, 0, 0, false, false).dump(2));
+
+        {
+            const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str(), "--high-refresh"};
+            stuttometer::CliConfig cfg{};
+            std::ostringstream out, err;
+            STUTTO_ASSERT(stuttometer::parse_cli_args(4, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+            STUTTO_ASSERT(cfg.pacing_profile == stuttometer::PacingProfile::HIGH_REFRESH);
+            STUTTO_ASSERT(std::abs(cfg.spike_multiplier - stuttometer::HIGH_REFRESH_SPIKE_MULTIPLIER) < 1e-9);
+            STUTTO_ASSERT(std::abs(cfg.min_spike_delta_ms - stuttometer::HIGH_REFRESH_MIN_DELTA_MS) < 1e-9);
+        }
+        {
+            const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str(), "--pacing-profile", "auto"};
+            stuttometer::CliConfig cfg{};
+            std::ostringstream out, err;
+            STUTTO_ASSERT(stuttometer::parse_cli_args(5, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+            STUTTO_ASSERT(cfg.pacing_profile == stuttometer::PacingProfile::AUTO_ADAPTIVE);
+            STUTTO_ASSERT(std::abs(cfg.spike_multiplier - stuttometer::DEFAULT_SPIKE_MULTIPLIER) < 1e-9);
+            STUTTO_ASSERT(std::abs(cfg.min_spike_delta_ms - stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS) < 1e-9);
+        }
+        // 4. Explicit CLI --spike-multiplier still demotes to CUSTOM
+        {
+            const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str(), "--high-refresh", "--spike-multiplier", "3.2"};
+            stuttometer::CliConfig cfg{};
+            std::ostringstream out, err;
+            STUTTO_ASSERT(stuttometer::parse_cli_args(6, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+            STUTTO_ASSERT(cfg.pacing_profile == stuttometer::PacingProfile::CUSTOM);
+            STUTTO_ASSERT(std::abs(cfg.spike_multiplier - 3.2) < 1e-9);
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> GUI settings.json --config interop (C4-6) PASSED.\n";
+}
+
+static void test_utf8_config_path_and_dump_effective_config() {
+    std::cout << "[TEST] Testing UTF-8 --config paths & --dump-effective-config replacement (C4-7)...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / L"stuttometer_test_c4_7_caf\u00E9_\u65E5\u672C\u8A9E";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const std::filesystem::path utf8_file_w = tmp_dir / L"cfg_\u00E9_\u65E5.json";
+    const std::string utf8_file_str = stuttometer::utf16_to_utf8(utf8_file_w.wstring());
+    const std::string utf8_dir_str = stuttometer::utf16_to_utf8(tmp_dir.wstring());
+
+    {
+        std::ofstream ofs(utf8_file_w, std::ios::binary);
+        ofs << "{\"target_process_name\":\"\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0.exe\",\"window_pre_ms\":300.0}";
+    }
+
+    // 1. Valid non-ASCII UTF-8 --config path + --dump-effective-config
+    {
+        const char* argv[] = {"stuttometer.exe", "-c", utf8_file_str.c_str(), "--dump-effective-config"};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(4, argv, cfg, out, err) == stuttometer::CliParseResult::EXIT_HANDLED);
+        const auto j = nlohmann::json::parse(out.str());
+        STUTTO_ASSERT(j["target_process_name"] == "\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0.exe");
+        STUTTO_ASSERT(std::abs(j["window_pre_ms"].get<double>() - 300.0) < 1e-6);
+    }
+
+    // 2. Existing non-ASCII directory passed to -c is rejected
+    {
+        const char* argv[] = {"stuttometer.exe", "-c", utf8_dir_str.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::ERROR_USAGE);
+        STUTTO_ASSERT(err.str().find("File is actually a directory") != std::string::npos);
+    }
+
+    // 3. Malformed UTF-8 bytes in --target-process + --dump-effective-config do not throw
+    {
+        const std::string bad_proc = std::string("Bad\xFF\xFE.exe");
+        const char* argv[] = {"stuttometer.exe", "--target-process", bad_proc.c_str(), "--dump-effective-config"};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(4, argv, cfg, out, err) == stuttometer::CliParseResult::EXIT_HANDLED);
+        const auto j = nlohmann::json::parse(out.str());
+        STUTTO_ASSERT(j["target_process_name"].get<std::string>().find("\xEF\xBF\xBD") != std::string::npos);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> UTF-8 --config path & --dump-effective-config (C4-7) PASSED.\n";
+}
+
+static void test_config_u32_overflow_and_negative_rejection() {
+    std::cout << "[TEST] Testing 10 uint32_t JSON config keys overflow & negative rejection (C4-8)...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c4_8_u32";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const char* keys[10] = {
+        "buffer_slots",
+        "dpc_threshold_us",
+        "isr_threshold_us",
+        "disk_threshold_ms",
+        "cswitch_preempt_ms",
+        "d3d12_pso_threshold_ms",
+        "vram_demoted_threshold_mb",
+        "mem_alloc_threshold_mb",
+        "mem_trim_threshold_mb",
+        "mem_physical_latency_us"
+    };
+
+    auto run_json = [&](const std::string& json_body, std::ostringstream& err) {
+        const auto p = tmp_dir / "u32.json";
+        {
+            std::ofstream ofs(p);
+            ofs << json_body;
+        }
+        const std::string path_s = p.string();
+        const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out;
+        return stuttometer::parse_cli_args(3, argv, cfg, out, err);
+    };
+
+    for (const char* key : keys) {
+        {
+            std::ostringstream err;
+            STUTTO_ASSERT(run_json(std::string("{\"") + key + "\":-1}", err) == stuttometer::CliParseResult::ERROR_USAGE);
+            STUTTO_ASSERT(err.str().find(key) != std::string::npos);
+            STUTTO_ASSERT(err.str().find("must be non-negative uint32_t") != std::string::npos);
+        }
+        for (const char* big_val : {"4294967296", "4294968296"}) {
+            std::ostringstream err;
+            STUTTO_ASSERT(run_json(std::string("{\"") + key + "\":" + big_val + "}", err) == stuttometer::CliParseResult::ERROR_USAGE);
+            STUTTO_ASSERT(err.str().find(key) != std::string::npos);
+            STUTTO_ASSERT(err.str().find("exceeds uint32_t max") != std::string::npos);
+        }
+    }
+
+    // CLI override bypasses invalid file field
+    {
+        const auto p = tmp_dir / "override.json";
+        {
+            std::ofstream ofs(p);
+            ofs << R"({"dpc_threshold_us":4294968296})";
+        }
+        const std::string path_s = p.string();
+        const char* argv[] = {"stuttometer.exe", "-c", path_s.c_str(), "--dpc-threshold-us", "1500"};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(5, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.dpc_threshold_us == 1500);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> uint32_t JSON config overflow & negative rejection (C4-8) PASSED.\n";
+}
+
+static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
+    std::cout << "[TEST] Testing non-admin CLI exits before creating dirs or truncating --dump-events (C4-10)...\n";
+    if (stuttometer::is_running_as_admin()) {
+        std::cout << "  -> Skipped (running elevated as Administrator).\n";
+        return;
+    }
+
+    wchar_t self_path[MAX_PATH]{};
+    STUTTO_ASSERT(GetModuleFileNameW(nullptr, self_path, MAX_PATH) > 0);
+    const std::filesystem::path cli_exe = std::filesystem::path(self_path).parent_path() / L"stuttometer.exe";
+    if (!std::filesystem::exists(cli_exe)) {
+        std::cout << "  -> Skipped (stuttometer.exe not found alongside test binary).\n";
+        return;
+    }
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c4_10_nonadmin";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const auto sentinel = tmp_dir / "keep_me.ndjson";
+    {
+        std::ofstream ofs(sentinel, std::ios::binary);
+        ofs << "KEEP_ME";
+    }
+    const auto nonexistent_out = tmp_dir / "should_not_be_created";
+
+    std::wstring cmd = L"\"" + cli_exe.wstring() + L"\" --output-dir \"" + nonexistent_out.wstring()
+                     + L"\" --dump-events \"" + sentinel.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    STUTTO_ASSERT(CreateProcessW(
+        nullptr,
+        cmd.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi
+    ));
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 5000);
+    DWORD exit_code = 0;
+    STUTTO_ASSERT(wait_rc == WAIT_OBJECT_0);
+    STUTTO_ASSERT(GetExitCodeProcess(pi.hProcess, &exit_code));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    STUTTO_ASSERT(exit_code == 1);
+    STUTTO_ASSERT(!std::filesystem::exists(nonexistent_out));
+    {
+        std::ifstream ifs(sentinel, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        STUTTO_ASSERT(content == "KEEP_ME");
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> Non-admin CLI early exit without dir/file side effects (C4-10) PASSED.\n";
+}
+
+static void test_config_vblank_floors_and_preset_intact() {
+    std::cout << "[TEST] Testing --config vblank floors & preset_intact demotion (C4-13)...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c4_13_vblank";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto write_json = [&](const std::string& name, const std::string& body) {
+        const auto p = tmp_dir / name;
+        std::ofstream ofs(p);
+        ofs << body;
+        return p.string();
+    };
+
+    // 1. Valid vblank floors
+    {
+        const std::string p = write_json("valid.json",
+            R"({"dwm_min_missed_vblanks":4,"kernel_frame_stall_min_missed_vblanks":5})");
+        const char* argv[] = {"stuttometer.exe", "-c", p.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.dwm_min_missed_vblanks == 4);
+        STUTTO_ASSERT(cfg.kernel_frame_stall_min_missed_vblanks == 5);
+    }
+
+    // 2. Out-of-range values (0, -1, 51) rejected
+    for (const char* key : {"dwm_min_missed_vblanks", "kernel_frame_stall_min_missed_vblanks"}) {
+        for (const char* bad : {"0", "-1", "51"}) {
+            const std::string p = write_json("bad.json", std::string("{\"") + key + "\":" + bad + "}");
+            const char* argv[] = {"stuttometer.exe", "-c", p.c_str()};
+            stuttometer::CliConfig cfg{};
+            std::ostringstream out, err;
+            STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::ERROR_USAGE);
+            STUTTO_ASSERT(err.str().find(key) != std::string::npos);
+        }
+    }
+
+    // 3. CLI --preset balanced suppresses file vblank floors
+    {
+        const std::string p = write_json("suppressed.json",
+            R"({"dwm_min_missed_vblanks":5,"kernel_frame_stall_min_missed_vblanks":5})");
+        const char* argv[] = {"stuttometer.exe", "-c", p.c_str(), "--preset", "balanced"};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(5, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.dwm_min_missed_vblanks == 2);
+        STUTTO_ASSERT(cfg.kernel_frame_stall_min_missed_vblanks == 2);
+        STUTTO_ASSERT(err.str().find("overrides config-file pacing fields") != std::string::npos);
+    }
+
+    // 4. preset_intact demotion on min_report_severity & vblank floors
+    const char* demote_cases[3] = {
+        R"({"detection_preset":"balanced","min_report_severity":"danger"})",
+        R"({"detection_preset":"balanced","dwm_min_missed_vblanks":4})",
+        R"({"detection_preset":"balanced","kernel_frame_stall_min_missed_vblanks":4})"
+    };
+    for (const char* body : demote_cases) {
+        const std::string p = write_json("demote.json", body);
+        const char* argv[] = {"stuttometer.exe", "-c", p.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.preset == stuttometer::DetectionPreset::CUSTOM);
+        STUTTO_ASSERT(err.str().find("demoting to CUSTOM") != std::string::npos);
+    }
+
+    // 5. Intact conservative preset preserved
+    {
+        const std::string p = write_json("conservative.json",
+            R"({"detection_preset":"conservative","min_report_severity":"danger","dwm_min_missed_vblanks":3,"kernel_frame_stall_min_missed_vblanks":3})");
+        const char* argv[] = {"stuttometer.exe", "-c", p.c_str()};
+        stuttometer::CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(stuttometer::parse_cli_args(3, argv, cfg, out, err) == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.preset == stuttometer::DetectionPreset::CONSERVATIVE);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> --config vblank floors & preset_intact (C4-13) PASSED.\n";
+}
+
 int main() {
     try {
         test_pacing_profile_parsing();
@@ -1402,6 +1942,13 @@ int main() {
         test_process_watcher_cadence();
         test_process_watcher_zero_allocation();
         test_cli_balanced_defaults_and_custom_preset_seeding();
+        test_process_watcher_reconciliation_and_fast_switch();
+        test_non_finite_double_cli_rejection();
+        test_gui_settings_json_config_interop();
+        test_utf8_config_path_and_dump_effective_config();
+        test_config_u32_overflow_and_negative_rejection();
+        test_cli_non_admin_does_not_truncate_or_create_dirs();
+        test_config_vblank_floors_and_preset_intact();
 
         std::cout << "\n[ALL CLI ARGS TESTS PASSED]\n";
         return 0;

@@ -435,6 +435,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
             std::cerr << "[STUTTOMETER] Error: Failed to create auto-save directory: " << ec.message() << "\n";
             config.output_dir.clear();
         } else if (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE) {
+            std::string output_dir_utf8 = utf16_to_utf8(config.output_dir);
+            std::replace(output_dir_utf8.begin(), output_dir_utf8.end(), '\\', '/');
             const nlohmann::json cfg_snap = {
                 {"provider_tier", config.provider_tier},
                 {"window_pre_ms", config.window_pre_ms},
@@ -443,7 +445,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 {"present_threshold_ms", trig_config.present_threshold_ms},
                 {"hardware_vblank_ms", trig_config.vblank_interval_ms},
                 {"target_process", config.target_process_name},
-                {"output_dir", std::filesystem::path(config.output_dir).generic_string()}
+                {"output_dir", output_dir_utf8}
             };
             if (bundle_writer.open_in_dir(std::filesystem::path(config.output_dir), cfg_snap, config.redact)) {
                 std::cout << "[STUTTOMETER] Auto-saving session bundle enabled.\n";

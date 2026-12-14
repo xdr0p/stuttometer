@@ -7,6 +7,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 static void test_enqueue_and_drain_on_stop() {
     std::cout << "[TEST] AsyncReportWriter: enqueue and clean drain on stop...\n";
@@ -93,12 +94,41 @@ static void test_exception_resilience() {
     std::cout << "  -> Exception resilience PASSED.\n";
 }
 
+static void test_concurrent_stop_is_safe() {
+    std::cout << "[TEST] AsyncReportWriter: concurrent stop() calls are safe (C3-7)...\n";
+    for (int iter = 0; iter < 20; ++iter) {
+        std::atomic<int> executed{0};
+        stuttometer::session_helpers::AsyncReportWriter writer(8);
+        STUTTO_ASSERT(writer.enqueue([&executed]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            executed.fetch_add(1, std::memory_order_relaxed);
+        }));
+
+        std::atomic<bool> go{false};
+        std::vector<std::thread> stoppers;
+        stoppers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            stoppers.emplace_back([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                writer.stop();
+            });
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& th : stoppers) th.join();
+        STUTTO_ASSERT(executed.load(std::memory_order_relaxed) == 1);
+    }
+    std::cout << "  -> Concurrent stop() safety (C3-7) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer AsyncReportWriter Tests ===\n";
     try {
         test_enqueue_and_drain_on_stop();
         test_bounded_queue_drops_when_full();
         test_exception_resilience();
+        test_concurrent_stop_is_safe();
         std::cout << ">>> All AsyncReportWriter tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

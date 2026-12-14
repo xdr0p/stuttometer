@@ -4,6 +4,7 @@
 #include "stuttometer/session_benchmark.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <algorithm>
+#include <cmath>
 
 namespace stuttometer {
 
@@ -167,6 +168,7 @@ bool TriggerEngine::initiate_trigger_atomic(
 
         effective_post_window_qpc_.store(effective_post, std::memory_order_release);
         post_target_qpc_.store(now_qpc + effective_post, std::memory_order_release);
+        staged_gpu_payload_.store(0, std::memory_order_release);
         report_consumed_.store(false, std::memory_order_release);
 
         writer_lock_.clear(std::memory_order_release);
@@ -186,14 +188,18 @@ bool TriggerEngine::initiate_trigger_atomic(
         }
     }
 
-    // ---- Phase 3: Publish via seqlock under writer_lock_ with generation guard ----
+    // ---- Phase 3 & 4: Publish via seqlock and transition state atomically under writer_lock_ ----
+    // Crucial invariant: Both seqlock publication and CLAIMED -> COLLECTING_POST/FROZEN transition
+    // execute under one writer_lock_ critical section after verifying generation and CLAIMED state,
+    // guaranteeing that poll_state observes fully published active_trigger_ while closing CLAIMED
+    // ABA and pre-CAS frozen_timestamp_qpc_ clobber races after watchdog recovery.
     {
         while (writer_lock_.test_and_set(std::memory_order_acquire)) {
             cpu_pause();
         }
 
-        // Only the newest claim generation is permitted to publish into active_trigger_
-        if (claim_generation_.load(std::memory_order_acquire) != my_gen) {
+        if (claim_generation_.load(std::memory_order_acquire) != my_gen ||
+            state_.load(std::memory_order_acquire) != TriggerState::CLAIMED) {
             writer_lock_.clear(std::memory_order_release);
             suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -208,30 +214,16 @@ bool TriggerEngine::initiate_trigger_atomic(
         std::atomic_thread_fence(std::memory_order_release);
         active_trigger_seq_.store(seq + 2, std::memory_order_release); // Mark even (valid data published)
 
+        const TriggerState next_state = (effective_post > 0)
+            ? TriggerState::COLLECTING_POST
+            : TriggerState::FROZEN;
+
+        if (next_state == TriggerState::FROZEN) {
+            frozen_timestamp_qpc_.store(now_qpc, std::memory_order_release);
+        }
+
+        state_.store(next_state, std::memory_order_release);
         writer_lock_.clear(std::memory_order_release);
-    }
-
-    // ---- Phase 4: Transition state to COLLECTING_POST or FROZEN ----
-    // Crucial invariant: Phase 4 runs strictly AFTER Phase 3 completes, guaranteeing that
-    // when poll_state observes COLLECTING_POST or FROZEN, active_trigger_ is fully published.
-    if (claim_generation_.load(std::memory_order_acquire) != my_gen) {
-        suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-
-    TriggerState expected_claimed = TriggerState::CLAIMED;
-    const TriggerState next_state = (effective_post > 0)
-        ? TriggerState::COLLECTING_POST
-        : TriggerState::FROZEN;
-
-    if (next_state == TriggerState::FROZEN) {
-        frozen_timestamp_qpc_.store(now_qpc, std::memory_order_release);
-    }
-
-    if (!state_.compare_exchange_strong(expected_claimed, next_state,
-                                        std::memory_order_release, std::memory_order_acquire)) {
-        suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
-        return false;
     }
     return true;
 }
@@ -329,6 +321,9 @@ bool TriggerEngine::on_dxgi_present(uint32_t pid, uint32_t tid, double duration_
     // with kernel-level presentation tracking and suppress false-positive kernel stalls.
     dxgi_observed_for_target_.store(true, std::memory_order_release);
     last_dxgi_timestamp_qpc_.store(timestamp_qpc, std::memory_order_release);
+    if (pid != 0) {
+        dxgi_pid_timestamps_.insert(static_cast<uint64_t>(pid), timestamp_qpc);
+    }
 
     SessionBenchmark* sink = benchmark_sink_.load(std::memory_order_acquire);
     if (sink) {
@@ -366,6 +361,9 @@ bool TriggerEngine::on_dxgi_present(uint32_t pid, uint32_t tid, double duration_
 }
 
 bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double duration_ms, uint64_t timestamp_qpc, uint64_t stream_key, uint8_t cpu_index) noexcept {
+    if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
+        return false;
+    }
     if (!config_.enable_kernel_frame_stall) {
         return false;
     }
@@ -373,49 +371,92 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
         return false;
     }
 
-    // Concurrency-safe staleness gate:
-    // If user-mode DXGI presentation has been observed recently for this target process,
-    // DXGI is authoritative for frame pacing. Suppress kernel stall triggers to prevent
-    // out-of-phase driver-internal worker thread fragmentation or secondary kernel events.
-    // Exception: If we are already COLLECTING_POST for an active DXGI trigger, do NOT suppress,
-    // allowing the thread-safe trigger upgrade path below to stage GPU stall duration.
+    // Check active COLLECTING_POST DXGI trigger upgrade path separately (C2-1 & C2-3):
+    // While collecting post-window for a DXGI trigger, evaluate kernel GPU stall upgrades
+    // directly against vblank floor (without calling record_filtered_event) and static threshold
+    // independent of flip_key warmup, then stage under writer_lock_ with generation verification.
     const TriggerState current_state = state_.load(std::memory_order_acquire);
     const bool is_collecting_dxgi = (current_state == TriggerState::COLLECTING_POST &&
                                      active_source_.load(std::memory_order_acquire) == TriggerSource::DXGI_PRESENT_STUTTER);
 
-    if (!is_collecting_dxgi) {
-        const uint64_t last_dxgi = last_dxgi_timestamp_qpc_.load(std::memory_order_acquire);
-        if (last_dxgi > 0) {
-            const uint64_t staleness_ticks = ms_to_qpc_delta(pacing_tuning::DXGI_AUTHORITATIVE_STALENESS_MS, qpc_freq_);
-            // Kernel (DxgKrnl) and user-mode (DXGI) trace sessions use separate ETW buffer
-            // pools, so merged delivery order across sessions is not guaranteed strictly monotonic
-            // even though both emit QPC timestamps. Use absolute delta to tolerate buffer reordering.
-            const uint64_t delta = (timestamp_qpc >= last_dxgi)
-                ? (timestamp_qpc - last_dxgi)
-                : (last_dxgi - timestamp_qpc);
+    if (is_collecting_dxgi) {
+        const uint64_t expected_gen = claim_generation_.load(std::memory_order_acquire);
 
-            if (delta < staleness_ticks) {
-                return false; // Active DXGI presentation is authoritative for this target
+        const double vblank_ms = vblank_interval_ms();
+        if (vblank_ms > 0.0) {
+            const double missed = std::round(duration_ms / vblank_ms);
+            if (missed < static_cast<double>(config_.kernel_frame_stall_min_missed_vblanks)) {
+                return false;
             }
+        }
+
+        const double effective_static_threshold = calculate_effective_static_threshold(present_threshold_ms());
+        if (duration_ms < effective_static_threshold) {
+            return false;
+        }
+
+        const uint32_t candidate_us =
+            static_cast<uint32_t>(std::clamp(duration_ms * 1000.0, 1.0, DEFENSIVE_DURATION_CLAMP_US));
+        const uint64_t candidate_payload =
+            (static_cast<uint64_t>(tid) << 32) |
+            (static_cast<uint64_t>(cpu_index) << 24) |
+            static_cast<uint64_t>(candidate_us & 0xFFFFFFU);
+
+        while (writer_lock_.test_and_set(std::memory_order_acquire)) {
+            cpu_pause();
+        }
+        const bool still_eligible =
+            (state_.load(std::memory_order_acquire) == TriggerState::COLLECTING_POST &&
+             active_source_.load(std::memory_order_acquire) == TriggerSource::DXGI_PRESENT_STUTTER &&
+             claim_generation_.load(std::memory_order_acquire) == expected_gen);
+        if (still_eligible) {
+            uint64_t prev_payload = staged_gpu_payload_.load(std::memory_order_relaxed);
+            while (candidate_us > static_cast<uint32_t>(prev_payload & 0xFFFFFFULL) &&
+                   !staged_gpu_payload_.compare_exchange_weak(prev_payload, candidate_payload,
+                       std::memory_order_release, std::memory_order_relaxed)) {}
+        }
+        writer_lock_.clear(std::memory_order_release);
+
+        if (!still_eligible) {
+            suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
+    // Concurrency-safe per-PID DXGI staleness & benchmark gate (C2-11):
+    // In targeted-PID mode, use the target latch/timestamp; in Monitor-All mode (target_pid == 0),
+    // look up per-PID DXGI timestamps so background DXGI apps do not suppress non-DXGI games.
+    const uint32_t target_pid = active_target_pid();
+    uint64_t last_dxgi = 0;
+    bool dxgi_observed = false;
+    if (target_pid != 0) {
+        last_dxgi = last_dxgi_timestamp_qpc_.load(std::memory_order_acquire);
+        dxgi_observed = dxgi_observed_for_target_.load(std::memory_order_acquire);
+    } else if (pid != 0) {
+        uint64_t pid_dxgi_ts = 0;
+        if (dxgi_pid_timestamps_.lookup(static_cast<uint64_t>(pid), pid_dxgi_ts)) {
+            last_dxgi = pid_dxgi_ts;
+            dxgi_observed = true;
         }
     }
 
-    const double vblank_ms = vblank_interval_ms();
-    if (vblank_ms > 0.0) {
-        const uint32_t missed = static_cast<uint32_t>(std::round(duration_ms / vblank_ms));
-        if (missed < config_.kernel_frame_stall_min_missed_vblanks) {
-            record_filtered_event(
-                TriggerSource::KERNEL_FRAME_STALL,
-                TriggerReason::NONE,
-                timestamp_qpc, duration_ms, /*baseline_avg_ms=*/0.0, /*spike_ratio=*/1.0,
-                pid, tid, cpu_index,
-                FilterKind::VBLANK_FLOOR);
-            return false;
+    if (last_dxgi > 0) {
+        const uint64_t staleness_ticks = ms_to_qpc_delta(pacing_tuning::DXGI_AUTHORITATIVE_STALENESS_MS, qpc_freq_);
+        // Kernel (DxgKrnl) and user-mode (DXGI) trace sessions use separate ETW buffer
+        // pools, so merged delivery order across sessions is not guaranteed strictly monotonic
+        // even though both emit QPC timestamps. Use absolute delta to tolerate buffer reordering.
+        const uint64_t delta = (timestamp_qpc >= last_dxgi)
+            ? (timestamp_qpc - last_dxgi)
+            : (last_dxgi - timestamp_qpc);
+
+        if (delta < staleness_ticks) {
+            return false; // Active DXGI presentation is authoritative for this process
         }
     }
 
     SessionBenchmark* sink = benchmark_sink_.load(std::memory_order_acquire);
-    if (sink && !dxgi_observed_for_target_.load(std::memory_order_acquire)) {
+    if (sink && !dxgi_observed) {
         const uint64_t attach_qpc = target_attach_qpc_.load(std::memory_order_acquire);
         if (timestamp_qpc > attach_qpc && (timestamp_qpc - attach_qpc) > qpc_1s_delta_) {
             sink->ingest_frame(pid, duration_ms, timestamp_qpc);
@@ -427,54 +468,59 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
         return false;
     }
 
-    const TriggerState current = state_.load(std::memory_order_acquire);
+    // Symmetric suppression check before vblank floor recording (C2-1)
+    if (state_.load(std::memory_order_acquire) != TriggerState::ARMED) {
+        suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
     const TriggerSource src =
         resolve_trigger_source(pacing_res.reason, TriggerSource::KERNEL_FRAME_STALL);
+    const uint64_t trig_ts = (pacing_res.trigger_timestamp_qpc > 0)
+        ? pacing_res.trigger_timestamp_qpc : timestamp_qpc;
+    const double trig_dur = (pacing_res.duration_ms > 0.0)
+        ? pacing_res.duration_ms : duration_ms;
 
-    if (current == TriggerState::ARMED) {
-        const uint64_t trig_ts = (pacing_res.trigger_timestamp_qpc > 0)
-            ? pacing_res.trigger_timestamp_qpc : timestamp_qpc;
-        const double trig_dur = (pacing_res.duration_ms > 0.0)
-            ? pacing_res.duration_ms : duration_ms;
-
-        return initiate_trigger_atomic(
-            src,
-            pacing_res.reason,
-            trig_ts,
-            trig_dur,
-            pid,
-            tid,
-            cpu_index,
-            0,
-            pacing_res.baseline_avg_ms,
-            pacing_res.baseline_fps,
-            pacing_res.spike_ratio,
-            pacing_res.judder_alternations,
-            pacing_res.judder_max_swing_q100
-        );
+    // Apply vblank floor strictly to stutter candidates (not normal frames)
+    const double vblank_ms = vblank_interval_ms();
+    if (vblank_ms > 0.0) {
+        const double missed = std::round(trig_dur / vblank_ms);
+        if (missed < static_cast<double>(config_.kernel_frame_stall_min_missed_vblanks)) {
+            record_filtered_event(
+                src,
+                pacing_res.reason,
+                trig_ts, trig_dur,
+                pacing_res.baseline_avg_ms, pacing_res.spike_ratio,
+                pid, tid, cpu_index,
+                FilterKind::VBLANK_FLOOR,
+                pacing_res.judder_alternations,
+                pacing_res.judder_max_swing_q100);
+            return false;
+        }
     }
 
-    // Thread-safe trigger upgrade: if collecting post-window from a CPU Present trigger, stage GPU stall upgrade (worst-case duration)
-    if (current == TriggerState::COLLECTING_POST && active_source_.load(std::memory_order_acquire) == TriggerSource::DXGI_PRESENT_STUTTER) {
-        const uint32_t candidate_us =
-            static_cast<uint32_t>(std::clamp(duration_ms * 1000.0, 1.0, DEFENSIVE_DURATION_CLAMP_US));
-        const uint64_t candidate_payload =
-            (static_cast<uint64_t>(tid) << 32) |
-            (static_cast<uint64_t>(cpu_index) << 24) |
-            static_cast<uint64_t>(candidate_us & 0xFFFFFFU);
-        uint64_t prev_payload = staged_gpu_payload_.load(std::memory_order_relaxed);
-        while (candidate_us > static_cast<uint32_t>(prev_payload & 0xFFFFFFULL) &&
-               !staged_gpu_payload_.compare_exchange_weak(prev_payload, candidate_payload,
-                   std::memory_order_release, std::memory_order_relaxed)) {}
-        return true;
-    }
-
-    suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    return initiate_trigger_atomic(
+        src,
+        pacing_res.reason,
+        trig_ts,
+        trig_dur,
+        pid,
+        tid,
+        cpu_index,
+        0,
+        pacing_res.baseline_avg_ms,
+        pacing_res.baseline_fps,
+        pacing_res.spike_ratio,
+        pacing_res.judder_alternations,
+        pacing_res.judder_max_swing_q100
+    );
 }
 
 bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t missed_vblanks, double duration_ms, uint64_t timestamp_qpc, uint8_t cpu_index) noexcept {
     if (!config_.enable_dwm_glitch) {
+        return false;
+    }
+    if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
         return false;
     }
 
@@ -487,6 +533,12 @@ bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t m
         return false;
     }
     const uint32_t effective_tid = 0;
+
+    // Symmetric suppression check before VBLANK_FLOOR recording (C2-10)
+    if (state_.load(std::memory_order_acquire) != TriggerState::ARMED) {
+        suppressed_triggers_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
 
     if (missed_vblanks < config_.dwm_min_missed_vblanks) {
         record_filtered_event(
@@ -624,7 +676,7 @@ bool TriggerEngine::poll_state(
         // Step 2: Apply staged GPU upgrade to the LOCAL out_trigger copy (never write back to active_trigger_)
         const uint64_t staged_payload = staged_gpu_payload_.exchange(0, std::memory_order_acq_rel);
         const uint32_t staged_us = static_cast<uint32_t>(staged_payload & 0xFFFFFFULL);
-        if (staged_us > 0) {
+        if (out_trigger.source == TriggerSource::DXGI_PRESENT_STUTTER && staged_us > 0) {
             const double staged_ms = staged_us / 1000.0;
             if (staged_ms > out_trigger.duration_ms) {
                 out_trigger.source = TriggerSource::KERNEL_FRAME_STALL;
@@ -658,60 +710,70 @@ bool TriggerEngine::poll_state(
 }
 
 void TriggerEngine::on_report_completed(uint64_t current_qpc) noexcept {
+    while (writer_lock_.test_and_set(std::memory_order_acquire)) {
+        cpu_pause();
+    }
     cooldown_target_qpc_.store(current_qpc + cooldown_qpc_, std::memory_order_release);
     frozen_timestamp_qpc_.store(0, std::memory_order_release);
     claimed_timestamp_qpc_.store(0, std::memory_order_release);
     effective_post_window_qpc_.store(post_window_qpc_, std::memory_order_release);
     active_source_.store(TriggerSource::NONE, std::memory_order_release);
-    staged_gpu_payload_.store(0, std::memory_order_relaxed);
+    staged_gpu_payload_.store(0, std::memory_order_release);
     report_consumed_.store(false, std::memory_order_release);
     state_.store(TriggerState::COOLDOWN, std::memory_order_release);
+    writer_lock_.clear(std::memory_order_release);
 }
 
 bool TriggerEngine::try_attach_pid(uint32_t pid) noexcept {
-    uint64_t expected = target_state_.load(std::memory_order_acquire);
-    while (true) {
-        const uint32_t cur_pid = static_cast<uint32_t>(expected >> 32);
-        const bool waiting = (expected & 1ULL) != 0;
-
-        // Idempotent success: already attached to this exact PID
-        if (!waiting && cur_pid == pid) {
-            return true;
-        }
-        if (!waiting) return false; // Attached to a different PID
-        if (cur_pid != 0) return false; // Monitor-all (should not happen in waiting state)
-
-        const uint64_t desired = (static_cast<uint64_t>(pid) << 32) | 0ULL;
-        if (target_state_.compare_exchange_weak(expected, desired,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
-            last_detached_pid_.store(0, std::memory_order_release);
-            on_target_changed(pid);
-            return true;
-        }
+    while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
+        cpu_pause();
     }
+    const uint64_t current = target_state_.load(std::memory_order_acquire);
+    const uint32_t cur_pid = static_cast<uint32_t>(current >> 32);
+    const bool waiting = (current & 1ULL) != 0;
+
+    // Idempotent success: already attached to this exact PID
+    if (!waiting && cur_pid == pid) {
+        target_transition_lock_.clear(std::memory_order_release);
+        return true;
+    }
+    if (!waiting || cur_pid != 0) {
+        target_transition_lock_.clear(std::memory_order_release);
+        return false; // Attached to a different PID or non-zero waiting state
+    }
+
+    const uint64_t desired = (static_cast<uint64_t>(pid) << 32) | 0ULL;
+    target_state_.store(desired, std::memory_order_release);
+    last_detached_pid_.store(0, std::memory_order_release);
+    on_target_changed(pid);
+    target_transition_lock_.clear(std::memory_order_release);
+    return true;
 }
 
 bool TriggerEngine::try_detach_pid(uint32_t pid) noexcept {
     if (config_.target_process_name.empty()) return false; // monitor-all mode: no-op
-    uint64_t expected = target_state_.load(std::memory_order_acquire);
-    while (true) {
-        const uint32_t cur_pid = static_cast<uint32_t>(expected >> 32);
-        const bool waiting = (expected & 1ULL) != 0;
-        if (waiting) {
-            // Idempotent success: already waiting and matches the PID that was detached
-            return (last_detached_pid_.load(std::memory_order_acquire) == pid);
-        }
-        if (cur_pid != pid) return false;
-        const uint64_t desired = (0ULL << 32) | 1ULL;
-        if (target_state_.compare_exchange_weak(expected, desired,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
-            last_detached_pid_.store(pid, std::memory_order_release);
-            on_target_changed(0);
-            return true;
-        }
+    while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
+        cpu_pause();
     }
+    const uint64_t current = target_state_.load(std::memory_order_acquire);
+    const uint32_t cur_pid = static_cast<uint32_t>(current >> 32);
+    const bool waiting = (current & 1ULL) != 0;
+    if (waiting) {
+        // Idempotent success: already waiting and matches the PID that was detached
+        const bool was_this_pid = (last_detached_pid_.load(std::memory_order_acquire) == pid);
+        target_transition_lock_.clear(std::memory_order_release);
+        return was_this_pid;
+    }
+    if (cur_pid != pid) {
+        target_transition_lock_.clear(std::memory_order_release);
+        return false;
+    }
+    const uint64_t desired = (0ULL << 32) | 1ULL;
+    target_state_.store(desired, std::memory_order_release);
+    last_detached_pid_.store(pid, std::memory_order_release);
+    on_target_changed(0);
+    target_transition_lock_.clear(std::memory_order_release);
+    return true;
 }
 
 bool TriggerEngine::on_process_launched(uint32_t pid, std::string_view process_name) noexcept {

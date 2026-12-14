@@ -4,6 +4,7 @@
 #include <iostream>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <vector>
 #include <string>
@@ -259,6 +260,41 @@ static void test_csv_export_to_file_flush_and_error() {
     std::cout << "  -> CSV export_to_file flush and error handling PASSED.\n";
 }
 
+static void test_csv_locale_independence_and_restoration() {
+    std::cout << "[TEST] Validating CSV locale independence & StreamStateRestorer locale restore (C3-11)...\n";
+
+    struct CommaDecimalNumpunct : std::numpunct<char> {
+    protected:
+        char do_decimal_point() const override { return ','; }
+        char do_thousands_sep() const override { return '.'; }
+        std::string do_grouping() const override { return "\3"; }
+    };
+
+    stuttometer::DiagnosticReport report{};
+    stuttometer::FrameTimelinePoint pt{};
+    pt.frame_index = 1;
+    pt.relative_index = 0;
+    pt.qpc_timestamp = 1100000;
+    pt.duration_ms = 45.1234;
+    pt.offset_from_trigger_ms = -16.6667;
+    report.frame_timeline.push_back(pt);
+
+    std::ostringstream ss;
+    ss.imbue(std::locale(std::locale::classic(), new CommaDecimalNumpunct()));
+
+    stuttometer::csv::export_to_stream(report, ss);
+    const std::string csv_out = ss.str();
+    STUTTO_ASSERT(csv_out.find("1100000,45.1234,-16.6667") != std::string::npos);
+
+    // Verify StreamStateRestorer restored the caller's custom locale
+    ss.str("");
+    ss.clear();
+    ss << 1234.5;
+    STUTTO_ASSERT(ss.str() == "1.234,5");
+
+    std::cout << "  -> CSV locale independence & restoration (C3-11) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer CSV Exporter Unit Tests ===\n";
     try {
@@ -267,6 +303,7 @@ int main() {
         test_csv_field_escaping();
         test_csv_stream_state_preservation();
         test_csv_export_to_file_flush_and_error();
+        test_csv_locale_independence_and_restoration();
         std::cout << ">>> All CSV Exporter tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

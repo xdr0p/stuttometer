@@ -507,6 +507,154 @@ static void test_annotation_utf8_truncation_and_redact_addresses() {
     std::cout << "  -> UTF-8 annotation truncation & redact_addresses plumbing PASSED.\n";
 }
 
+static void test_raw_window_redact_addresses_all_categories() {
+    std::cout << "[TEST] Verifying raw_window --redact-addresses across all 7 categories (C3-1)...\n";
+
+    stuttometer::DiagnosticReport rep{};
+    rep.trigger.target_pid = 4321;
+    rep.trigger.duration_ms = 40.0;
+    rep.target_process = "Game.exe";
+    std::vector<stuttometer::DiagnosticReport> reports{rep};
+    stuttometer::BenchmarkSummary summary{};
+    summary.target_pid = 4321;
+    summary.target_process = "Game.exe";
+
+    auto make_rec = [](stuttometer::EventCategory cat, uint64_t p, uint64_t aux) {
+        stuttometer::EtwEventRecord r{};
+        r.category = static_cast<uint16_t>(cat);
+        r.pid = 4321;
+        r.payload.payload_u64 = p;
+        r.auxiliary_data = aux;
+        return r;
+    };
+
+    const std::vector<stuttometer::EtwEventRecord> recs{
+        make_rec(stuttometer::EventCategory::DPC,               0xFFFFF80100001111ULL, 0xFFFFF80100002222ULL),
+        make_rec(stuttometer::EventCategory::ISR,               0xFFFFF80100003333ULL, 0xFFFFF80100004444ULL),
+        make_rec(stuttometer::EventCategory::PROFILE,           0xFFFFF80100005555ULL, 0xFFFFF80100006666ULL),
+        make_rec(stuttometer::EventCategory::MEM_VIRTUAL_ALLOC, 0x00007FF600007777ULL, 1048576ULL),
+        make_rec(stuttometer::EventCategory::DISK,              0xFFFF918E00008888ULL, 65536ULL),
+        make_rec(stuttometer::EventCategory::PAGE_FAULT,        0x00007FF600009999ULL, 4096ULL),
+        make_rec(stuttometer::EventCategory::DXGI,              0x0000000100000200ULL, 0x0000000012345678ULL)
+    };
+    std::vector<std::vector<stuttometer::EtwEventRecord>> raw_windows{recs};
+
+    // redact_addresses = true
+    std::string out_ra;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_ra, reports, summary, /*redact=*/true, nullptr, nullptr, &raw_windows, /*redact_addresses=*/true
+    ));
+    const auto j_ra = nlohmann::json::parse(out_ra);
+    const auto& rw_ra = j_ra["reports"][0]["raw_window"];
+    STUTTO_ASSERT(rw_ra.size() == 7);
+
+    // DPC, ISR, PROFILE: both p and aux zeroed
+    for (size_t i = 0; i < 3; ++i) {
+        STUTTO_ASSERT(rw_ra[i]["p"].get<uint64_t>() == 0ULL);
+        STUTTO_ASSERT(rw_ra[i]["aux"].get<uint64_t>() == 0ULL);
+    }
+    // MEM_VIRTUAL_ALLOC, DISK, PAGE_FAULT: p zeroed, aux (size) preserved
+    for (size_t i = 3; i < 6; ++i) {
+        STUTTO_ASSERT(rw_ra[i]["p"].get<uint64_t>() == 0ULL);
+        STUTTO_ASSERT(rw_ra[i]["aux"].get<uint64_t>() == recs[i].auxiliary_data);
+    }
+    // DXGI control: both p and aux preserved
+    STUTTO_ASSERT(rw_ra[6]["p"].get<uint64_t>() == recs[6].payload.payload_u64);
+    STUTTO_ASSERT(rw_ra[6]["aux"].get<uint64_t>() == recs[6].auxiliary_data);
+
+    // redact_addresses = false: all 7 preserve original p and aux
+    std::string out_no_ra;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_no_ra, reports, summary, /*redact=*/true, nullptr, nullptr, &raw_windows, /*redact_addresses=*/false
+    ));
+    const auto j_no = nlohmann::json::parse(out_no_ra);
+    const auto& rw_no = j_no["reports"][0]["raw_window"];
+    STUTTO_ASSERT(rw_no.size() == 7);
+    for (size_t i = 0; i < 7; ++i) {
+        STUTTO_ASSERT(rw_no[i]["p"].get<uint64_t>() == recs[i].payload.payload_u64);
+        STUTTO_ASSERT(rw_no[i]["aux"].get<uint64_t>() == recs[i].auxiliary_data);
+    }
+
+    std::cout << "  -> raw_window --redact-addresses all 7 categories (C3-1) PASSED.\n";
+}
+
+static void test_bundle_invalid_utf8_and_atomic_export() {
+    std::cout << "[TEST] Verifying SessionBundle invalid UTF-8 replacement & atomic temp+rename export (C3-6)...\n";
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c3_6_bundle";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    stuttometer::DiagnosticReport rep{};
+    rep.target_process = "Bad\xFF\xFEGame.exe";
+    rep.trigger.target_pid = 1234;
+    rep.trigger.duration_ms = 50.0;
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "dpc_isr_spike";
+    diag.summary = "Summary with \xFF\xFE bytes";
+    rep.diagnoses.push_back(diag);
+
+    stuttometer::BenchmarkSummary summary{};
+    summary.target_pid = 1234;
+    summary.target_process = "Bad\xFF\xFEGame.exe";
+
+    // 1. SessionBundleWriter handles invalid UTF-8 without throwing
+    const auto jsonl_path = tmp_dir / "bad_utf8.jsonl";
+    {
+        stuttometer::SessionBundleWriter writer;
+        STUTTO_ASSERT(writer.open(jsonl_path, nlohmann::json::object(), false, 20, false, false));
+        STUTTO_ASSERT(writer.write_report(rep, true));
+        STUTTO_ASSERT(writer.write_summary(summary));
+        writer.close();
+    }
+    {
+        std::ifstream ifs(jsonl_path);
+        std::string line;
+        int parsed = 0;
+        while (std::getline(ifs, line)) {
+            if (line.empty()) continue;
+            auto j = nlohmann::json::parse(line);
+            STUTTO_ASSERT(j.is_object());
+            ++parsed;
+        }
+        STUTTO_ASSERT(parsed == 3);
+    }
+
+    // 2. SessionBundleExporter::export_session atomic overwrite leaves zero *.tmp.* files
+    const auto dst_file = tmp_dir / "session.json";
+    {
+        std::ofstream seed(dst_file);
+        seed << "old_content";
+    }
+    std::vector<stuttometer::DiagnosticReport> reports{rep};
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session(dst_file, reports, summary, false));
+    {
+        std::ifstream ifs(dst_file);
+        const auto j = nlohmann::json::parse(ifs);
+        STUTTO_ASSERT(j["reports"].size() == 1);
+    }
+    auto count_tmp_files = [&]() {
+        int count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+            if (entry.path().filename().string().find(".tmp.") != std::string::npos) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    STUTTO_ASSERT(count_tmp_files() == 0);
+
+    // 3. Exporting to an existing directory path fails cleanly and leaves zero *.tmp.* files
+    const auto existing_dir = tmp_dir / "existing_dir";
+    std::filesystem::create_directories(existing_dir, ec);
+    STUTTO_ASSERT(!stuttometer::SessionBundleExporter::export_session(existing_dir, reports, summary, false));
+    STUTTO_ASSERT(count_tmp_files() == 0);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> SessionBundle invalid UTF-8 & atomic export (C3-6) PASSED.\n";
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
@@ -515,6 +663,8 @@ int main() {
     test_summary_pid_correlation_and_string_scrubbing();
     test_config_snapshot_nested_arrays_and_strings();
     test_annotation_utf8_truncation_and_redact_addresses();
+    test_raw_window_redact_addresses_all_categories();
+    test_bundle_invalid_utf8_and_atomic_export();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

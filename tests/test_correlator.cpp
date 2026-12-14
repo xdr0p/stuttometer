@@ -3114,6 +3114,213 @@ int main() {
             STUTTO_ASSERT(rep.attribution_pid == restarted_dwm_pid);
             std::cout << "  -> CorrelateOptions::dwm_pid override PASSED.\n";
         }
+        {
+            std::cout << "[TEST] Validating DPC vs ISR independent dominance thresholds (C2-5)...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t base_qpc = 2000000000ULL;
+            const uint32_t pid = 7788;
+            const uint32_t tid = 9911;
+            const uint8_t cpu_core = 2;
+
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+            stuttometer::CorrelateOptions opts{};
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::KERNEL_FRAME_STALL;
+            trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            trig.trigger_timestamp_qpc = base_qpc;
+            trig.duration_ms = 200.0;
+            trig.baseline_avg_ms = 16.67;
+            trig.target_pid = pid;
+            trig.target_tid = tid;
+            trig.cpu_index = cpu_core;
+
+            auto has_hyp = [](const stuttometer::DiagnosticReport& rep, const char* name) {
+                for (const auto& d : rep.diagnoses) {
+                    if (d.hypothesis == name) return true;
+                }
+                return false;
+            };
+
+            // 1. DPC 1500 us (1.5x DPC threshold 1000 us, < 2000 us dominance):
+            //    must NOT veto gpu_pipeline_stall and must NOT set stutter_evidence_dominant
+            {
+                auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
+                    {10.0, 50.0, 12.0, 65.0, 15.0, 70.0});
+                stuttometer::EtwEventRecord dpc{};
+                dpc.category = static_cast<uint16_t>(stuttometer::EventCategory::DPC);
+                dpc.cpu_index = cpu_core;
+                dpc.duration_us = 1500;
+                dpc.qpc_timestamp = base_qpc - stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+                snap.push_back(dpc);
+
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts, pctx);
+                STUTTO_ASSERT(has_hyp(rep, "dpc_isr_spike"));
+                STUTTO_ASSERT(has_hyp(rep, "gpu_pipeline_stall"));
+                STUTTO_ASSERT(rep.event_context.stutter_evidence_dominant == false);
+            }
+
+            // 2. ISR 1100 us (2.2x ISR threshold 500 us, >= 1000 us dominance):
+            //    MUST veto gpu_pipeline_stall AND set stutter_evidence_dominant == true (GAMEPLAY)
+            {
+                auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
+                    {10.0, 50.0, 12.0, 65.0, 15.0, 70.0});
+                stuttometer::EtwEventRecord isr{};
+                isr.category = static_cast<uint16_t>(stuttometer::EventCategory::ISR);
+                isr.cpu_index = cpu_core;
+                isr.duration_us = 1100;
+                isr.qpc_timestamp = base_qpc - stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+                snap.push_back(isr);
+
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts, pctx);
+                STUTTO_ASSERT(has_hyp(rep, "dpc_isr_spike"));
+                STUTTO_ASSERT(!has_hyp(rep, "gpu_pipeline_stall"));
+                STUTTO_ASSERT(rep.event_context.stutter_evidence_dominant == true);
+                STUTTO_ASSERT(rep.event_context.classification == stuttometer::EventContextClass::GAMEPLAY);
+            }
+            std::cout << "  -> DPC vs ISR independent dominance thresholds (C2-5) PASSED.\n";
+        }
+        {
+            std::cout << "[TEST] Validating CSwitch initiation pruning & abs(offset_ms) tie-break (C2-6)...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+            const uint64_t trig_qpc = 1000000000ULL;
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::ProviderContext pctx{};
+
+            auto find_cs = [](const stuttometer::DiagnosticReport& rep) -> const stuttometer::Diagnosis* {
+                for (const auto& d : rep.diagnoses) {
+                    if (d.hypothesis == "context_switch_interference") return &d;
+                }
+                return nullptr;
+            };
+
+            // 1. Sub-threshold resumed preemption: initiation pruned -> no context_switch_interference
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::MANUAL;
+                trig.trigger_timestamp_qpc = trig_qpc;
+                trig.duration_ms = 40.0;
+                trig.target_pid = 1234;
+                trig.target_tid = 2222;
+
+                stuttometer::EtwEventRecord init_ev{};
+                init_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                init_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(20.0, qpc_freq);
+                init_ev.pid = 9999;
+                init_ev.tid = 8888;
+                init_ev.payload.cswitch.prev_pid = 1234;
+                init_ev.payload.cswitch.prev_tid = 2222;
+                init_ev.flags = 0; // involuntary
+
+                stuttometer::EtwEventRecord resume_ev{};
+                resume_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                resume_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(19.0, qpc_freq);
+                resume_ev.pid = 1234;
+                resume_ev.tid = 2222;
+                resume_ev.duration_us = 1000; // < 5000 us threshold
+                resume_ev.payload.cswitch.prev_pid = 9999;
+                resume_ev.payload.cswitch.prev_tid = 8888;
+
+                auto rep = correlator.correlate({init_ev, resume_ev}, trig, qpc_freq, pctx);
+                STUTTO_ASSERT(find_cs(rep) == nullptr);
+            }
+
+            // 2. Above-threshold resumed preemption: initiation pruned, resumption kept alone
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::MANUAL;
+                trig.trigger_timestamp_qpc = trig_qpc;
+                trig.duration_ms = 40.0;
+                trig.target_pid = 1234;
+                trig.target_tid = 2222;
+
+                stuttometer::EtwEventRecord init_ev{};
+                init_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                init_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(20.0, qpc_freq);
+                init_ev.pid = 9999;
+                init_ev.tid = 8888;
+                init_ev.payload.cswitch.prev_pid = 1234;
+                init_ev.payload.cswitch.prev_tid = 2222;
+
+                stuttometer::EtwEventRecord resume_ev{};
+                resume_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                resume_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+                resume_ev.pid = 1234;
+                resume_ev.tid = 2222;
+                resume_ev.duration_us = 15000; // >= 5000 us
+                resume_ev.payload.cswitch.prev_pid = 9999;
+                resume_ev.payload.cswitch.prev_tid = 8888;
+
+                auto rep = correlator.correlate({init_ev, resume_ev}, trig, qpc_freq, pctx);
+                const auto* cs = find_cs(rep);
+                STUTTO_ASSERT(cs != nullptr);
+                STUTTO_ASSERT(cs->evidence.size() == 1);
+                STUTTO_ASSERT(cs->evidence[0].is_initiation == false);
+                STUTTO_ASSERT(cs->evidence[0].duration_us == 15000);
+            }
+
+            // 3. Un-resumed initiation retained
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::MANUAL;
+                trig.trigger_timestamp_qpc = trig_qpc;
+                trig.duration_ms = 40.0;
+                trig.target_pid = 1234;
+                trig.target_tid = 2222;
+
+                stuttometer::EtwEventRecord init_ev{};
+                init_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                init_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+                init_ev.pid = 9999;
+                init_ev.tid = 8888;
+                init_ev.payload.cswitch.prev_pid = 1234;
+                init_ev.payload.cswitch.prev_tid = 2222;
+
+                auto rep = correlator.correlate({init_ev}, trig, qpc_freq, pctx);
+                const auto* cs = find_cs(rep);
+                STUTTO_ASSERT(cs != nullptr);
+                STUTTO_ASSERT(cs->evidence.size() == 1);
+                STUTTO_ASSERT(cs->evidence[0].is_initiation == true);
+            }
+
+            // 4. Tie-break duration_us == 0 by abs(offset_ms): -3ms sorts ahead of -40ms
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::MANUAL;
+                trig.trigger_timestamp_qpc = trig_qpc;
+                trig.duration_ms = 40.0;
+                trig.target_pid = 1234;
+                trig.target_tid = 0;
+
+                stuttometer::EtwEventRecord far_ev{};
+                far_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                far_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(40.0, qpc_freq);
+                far_ev.pid = 9999;
+                far_ev.tid = 8881;
+                far_ev.payload.cswitch.prev_pid = 1234;
+                far_ev.payload.cswitch.prev_tid = 2222;
+
+                stuttometer::EtwEventRecord near_ev{};
+                near_ev.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                near_ev.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(3.0, qpc_freq);
+                near_ev.pid = 9999;
+                near_ev.tid = 8882;
+                near_ev.payload.cswitch.prev_pid = 1234;
+                near_ev.payload.cswitch.prev_tid = 2223;
+
+                auto rep = correlator.correlate({far_ev, near_ev}, trig, qpc_freq, pctx);
+                const auto* cs = find_cs(rep);
+                STUTTO_ASSERT(cs != nullptr);
+                STUTTO_ASSERT(cs->evidence.size() == 2);
+                STUTTO_ASSERT(cs->evidence[0].secondary_tid == 2223);
+                STUTTO_ASSERT(cs->evidence[1].secondary_tid == 2222);
+            }
+            std::cout << "  -> CSwitch initiation pruning & abs(offset_ms) tie-break (C2-6) PASSED.\n";
+        }
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

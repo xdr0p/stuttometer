@@ -2,11 +2,13 @@
 #include "stuttometer/internal/stream_utils.hpp"
 #include <fstream>
 #include <iomanip>
+#include <locale>
 
 namespace stuttometer::csv {
 
 void export_to_stream(const DiagnosticReport& report, std::ostream& out) {
     StreamStateRestorer restorer(out);
+    out.imbue(std::locale::classic());
     out << escape_csv_field("frame_index") << ','
         << escape_csv_field("relative_index") << ','
         << escape_csv_field("qpc_timestamp") << ','

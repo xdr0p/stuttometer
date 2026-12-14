@@ -444,7 +444,7 @@ public:
     }
 
     // Must be called prior to start(). Pointer must remain valid for the session lifetime.
-    void set_ndjson_writer(NdjsonWriter* writer) noexcept;
+    void set_ndjson_writer(NdjsonWriter* writer);
 
     // Test hook for testing on_event_record in unit tests without starting live ETW sessions
     void set_running_for_test(bool r) noexcept {
@@ -464,20 +464,38 @@ public:
     // Synchronously flushes kernel and user buffers
     void flush_buffers() noexcept;
 
-    // Highest QPC timestamp processed by consumer thread(s)
+    // Minimum processed QPC watermark across active live consumer thread(s) for deterministic
+    // post-trigger draining (or test_last_processed_qpc_ when no live session is active).
+    // Trade-off: when the kernel session is completely quiet during a trigger, min(user, kernel)
+    // burns the full POST_TRIGGER_DRAIN_BUDGET_MS (30 ms) off the hot path — acceptable
+    // per-report latency for complete kernel evidence.
     uint64_t last_processed_qpc() const noexcept {
-        return last_processed_qpc_.load(std::memory_order_acquire);
+        const bool user_active = is_user_session_active();
+        const bool kernel_active = is_kernel_session_active();
+        if (user_active && kernel_active) {
+            return std::min(
+                user_last_processed_qpc_.load(std::memory_order_acquire),
+                kernel_last_processed_qpc_.load(std::memory_order_acquire)
+            );
+        }
+        if (user_active) {
+            return user_last_processed_qpc_.load(std::memory_order_acquire);
+        }
+        if (kernel_active) {
+            return kernel_last_processed_qpc_.load(std::memory_order_acquire);
+        }
+        return test_last_processed_qpc_.load(std::memory_order_acquire);
     }
 
     bool is_running() const noexcept { return running_.load(std::memory_order_relaxed); }
-    bool is_user_session_active() const noexcept { 
-        return user_session_handle_.load(std::memory_order_relaxed) != 0 && !user_consumer_failed(); 
+    bool is_user_session_active() const noexcept {
+        return user_session_handle_.load(std::memory_order_acquire) != 0 && !user_consumer_failed();
     }
-    bool is_kernel_session_active() const noexcept { 
-        return kernel_session_handle_.load(std::memory_order_relaxed) != 0 && !kernel_consumer_failed(); 
+    bool is_kernel_session_active() const noexcept {
+        return kernel_session_handle_.load(std::memory_order_acquire) != 0 && !kernel_consumer_failed();
     }
-    bool user_consumer_failed() const noexcept { return user_consumer_failed_.load(std::memory_order_relaxed); }
-    bool kernel_consumer_failed() const noexcept { return kernel_consumer_failed_.load(std::memory_order_relaxed); }
+    bool user_consumer_failed() const noexcept { return user_consumer_failed_.load(std::memory_order_acquire); }
+    bool kernel_consumer_failed() const noexcept { return kernel_consumer_failed_.load(std::memory_order_acquire); }
     bool consumer_failed() const noexcept { return user_consumer_failed() || kernel_consumer_failed(); }
 
     uint32_t events_lost() const noexcept { 
@@ -531,11 +549,7 @@ public:
     static void WINAPI on_event_record(PEVENT_RECORD p_event);
 
     void update_sync_time_for_test(uint64_t utc, uint64_t qpc) noexcept {
-        const uint64_t s = sync_time_seq_.load(std::memory_order_relaxed);
-        sync_time_seq_.store(s + 1, std::memory_order_release);
-        sync_time_utc_.store(utc, std::memory_order_relaxed);
-        sync_time_qpc_.store(qpc, std::memory_order_relaxed);
-        sync_time_seq_.store(s + 2, std::memory_order_release);
+        update_sync_time(utc, qpc);
     }
 
     void read_sync_time(uint64_t& out_utc, uint64_t& out_qpc) const noexcept {
@@ -548,6 +562,7 @@ public:
             }
             out_utc = sync_time_utc_.load(std::memory_order_relaxed);
             out_qpc = sync_time_qpc_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
             s2 = sync_time_seq_.load(std::memory_order_acquire);
         } while (s1 != s2);
     }
@@ -576,6 +591,7 @@ private:
     void handle_kernel_memory_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
     void handle_process_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
     void handle_nt_dpc_isr_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
+    void handle_nt_thread_event(PEVENT_RECORD p_event, const EventContext& ctx) noexcept;
     void handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
     void handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
     void handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
@@ -587,6 +603,16 @@ private:
     void emit_ndjson_only(const EtwEventRecord& rec) noexcept;
 
     std::atomic<NdjsonWriter*> ndjson_writer_{nullptr};
+
+    void update_sync_time(uint64_t utc, uint64_t qpc) noexcept {
+        const uint64_t s = sync_time_seq_.load(std::memory_order_relaxed);
+        sync_time_seq_.store(s + 1, std::memory_order_relaxed); // odd = write in progress
+        std::atomic_thread_fence(std::memory_order_release);
+        sync_time_utc_.store(utc, std::memory_order_relaxed);
+        sync_time_qpc_.store(qpc, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        sync_time_seq_.store(s + 2, std::memory_order_release); // even = published
+    }
 
     void active_flush_worker_loop();
     void drain_hotpath_warnings();
@@ -600,7 +626,9 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<uint32_t> target_pid_{0};
-    std::atomic<uint64_t> last_processed_qpc_{0};
+    std::atomic<uint64_t> user_last_processed_qpc_{0};
+    std::atomic<uint64_t> kernel_last_processed_qpc_{0};
+    std::atomic<uint64_t> test_last_processed_qpc_{0};
     std::atomic<uint64_t> recent_dwm_glitches_qpc_[DWM_DEDUP_BUFFER_SIZE]{};
     std::atomic<uint32_t> recent_dwm_glitch_idx_{0};
     std::atomic<uint64_t> sync_time_utc_{0};
@@ -633,6 +661,11 @@ private:
 
     std::atomic<bool> filetime_fallback_latched_{false};
     std::atomic<bool> filetime_fallback_pending_{false};
+
+    std::atomic<bool> process_start_layout_drift_latched_{false};
+    std::atomic<bool> process_start_layout_drift_pending_{false};
+    std::atomic<uint8_t> process_start_layout_drift_version_{0};
+    std::atomic<uint16_t> process_start_layout_drift_len_{0};
 
     std::atomic<bool> user_consumer_failed_{false};
     std::atomic<bool> kernel_consumer_failed_{false};

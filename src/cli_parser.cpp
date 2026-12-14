@@ -1,16 +1,63 @@
 #include "stuttometer/cli_parser.hpp"
 #include "stuttometer/gui_config.hpp"
 #include "stuttometer/trigger_engine.hpp"
+#include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/version.hpp"
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <iostream>
 #include <fstream>
+#include <sstream>
+#include <filesystem>
+#include <limits>
 #include <cstdio>
 #include <cmath>
 
 namespace stuttometer {
+
+namespace {
+
+CLI::Validator make_finite_range_validator(double lo, double hi) {
+    std::ostringstream desc;
+    desc << "Bounded to [" << lo << " - " << hi << "]";
+    return CLI::Validator(
+        [lo, hi](std::string& input) -> std::string {
+            double val = 0.0;
+            if (!CLI::detail::lexical_cast(input, val) || !std::isfinite(val) || val < lo || val > hi) {
+                std::ostringstream msg;
+                msg << "Value " << input << " not in finite range " << lo << " to " << hi;
+                return msg.str();
+            }
+            return {};
+        },
+        desc.str(),
+        "FINITE_RANGE"
+    );
+}
+
+CLI::Validator make_utf8_existing_file_validator() {
+    return CLI::Validator(
+        [](std::string& input) -> std::string {
+            if (input.empty()) {
+                return "File does not exist: " + input;
+            }
+            std::error_code ec;
+            const std::filesystem::path p(utf8_to_utf16(input));
+            if (!std::filesystem::exists(p, ec) || ec) {
+                return "File does not exist: " + input;
+            }
+            if (std::filesystem::is_directory(p, ec)) {
+                return "File is actually a directory: " + input;
+            }
+            return {};
+        },
+        "FILE",
+        "UTF8_EXISTING_FILE"
+    );
+}
+
+} // namespace
 
 CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_config, std::ostream& out, std::ostream& err) {
     // Future Profile Roadmap: User-defined thresholds can be ingested via JSON configuration profiles (e.g. --profile simracing.json).
@@ -71,13 +118,13 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
 
     // Group: Capture Window
     app.add_option("--window-ms", window_pre_ms, "Pre-trigger window duration in ms (default: 250)")
-       ->check(CLI::Range(50.0, 1000.0))
+       ->check(make_finite_range_validator(50.0, 1000.0))
        ->group("Capture Window");
     app.add_option("--post-trigger-ms", window_post_ms, "Post-trigger capture duration in ms (default: 30)")
-       ->check(CLI::Range(0.0, 200.0))
+       ->check(make_finite_range_validator(0.0, 200.0))
        ->group("Capture Window");
     app.add_option("--cooldown-ms", cooldown_ms, "Minimum cooldown between reports in ms (default: 1000)")
-       ->check(CLI::Range(100.0, 10000.0))
+       ->check(make_finite_range_validator(100.0, 10000.0))
        ->group("Capture Window");
     app.add_option("--buffer-slots", buffer_slots, "Ring buffer capacity in slots (default: 262144)")
        ->check(CLI::Range(MIN_BUFFER_SLOTS, MAX_BUFFER_SLOTS))
@@ -92,7 +139,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
        ->check(CLI::Range(1u, 50u))
        ->group("Detection");
     app.add_option("--present-threshold-ms", present_threshold_ms, present_thresh_help)
-       ->check(CLI::Range(2.0, 200.0))
+       ->check(make_finite_range_validator(2.0, 200.0))
        ->group("Detection");
     app.add_option("--trigger-mode", trigger_mode_str, "Frame trigger mode: hybrid, dynamic, static (default: hybrid)")
        ->group("Detection");
@@ -101,17 +148,17 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     app.add_flag("--high-refresh", high_refresh_preset, "Alias for --pacing-profile high-refresh")
        ->group("Detection");
     app.add_option("--spike-multiplier", spike_multiplier, "Relative stutter spike multiplier (default: 2.0)")
-       ->check(CLI::Range(1.2, 10.0))
+       ->check(make_finite_range_validator(1.2, 10.0))
        ->group("Detection");
     app.add_option("--min-spike-delta-ms", min_spike_delta_ms, "Minimum absolute spike delta in ms (default: 4.0)")
-       ->check(CLI::Range(1.0, 50.0))
+       ->check(make_finite_range_validator(1.0, 50.0))
        ->group("Detection");
     app.add_option("--min-report-severity", min_report_severity_str, "Minimum severity to trigger a correlated report: all, warning, danger (preset-dependent, balanced: warning)")
        ->group("Detection");
     app.add_flag("--judder-detection,!--no-judder", enable_judder, "Enable/disable cadence judder detection (default: enabled)")
        ->group("Detection");
     app.add_option("--judder-swing-ratio", judder_swing_ratio, "Judder cadence swing threshold ratio (preset-dependent, balanced: 0.50)")
-       ->check(CLI::Range(0.1, 1.0))
+       ->check(make_finite_range_validator(0.1, 1.0))
        ->group("Detection");
     app.add_flag("--transition-salience,!--no-transition-salience", enable_transition_salience,
         "Suppress loading-screen & state-transition stutters from OSD and benchmark totals (default: disabled)")
@@ -133,7 +180,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
        ->check(CLI::Range(1u, 500u))
        ->group("Thresholds");
     app.add_option("--smi-threshold-ms", smi_severity_threshold_ms, "Hardware SMI stall threshold in ms (default: 33.3)")
-       ->check(CLI::Range(10.0, 100.0))
+       ->check(make_finite_range_validator(10.0, 100.0))
        ->group("Thresholds");
     app.add_option("--d3d12-pso-threshold-ms", d3d12_pso_threshold_ms, "D3D12 PSO compilation threshold in ms (default: 5)")
        ->check(CLI::Range(1u, 500u))
@@ -189,7 +236,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     app.add_option("--tier", provider_tier, "Provider tier: minimal, standard, full (default: standard)")
        ->group("General");
     app.add_option("-c,--config", config_path, "Load settings from a JSON config file (CLI options override file values)")
-       ->check(CLI::ExistingFile)
+       ->check(make_utf8_existing_file_validator())
        ->group("General");
     app.add_flag("-r,--redact", redact, "Redact paths, usernames, and IDs (console also masks driver/address; JSON preserves them for replay unless --redact-addresses is set)")
        ->group("General");
@@ -234,14 +281,20 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     bool file_pacing_profile_is_custom = false;
     bool file_has_min_report_sev = false;
     bool file_has_osd_min_sev = false;
+    bool file_has_dwm_vblanks = false;
+    bool file_has_kernel_vblanks = false;
+    uint8_t dwm_min_missed_vblanks = 2;
+    uint8_t kernel_frame_stall_min_missed_vblanks = 2;
     const bool cli_has_valid_non_custom_preset =
         (app.count("--preset") > 0) &&
         (preset_str == "balanced" || preset_str == "competitive" ||
          preset_str == "conservative" || preset_str == "forensic");
+    const bool cli_has_pacing_profile_flag =
+        (app.count("--pacing-profile") > 0) || (app.count("--high-refresh") > 0);
     bool file_preset_fields_suppressed = false;
 
     if (!config_path.empty()) {
-        std::ifstream config_file(config_path);
+        std::ifstream config_file(std::filesystem::path(utf8_to_utf16(config_path)));
         if (!config_file.is_open()) {
             err << "[STUTTOMETER] Error: Failed to open config file: " << config_path << "\n";
             return CliParseResult::ERROR_USAGE;
@@ -275,6 +328,31 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
             }
         };
 
+        auto parse_u32_field = [&](const char* json_key, const char* cli_flag, uint32_t& target) -> bool {
+            if (!j.contains(json_key)) return true;
+            const auto& node = j[json_key];
+            if (!node.is_number_integer()) return true;
+            if (app.count(cli_flag) > 0) return true;
+            if (node.is_number_unsigned()) {
+                const uint64_t raw = node.get<uint64_t>();
+                if (raw > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                    err << "[STUTTOMETER] Error: Config value for '" << json_key << "' (" << cli_flag
+                        << ") out of range: " << raw << " (exceeds uint32_t max)\n";
+                    return false;
+                }
+                target = static_cast<uint32_t>(raw);
+            } else {
+                const int64_t raw = node.get<int64_t>();
+                if (raw < 0 || raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                    err << "[STUTTOMETER] Error: Config value for '" << json_key << "' (" << cli_flag
+                        << ") out of range: " << raw << " (must be non-negative uint32_t)\n";
+                    return false;
+                }
+                target = static_cast<uint32_t>(raw);
+            }
+            return true;
+        };
+
         if (j.contains("window_pre_ms") && j["window_pre_ms"].is_number()) {
             apply_if_unset("--window-ms", window_pre_ms, j["window_pre_ms"].get<double>());
         }
@@ -284,20 +362,12 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         if (j.contains("cooldown_ms") && j["cooldown_ms"].is_number()) {
             apply_if_unset("--cooldown-ms", cooldown_ms, j["cooldown_ms"].get<double>());
         }
-        if (j.contains("buffer_slots") && j["buffer_slots"].is_number_unsigned()) {
-            apply_if_unset("--buffer-slots", buffer_slots, j["buffer_slots"].get<uint32_t>());
-        }
-        if (j.contains("dpc_threshold_us") && j["dpc_threshold_us"].is_number_unsigned()) {
-            apply_if_unset("--dpc-threshold-us", dpc_threshold_us, j["dpc_threshold_us"].get<uint32_t>());
-        }
-        if (j.contains("isr_threshold_us") && j["isr_threshold_us"].is_number_unsigned()) {
-            apply_if_unset("--isr-threshold-us", isr_threshold_us, j["isr_threshold_us"].get<uint32_t>());
-        }
-        if (j.contains("disk_threshold_ms") && j["disk_threshold_ms"].is_number_unsigned()) {
-            apply_if_unset("--disk-threshold-ms", disk_threshold_ms, j["disk_threshold_ms"].get<uint32_t>());
-        }
-        if (j.contains("cswitch_preempt_ms") && j["cswitch_preempt_ms"].is_number_unsigned()) {
-            apply_if_unset("--cswitch-threshold-ms", cswitch_preempt_ms, j["cswitch_preempt_ms"].get<uint32_t>());
+        if (!parse_u32_field("buffer_slots", "--buffer-slots", buffer_slots) ||
+            !parse_u32_field("dpc_threshold_us", "--dpc-threshold-us", dpc_threshold_us) ||
+            !parse_u32_field("isr_threshold_us", "--isr-threshold-us", isr_threshold_us) ||
+            !parse_u32_field("disk_threshold_ms", "--disk-threshold-ms", disk_threshold_ms) ||
+            !parse_u32_field("cswitch_preempt_ms", "--cswitch-threshold-ms", cswitch_preempt_ms)) {
+            return CliParseResult::ERROR_USAGE;
         }
         if (j.contains("smi_severity_threshold_ms") && j["smi_severity_threshold_ms"].is_number()) {
             apply_if_unset("--smi-threshold-ms", smi_severity_threshold_ms, j["smi_severity_threshold_ms"].get<double>());
@@ -305,25 +375,17 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         if (j.contains("smi_threshold_manual") && j["smi_threshold_manual"].is_boolean()) {
             file_smi_threshold_manual = j["smi_threshold_manual"].get<bool>();
         }
-        if (j.contains("d3d12_pso_threshold_ms") && j["d3d12_pso_threshold_ms"].is_number_unsigned()) {
-            apply_if_unset("--d3d12-pso-threshold-ms", d3d12_pso_threshold_ms, j["d3d12_pso_threshold_ms"].get<uint32_t>());
-        }
-        if (j.contains("vram_demoted_threshold_mb") && j["vram_demoted_threshold_mb"].is_number_unsigned()) {
-            apply_if_unset("--vram-threshold-mb", vram_demoted_threshold_mb, j["vram_demoted_threshold_mb"].get<uint32_t>());
-        }
-        if (j.contains("mem_alloc_threshold_mb") && j["mem_alloc_threshold_mb"].is_number_unsigned()) {
-            apply_if_unset("--mem-alloc-threshold-mb", mem_alloc_threshold_mb, j["mem_alloc_threshold_mb"].get<uint32_t>());
-        }
-        if (j.contains("mem_trim_threshold_mb") && j["mem_trim_threshold_mb"].is_number_unsigned()) {
-            apply_if_unset("--mem-trim-threshold-mb", mem_trim_threshold_mb, j["mem_trim_threshold_mb"].get<uint32_t>());
-        }
-        if (j.contains("mem_physical_latency_us") && j["mem_physical_latency_us"].is_number_unsigned()) {
-            apply_if_unset("--mem-physical-latency-us", mem_physical_latency_us, j["mem_physical_latency_us"].get<uint32_t>());
+        if (!parse_u32_field("d3d12_pso_threshold_ms", "--d3d12-pso-threshold-ms", d3d12_pso_threshold_ms) ||
+            !parse_u32_field("vram_demoted_threshold_mb", "--vram-threshold-mb", vram_demoted_threshold_mb) ||
+            !parse_u32_field("mem_alloc_threshold_mb", "--mem-alloc-threshold-mb", mem_alloc_threshold_mb) ||
+            !parse_u32_field("mem_trim_threshold_mb", "--mem-trim-threshold-mb", mem_trim_threshold_mb) ||
+            !parse_u32_field("mem_physical_latency_us", "--mem-physical-latency-us", mem_physical_latency_us)) {
+            return CliParseResult::ERROR_USAGE;
         }
         if (j.contains("spike_multiplier") && j["spike_multiplier"].is_number()) {
             if (cli_has_valid_non_custom_preset) {
                 file_preset_fields_suppressed = true;
-            } else {
+            } else if (!(cli_has_pacing_profile_flag && app.count("--spike-multiplier") == 0)) {
                 apply_if_unset("--spike-multiplier", spike_multiplier, j["spike_multiplier"].get<double>());
                 if (app.count("--spike-multiplier") == 0) file_has_spike_mult = true;
             }
@@ -331,7 +393,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         if (j.contains("min_spike_delta_ms") && j["min_spike_delta_ms"].is_number()) {
             if (cli_has_valid_non_custom_preset) {
                 file_preset_fields_suppressed = true;
-            } else {
+            } else if (!(cli_has_pacing_profile_flag && app.count("--min-spike-delta-ms") == 0)) {
                 apply_if_unset("--min-spike-delta-ms", min_spike_delta_ms, j["min_spike_delta_ms"].get<double>());
                 if (app.count("--min-spike-delta-ms") == 0) file_has_min_delta = true;
             }
@@ -356,6 +418,34 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
                 }
                 judder_min_alternations = static_cast<uint32_t>(raw_alt);
                 file_has_judder_alt = true;
+            }
+        }
+        if (j.contains("dwm_min_missed_vblanks") && j["dwm_min_missed_vblanks"].is_number_integer()) {
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else {
+                const int64_t raw_dwm = j["dwm_min_missed_vblanks"].get<int64_t>();
+                if (raw_dwm < 1 || raw_dwm > 50) {
+                    err << "[STUTTOMETER] Error: Config value for 'dwm_min_missed_vblanks' out of range: "
+                        << raw_dwm << " (valid: 1 - 50)\n";
+                    return CliParseResult::ERROR_USAGE;
+                }
+                dwm_min_missed_vblanks = static_cast<uint8_t>(raw_dwm);
+                file_has_dwm_vblanks = true;
+            }
+        }
+        if (j.contains("kernel_frame_stall_min_missed_vblanks") && j["kernel_frame_stall_min_missed_vblanks"].is_number_integer()) {
+            if (cli_has_valid_non_custom_preset) {
+                file_preset_fields_suppressed = true;
+            } else {
+                const int64_t raw_kern = j["kernel_frame_stall_min_missed_vblanks"].get<int64_t>();
+                if (raw_kern < 1 || raw_kern > 50) {
+                    err << "[STUTTOMETER] Error: Config value for 'kernel_frame_stall_min_missed_vblanks' out of range: "
+                        << raw_kern << " (valid: 1 - 50)\n";
+                    return CliParseResult::ERROR_USAGE;
+                }
+                kernel_frame_stall_min_missed_vblanks = static_cast<uint8_t>(raw_kern);
+                file_has_kernel_vblanks = true;
             }
         }
         if (j.contains("enable_judder_detection") && j["enable_judder_detection"].is_boolean()) {
@@ -399,7 +489,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         }
         if (j.contains("min_fps_threshold") && j["min_fps_threshold"].is_number()) {
             double fps = j["min_fps_threshold"].get<double>();
-            if (fps > 0.0) {
+            if (std::isfinite(fps) && fps > 0.0) {
                 if (!file_present_threshold_manual_explicit_false) {
                     file_has_valid_min_fps = true;
                     apply_if_unset("--present-threshold-ms", present_threshold_ms, fps_to_present_threshold_ms(fps));
@@ -484,7 +574,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         };
 
         for (const auto& rp : ranged_params) {
-            if (rp.val < rp.min_v || rp.val > rp.max_v) {
+            if (!std::isfinite(rp.val) || rp.val < rp.min_v || rp.val > rp.max_v) {
                 err << "[STUTTOMETER] Error: Config value for '" << rp.json_key << "' (" << rp.cli_flag
                     << ") out of range: " << rp.val << " (valid: " << rp.min_v << " - " << rp.max_v << ")\n";
                 return CliParseResult::ERROR_USAGE;
@@ -564,6 +654,12 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     if (!has_swing_ratio_effective) {
         judder_swing_ratio = trig_defaults.judder_swing_ratio;
     }
+    if (!file_has_dwm_vblanks) {
+        dwm_min_missed_vblanks = trig_defaults.dwm_min_missed_vblanks;
+    }
+    if (!file_has_kernel_vblanks) {
+        kernel_frame_stall_min_missed_vblanks = trig_defaults.kernel_frame_stall_min_missed_vblanks;
+    }
 
     // 2. Apply explicit or file-sourced pacing profile
     if (file_pacing_profile_is_custom && !has_pacing_profile && !has_high_refresh) {
@@ -583,6 +679,31 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         resolved_profile = PacingProfile::HIGH_REFRESH;
     } else if (has_spike_mult_effective || has_min_delta_effective) {
         resolved_profile = PacingProfile::CUSTOM;
+    }
+
+    // Demote resolved_profile to CUSTOM on explicit CLI override, or when file-sourced
+    // spike/delta values diverge from a non-custom file pacing_profile's defaults.
+    if ((has_spike_mult_effective || has_min_delta_effective) && (has_pacing_profile_effective || has_high_refresh)) {
+        if (has_spike_mult || has_min_delta) {
+            resolved_profile = PacingProfile::CUSTOM;
+            err << "[Config] Note: Explicit parameter override active; operating in CUSTOM profile.\n";
+        } else if (file_has_pacing_profile && !file_pacing_profile_is_custom) {
+            double prof_mult = DEFAULT_SPIKE_MULTIPLIER;
+            double prof_delta = DEFAULT_MIN_SPIKE_DELTA_MS;
+            if (resolved_profile == PacingProfile::HIGH_REFRESH) {
+                prof_mult = HIGH_REFRESH_SPIKE_MULTIPLIER;
+                prof_delta = HIGH_REFRESH_MIN_DELTA_MS;
+            } else if (resolved_profile == PacingProfile::CONSERVATIVE) {
+                prof_mult = CONSERVATIVE_SPIKE_MULTIPLIER;
+                prof_delta = CONSERVATIVE_MIN_DELTA_MS;
+            }
+            const bool file_mult_diverges = file_has_spike_mult && (std::abs(spike_multiplier - prof_mult) >= 1e-9);
+            const bool file_delta_diverges = file_has_min_delta && (std::abs(min_spike_delta_ms - prof_delta) >= 1e-9);
+            if (file_mult_diverges || file_delta_diverges) {
+                resolved_profile = PacingProfile::CUSTOM;
+                err << "[Config] Note: Explicit parameter override active; operating in CUSTOM profile.\n";
+            }
+        }
     }
 
     // 3. Apply explicit threshold flags
@@ -607,7 +728,10 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         const bool preset_intact =
             (resolved_profile == expected_gc.pacing_profile) &&
             (std::abs(judder_swing_ratio - expected_gc.judder_swing_ratio) < 1e-9) &&
-            (judder_min_alternations == expected_gc.judder_min_alternations);
+            (judder_min_alternations == expected_gc.judder_min_alternations) &&
+            (resolved_min_report_sev == expected_gc.min_report_severity) &&
+            (dwm_min_missed_vblanks == expected_gc.dwm_min_missed_vblanks) &&
+            (kernel_frame_stall_min_missed_vblanks == expected_gc.kernel_frame_stall_min_missed_vblanks);
         if (!preset_intact) {
             err << "[Config] Note: Config file values diverge from preset '"
                 << detection_preset_to_string(resolved_preset)
@@ -621,6 +745,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
             has_pacing_override_cli ||
             file_has_spike_mult || file_has_min_delta || file_has_swing_ratio ||
             file_has_judder_alt || file_has_pacing_profile ||
+            file_has_dwm_vblanks || file_has_kernel_vblanks ||
             (app.count("--present-threshold-ms") > 0) || file_present_threshold_manual ||
             (app.count("--min-report-severity") > 0) || file_has_min_report_sev;
         if (!any_override) {
@@ -628,11 +753,6 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
                 << "Using CUSTOM preset defaults (auto-adaptive pacing, 2.0x spike, 4.0ms delta). "
                 << "Supply explicit overrides (e.g. --spike-multiplier, --min-spike-delta-ms) to customize.\n";
         }
-    }
-
-    if ((has_spike_mult_effective || has_min_delta_effective) && (has_pacing_profile_effective || has_high_refresh)) {
-        resolved_profile = PacingProfile::CUSTOM;
-        err << "[Config] Note: Explicit parameter override active; operating in CUSTOM profile.\n";
     }
 
     // Assign multiplier & delta based on resolved profile
@@ -756,8 +876,8 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     out_config.osd_min_severity_manual = has_osd_min_sev || file_has_osd_min_sev;
     out_config.judder_min_alternations = static_cast<uint8_t>(judder_min_alternations);
     out_config.judder_min_alternations_manual = has_judder_alt || file_has_judder_alt;
-    out_config.dwm_min_missed_vblanks = trig_defaults.dwm_min_missed_vblanks;
-    out_config.kernel_frame_stall_min_missed_vblanks = trig_defaults.kernel_frame_stall_min_missed_vblanks;
+    out_config.dwm_min_missed_vblanks = dwm_min_missed_vblanks;
+    out_config.kernel_frame_stall_min_missed_vblanks = kernel_frame_stall_min_missed_vblanks;
     out_config.target_pid_manual = (app.count("--target-pid") > 0);
     out_config.present_threshold_manual = (app.count("--present-threshold-ms") > 0) || file_present_threshold_manual;
     out_config.smi_threshold_manual = (app.count("--smi-threshold-ms") > 0) || file_smi_threshold_manual;
@@ -811,7 +931,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         eff["verbose"] = out_config.verbose;
         eff["quiet"] = out_config.quiet;
 
-        out << eff.dump(2) << "\n";
+        out << eff.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
         return CliParseResult::EXIT_HANDLED;
     }
 

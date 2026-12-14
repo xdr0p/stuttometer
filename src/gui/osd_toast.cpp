@@ -53,6 +53,23 @@ static HWND find_process_main_window(uint32_t target_pid) {
 
 
 
+static UINT query_monitor_dpi(HMONITOR hMon, HWND fallback_hwnd) noexcept {
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn s_get_dpi_for_monitor = []() noexcept -> GetDpiForMonitorFn {
+        HMODULE hShcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hShcore) return nullptr;
+        return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"));
+    }();
+    if (hMon && s_get_dpi_for_monitor) {
+        UINT dpi_x = 0, dpi_y = 0;
+        if (SUCCEEDED(s_get_dpi_for_monitor(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dpi_x, &dpi_y)) && dpi_y > 0) {
+            return dpi_y;
+        }
+    }
+    UINT dpi = fallback_hwnd ? GetDpiForWindow(fallback_hwnd) : 0;
+    return (dpi > 0) ? dpi : 96;
+}
+
 OsdToast::OsdToast() noexcept = default;
 
 OsdToast::~OsdToast() noexcept {
@@ -165,7 +182,7 @@ bool OsdToast::create(HINSTANCE hInst) noexcept {
             RegisterClassExW(&wc);
         });
 
-        DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         DWORD style = WS_POPUP;
 
         hwnd_ = CreateWindowExW(
@@ -180,6 +197,8 @@ bool OsdToast::create(HINSTANCE hInst) noexcept {
         if (!hwnd_) {
             return false;
         }
+
+        SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
 
         UINT dpi = GetDpiForWindow(hwnd_);
         recreate_fonts(dpi);
@@ -295,6 +314,12 @@ void OsdToast::on_timer() noexcept {
         const auto now = std::chrono::steady_clock::now();
         if (now >= display_deadline_) {
             hide();
+        } else {
+            const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                display_deadline_ - now
+            ).count();
+            const UINT next_ms = static_cast<UINT>((std::max<long long>)(10, remaining_ms));
+            timer_id_ = SetTimer(hwnd_, TIMER_ID, next_ms, nullptr);
         }
     } catch (...) {
     }
@@ -313,8 +338,7 @@ void OsdToast::update_position(OsdPosition position, uint32_t target_pid) noexce
         GetMonitorInfoW(hMon, &mi);
         RECT work_area = mi.rcWork;
 
-        UINT dpi = GetDpiForWindow(hwnd_);
-        if (dpi == 0) dpi = 96;
+        UINT dpi = query_monitor_dpi(hMon, hwnd_);
         if (dpi != current_dpi_ || font_scale_ != g_ui_scale) {
             recreate_fonts(dpi);
         }

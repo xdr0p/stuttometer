@@ -329,6 +329,144 @@ static void test_judder_eviction_aging_from_episode_start() {
     std::cout << "  -> Judder eviction aging from episode start (F6) PASSED.\n";
 }
 
+static void test_judder_gap_close_on_alternating_frame_splits_episodes() {
+    std::cout << "[TEST] Validating judder gap-close on alternating frame splits episodes (C1-9)...\n";
+
+    const uint64_t qpc_freq = 10000000ULL;
+
+    // Subcase A: Qualified Episode 1 (5 alternations) -> 510ms spike gap -> alternating frame emits Ep 1 & seeds Ep 2
+    {
+        stuttometer::RollingFrameStats stats{};
+        stuttometer::reset_frame_stats(stats, 1000);
+        uint64_t current_qpc = 10000000ULL;
+
+        for (int i = 0; i < 20; ++i) {
+            current_qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+            stuttometer::push_clean_frame(stats, 16666, current_qpc);
+        }
+
+        const double pattern[6] = {23.0, 10.0, 23.0, 10.0, 23.0, 10.0};
+        for (int i = 0; i < 6; ++i) {
+            current_qpc += stuttometer::ms_to_qpc_delta(pattern[i], qpc_freq);
+            auto res = stuttometer::evaluate_frame_pacing(
+                stats, pattern[i], current_qpc, qpc_freq,
+                stuttometer::FrameTriggerMode::HYBRID,
+                2.0, 10.0, true, 0.35, 1000.0,
+                stuttometer::PacingProfile::CUSTOM, 5
+            );
+            STUTTO_ASSERT(!res.is_stutter);
+        }
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+        STUTTO_ASSERT(stats.judder_episode_alternations == 5);
+        const uint64_t ep1_start = stats.judder_episode_start_qpc;
+        const uint64_t ep1_end = stats.judder_episode_last_alt_qpc;
+        STUTTO_ASSERT(ep1_end > ep1_start);
+
+        // Single 510ms relative spike (< 2000ms PAUSE_CEILING_US) bridges last_delta_us across >500ms gap
+        current_qpc += stuttometer::ms_to_qpc_delta(510.0, qpc_freq);
+        auto res_spike = stuttometer::evaluate_frame_pacing(
+            stats, 510.0, current_qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 10.0, true, 0.35, 1000.0,
+            stuttometer::PacingProfile::CUSTOM, 5
+        );
+        STUTTO_ASSERT(res_spike.is_stutter);
+        STUTTO_ASSERT(res_spike.reason == stuttometer::TriggerReason::RELATIVE_SPIKE);
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+        STUTTO_ASSERT(stats.judder_episode_alternations == 5);
+
+        // Alternating 23ms frame after >500ms gap must close & emit Episode 1 and seed Episode 2
+        current_qpc += stuttometer::ms_to_qpc_delta(23.0, qpc_freq);
+        const uint64_t ep2_start = current_qpc;
+        auto res_split = stuttometer::evaluate_frame_pacing(
+            stats, 23.0, ep2_start, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 10.0, true, 0.35, 1000.0,
+            stuttometer::PacingProfile::CUSTOM, 5
+        );
+        STUTTO_ASSERT(res_split.is_stutter);
+        STUTTO_ASSERT(res_split.reason == stuttometer::TriggerReason::CADENCE_JUDDER);
+        STUTTO_ASSERT(res_split.judder_alternations == 5);
+        STUTTO_ASSERT(res_split.trigger_timestamp_qpc == ep1_end);
+        const double expected_ep1_ms = stuttometer::qpc_delta_to_ms(ep1_end - ep1_start, qpc_freq);
+        STUTTO_ASSERT(std::abs(res_split.duration_ms - expected_ep1_ms) < 0.1);
+        STUTTO_ASSERT(res_split.duration_ms < 200.0);
+        STUTTO_ASSERT(res_split.effective_mean_ms == res_split.baseline_avg_ms);
+
+        // Episode 2 is immediately seeded with alternations == 1
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+        STUTTO_ASSERT(stats.judder_episode_alternations == 1);
+        STUTTO_ASSERT(stats.judder_episode_start_qpc == ep2_start);
+        STUTTO_ASSERT(stats.judder_episode_last_alt_qpc == ep2_start);
+        STUTTO_ASSERT(stats.judder_episode_max_swing_q100 > 0);
+
+        // Next alternating frame (10ms) must increment Episode 2 to 2 (proves last_delta_us was refreshed)
+        current_qpc += stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+        auto res_ep2_next = stuttometer::evaluate_frame_pacing(
+            stats, 10.0, current_qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 10.0, true, 0.35, 1000.0,
+            stuttometer::PacingProfile::CUSTOM, 5
+        );
+        STUTTO_ASSERT(!res_ep2_next.is_stutter);
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+        STUTTO_ASSERT(stats.judder_episode_alternations == 2);
+    }
+
+    // Subcase B: Sub-threshold Episode 1 (2 alternations < 5) -> 510ms spike gap -> alternating frame discards Ep 1
+    {
+        stuttometer::RollingFrameStats stats{};
+        stuttometer::reset_frame_stats(stats, 1000);
+        uint64_t current_qpc = 10000000ULL;
+
+        for (int i = 0; i < 20; ++i) {
+            current_qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+            stuttometer::push_clean_frame(stats, 16666, current_qpc);
+        }
+
+        const double pattern[3] = {23.0, 10.0, 23.0}; // 2 alternations
+        for (int i = 0; i < 3; ++i) {
+            current_qpc += stuttometer::ms_to_qpc_delta(pattern[i], qpc_freq);
+            auto res = stuttometer::evaluate_frame_pacing(
+                stats, pattern[i], current_qpc, qpc_freq,
+                stuttometer::FrameTriggerMode::HYBRID,
+                2.0, 10.0, true, 0.35, 1000.0,
+                stuttometer::PacingProfile::CUSTOM, 5
+            );
+            STUTTO_ASSERT(!res.is_stutter);
+        }
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+        STUTTO_ASSERT(stats.judder_episode_alternations == 2);
+
+        current_qpc += stuttometer::ms_to_qpc_delta(510.0, qpc_freq);
+        auto res_spike = stuttometer::evaluate_frame_pacing(
+            stats, 510.0, current_qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 10.0, true, 0.35, 1000.0,
+            stuttometer::PacingProfile::CUSTOM, 5
+        );
+        STUTTO_ASSERT(res_spike.is_stutter);
+        STUTTO_ASSERT(res_spike.reason == stuttometer::TriggerReason::RELATIVE_SPIKE);
+
+        // Alternating 10ms frame after >500ms gap must discard sub-threshold Ep 1 and restart at 1 (not merge to 3)
+        current_qpc += stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+        const uint64_t ep2_start = current_qpc;
+        auto res_restart = stuttometer::evaluate_frame_pacing(
+            stats, 10.0, ep2_start, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 10.0, true, 0.35, 1000.0,
+            stuttometer::PacingProfile::CUSTOM, 5
+        );
+        STUTTO_ASSERT(!res_restart.is_stutter);
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+        STUTTO_ASSERT(stats.judder_episode_alternations == 1);
+        STUTTO_ASSERT(stats.judder_episode_start_qpc == ep2_start);
+        STUTTO_ASSERT(stats.judder_episode_last_alt_qpc == ep2_start);
+    }
+
+    std::cout << "  -> Judder gap-close on alternating frame (C1-9) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Judder Episode Tracker Tests ===\n";
     try {
@@ -337,6 +475,7 @@ int main() {
         test_judder_mid_episode_spike_bridge();
         test_correlator_timestamp_anchor_verification();
         test_judder_eviction_aging_from_episode_start();
+        test_judder_gap_close_on_alternating_frame_splits_episodes();
         std::cout << ">>> All Judder Episode tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

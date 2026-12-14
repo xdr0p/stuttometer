@@ -283,6 +283,7 @@ add_executable(test_card_renderer
   tests/test_card_renderer.cpp
   src/gui/card_renderer.cpp
   src/gui/theme.cpp
+  src/gui/osd_toast.cpp
 )
 target_include_directories(test_card_renderer
   PRIVATE

@@ -15,6 +15,113 @@
 
 namespace stuttometer {
 
+namespace {
+
+bool is_token_ident_char(unsigned char c) noexcept {
+    return std::isalnum(c) || c == '_';
+}
+
+bool is_driver_token_char(unsigned char c) noexcept {
+    return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+bool iequals_sv(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string replace_token_ci(std::string_view text, std::string_view needle, std::string_view replacement) {
+    if (text.empty() || needle.empty() || text.size() < needle.size()) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        if (i + needle.size() <= text.size() &&
+            iequals_sv(text.substr(i, needle.size()), needle)) {
+            const bool prev_ok = (i == 0) || !is_token_ident_char(static_cast<unsigned char>(text[i - 1]));
+            const bool next_ok = (i + needle.size() == text.size()) ||
+                                 !is_token_ident_char(static_cast<unsigned char>(text[i + needle.size()]));
+            if (prev_ok && next_ok) {
+                out.append(replacement);
+                i += needle.size();
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
+std::string mask_sys_tokens_in_text(std::string_view text) {
+    if (text.size() < 5) return std::string(text);
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        if (is_driver_token_char(static_cast<unsigned char>(text[i]))) {
+            size_t end = i;
+            while (end < text.size() && is_driver_token_char(static_cast<unsigned char>(text[end]))) {
+                ++end;
+            }
+            // Trim trailing dots that are sentence punctuation, not part of ".sys"
+            size_t tok_end = end;
+            while (tok_end > i && text[tok_end - 1] == '.') {
+                --tok_end;
+            }
+            std::string_view tok = text.substr(i, tok_end - i);
+            if (tok.size() > 4 && iequals_sv(tok.substr(tok.size() - 4), ".sys")) {
+                out.append("driver_REDACTED.sys");
+                out.append(text.substr(tok_end, end - tok_end));
+            } else {
+                out.append(text.substr(i, end - i));
+            }
+            i = end;
+        } else {
+            out.push_back(text[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::string scrub_base_hex_addresses(std::string_view text) {
+    if (text.size() < 9) return std::string(text);
+    constexpr std::string_view kPrefix = "(Base 0";
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        if (i + kPrefix.size() + 2 <= text.size() &&
+            text.compare(i, kPrefix.size(), kPrefix) == 0 &&
+            (text[i + kPrefix.size()] == 'x' || text[i + kPrefix.size()] == 'X')) {
+            size_t hex_start = i + kPrefix.size() + 1;
+            size_t hex_end = hex_start;
+            while (hex_end < text.size() && std::isxdigit(static_cast<unsigned char>(text[hex_end]))) {
+                ++hex_end;
+            }
+            if (hex_end > hex_start && hex_end < text.size() && text[hex_end] == ')') {
+                out.append("(Base 0x0000000000000000)");
+                i = hex_end + 1;
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
+} // namespace
+
 nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact, IdRemapper* remapper) const {
     nlohmann::json root;
 
@@ -145,7 +252,11 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
                 {"pid", redact ? active_remapper->map_id(ev.pid) : ev.pid}
             };
             if (!ev.extra_info.empty()) {
-                ev_obj["extra_info"] = sanitize_prose(ev.extra_info);
+                std::string extra = sanitize_prose(ev.extra_info);
+                if (redact_addresses_) {
+                    extra = scrub_base_hex_addresses(extra);
+                }
+                ev_obj["extra_info"] = std::move(extra);
             }
             ev_array.push_back(std::move(ev_obj));
         }
@@ -231,7 +342,7 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
 }
 
 std::string JsonReporter::to_json_string(const DiagnosticReport& report, bool redact, int indent, IdRemapper* remapper) const {
-    return to_json(report, redact, remapper).dump(indent);
+    return to_json(report, redact, remapper).dump(indent, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::filesystem::path& file_path, bool redact, IdRemapper* remapper) const {
@@ -244,6 +355,7 @@ bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::files
         return false;
     }
     out << to_json_string(report, redact, 2, remapper);
+    out.flush();
     return out.good();
 }
 
@@ -299,7 +411,18 @@ void JsonReporter::print_console_summary(const DiagnosticReport& report, std::os
     const std::vector<uint32_t> ids_to_redact = redact ? collect_report_ids(report) : std::vector<uint32_t>{};
 
     for (const auto& diag : report.diagnoses) {
-        const std::string summary_str = redact ? redact_text_with_ids(diag.summary, ids_to_redact) : diag.summary;
+        std::string summary_str = redact ? redact_text_with_ids(diag.summary, ids_to_redact) : diag.summary;
+        if (redact) {
+            for (const auto& ev : diag.evidence) {
+                if (!ev.driver_module.empty()) {
+                    summary_str = replace_token_ci(
+                        summary_str,
+                        ev.driver_module,
+                        get_redacted_module_name(ev.driver_module, true));
+                }
+            }
+            summary_str = mask_sys_tokens_in_text(summary_str);
+        }
 
         out << "  #" << diag.rank << " [" << std::fixed << std::setprecision(0) << std::round(diag.confidence * 100.0) << "% Conf] "
             << diag.hypothesis << "\n";

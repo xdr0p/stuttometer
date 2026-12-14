@@ -527,6 +527,137 @@ static void test_short_username_prose_guard() {
     std::cout << "  -> Short username prose redaction guard PASSED.\n";
 }
 
+static void test_console_summary_masks_driver_tokens_in_summary() {
+    std::cout << "[TEST] Verifying print_console_summary masks .sys & driver_module tokens in diag.summary (C3-2)...\n";
+
+    stuttometer::DiagnosticReport report{};
+    report.target_process = "Game.exe";
+    report.trigger.duration_ms = 42.0;
+
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "dpc_isr_spike";
+    diag.confidence = 0.85;
+    diag.summary = "DPC in nvlddmkm.sys and ndis.SYS via d3d12.dll.";
+
+    stuttometer::EvidenceItem ev1{};
+    ev1.event_type = "DPC";
+    ev1.driver_module = "nvlddmkm.sys";
+    ev1.routine_address = "0xFFFFF80112345678";
+    diag.evidence.push_back(ev1);
+
+    stuttometer::EvidenceItem ev2{};
+    ev2.event_type = "DPC";
+    ev2.driver_module = "d3d12.dll";
+    diag.evidence.push_back(ev2);
+    report.diagnoses.push_back(diag);
+
+    stuttometer::JsonReporter reporter;
+
+    // Redacted console summary masks all driver/module tokens while preserving sentence punctuation
+    std::ostringstream ss_redacted;
+    reporter.print_console_summary(report, ss_redacted, /*redact=*/true);
+    const std::string out_r = ss_redacted.str();
+    STUTTO_ASSERT(out_r.find("nvlddmkm.sys") == std::string::npos);
+    STUTTO_ASSERT(out_r.find("ndis.SYS") == std::string::npos);
+    STUTTO_ASSERT(out_r.find("d3d12.dll") == std::string::npos);
+    STUTTO_ASSERT(out_r.find("driver_REDACTED.sys") != std::string::npos);
+    STUTTO_ASSERT(out_r.find("module_REDACTED.") != std::string::npos);
+
+    // Unredacted console summary preserves driver tokens
+    std::ostringstream ss_plain;
+    reporter.print_console_summary(report, ss_plain, /*redact=*/false);
+    const std::string out_p = ss_plain.str();
+    STUTTO_ASSERT(out_p.find("nvlddmkm.sys") != std::string::npos);
+    STUTTO_ASSERT(out_p.find("ndis.SYS") != std::string::npos);
+    STUTTO_ASSERT(out_p.find("d3d12.dll") != std::string::npos);
+
+    // to_json(..., redact=true) preserves driver module names for offline replayability (AGENTS.md §4)
+    const auto j = reporter.to_json(report, /*redact=*/true);
+    const std::string j_sum = j["diagnoses"][0]["summary"].get<std::string>();
+    STUTTO_ASSERT(j_sum.find("nvlddmkm.sys") != std::string::npos);
+    STUTTO_ASSERT(j_sum.find("ndis.SYS") != std::string::npos);
+    STUTTO_ASSERT(j["diagnoses"][0]["evidence"][0]["driver_module"] == "nvlddmkm.sys");
+
+    std::cout << "  -> Console summary driver token masking (C3-2) PASSED.\n";
+}
+
+static void test_apostrophe_in_path_redaction() {
+    std::cout << "[TEST] Verifying embedded apostrophes in paths during redaction (C3-4)...\n";
+
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Stall in C:\\Users\\O'Brien\\Documents\\save.dat", "O'Brien")
+        == "Stall in [PATH_REDACTED]"
+    );
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Loaded C:\\Games\\Baldur's Gate 3\\bin\\bg3.exe; status OK", "TestUser")
+        == "Loaded [PATH_REDACTED]; status OK"
+    );
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Read C:\\Users\\James'\\save.dat, done", "James")
+        == "Read [PATH_REDACTED], done"
+    );
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Accessing 'C:\\Users\\O'Brien\\Baldur's Gate 3\\save.dat' failed", "O'Brien")
+        == "Accessing '[PATH_REDACTED]' failed"
+    );
+    STUTTO_ASSERT(
+        stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Accessing 'C:\\Users\\James'\\save.dat' ok", "James")
+        == "Accessing '[PATH_REDACTED]' ok"
+    );
+
+    std::cout << "  -> Embedded apostrophe path redaction (C3-4) PASSED.\n";
+}
+
+static void test_invalid_utf8_does_not_throw() {
+    std::cout << "[TEST] Verifying JsonReporter::to_json_string handles invalid UTF-8 via replacement (C3-6)...\n";
+
+    stuttometer::DiagnosticReport report{};
+    report.target_process = "Bad\xFF\xFEName.exe";
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "dpc_isr_spike";
+    diag.summary = "Corrupt \xFF\xFE summary";
+    report.diagnoses.push_back(diag);
+
+    stuttometer::JsonReporter reporter;
+    const std::string dumped = reporter.to_json_string(report, false, 2);
+    const auto parsed = nlohmann::json::parse(dumped);
+    STUTTO_ASSERT(parsed["trigger"]["target_process"].get<std::string>().find("Name.exe") != std::string::npos);
+    STUTTO_ASSERT(parsed["diagnoses"][0]["summary"].get<std::string>().find("summary") != std::string::npos);
+
+    std::cout << "  -> JsonReporter invalid UTF-8 replacement (C3-6) PASSED.\n";
+}
+
+static void test_redact_addresses_scrubs_base_hex_in_extra_info() {
+    std::cout << "[TEST] Verifying redact_addresses scrubs (Base 0x...) in ev.extra_info (C3-12)...\n";
+
+    stuttometer::DiagnosticReport report{};
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "virtual_alloc_stall";
+    stuttometer::EvidenceItem ev{};
+    ev.event_type = "MEM_VIRTUAL_ALLOC";
+    ev.extra_info = "VirtualAlloc 32MB (Base 0x00007FF6A1230000) and (Base 0XDEADBEEF) tag 0x1234";
+    diag.evidence.push_back(ev);
+    report.diagnoses.push_back(diag);
+
+    const std::string expected_scrubbed =
+        "VirtualAlloc 32MB (Base 0x0000000000000000) and (Base 0x0000000000000000) tag 0x1234";
+
+    stuttometer::JsonReporter redactor(true);
+    STUTTO_ASSERT(redactor.to_json(report, true)["diagnoses"][0]["evidence"][0]["extra_info"] == expected_scrubbed);
+    STUTTO_ASSERT(redactor.to_json(report, false)["diagnoses"][0]["evidence"][0]["extra_info"] == expected_scrubbed);
+
+    stuttometer::JsonReporter standard(false);
+    const std::string kept = standard.to_json(report, true)["diagnoses"][0]["evidence"][0]["extra_info"].get<std::string>();
+    STUTTO_ASSERT(kept.find("(Base 0x00007FF6A1230000)") != std::string::npos);
+
+    std::cout << "  -> Base hex address scrubbing in extra_info (C3-12) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer JSON Schema & Redaction Tests ===\n";
     try {
@@ -540,6 +671,10 @@ int main() {
         test_save_to_file_non_ascii_path();
         test_schema_1_5_report_and_event_context();
         test_short_username_prose_guard();
+        test_console_summary_masks_driver_tokens_in_summary();
+        test_apostrophe_in_path_redaction();
+        test_invalid_utf8_does_not_throw();
+        test_redact_addresses_scrubs_base_hex_in_extra_info();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

@@ -332,9 +332,8 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         }
 
         case WM_CTLCOLORBTN: {
-            static HBRUSH s_btn_bg = CreateSolidBrush(RGB(17, 19, 23));
-            SetBkColor((HDC)wParam, RGB(17, 19, 23));
-            return (LRESULT)s_btn_bg;
+            SetBkColor((HDC)wParam, COLOR_BG);
+            return (LRESULT)g_theme.br_bg;
         }
 
         case WM_DRAWITEM: {
@@ -496,37 +495,41 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             DrawTextW(mem_dc, w_proc.c_str(), -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             // Duration (MM:SS), Frames, Stutters Detected / Session state
-            wchar_t sub_buf[256];
+            std::wstring sub_text;
             if (summary.total_frames == 0) {
                 if (is_capturing) {
                     if (summary.is_monitor_all && g_is_target_waiting && !g_armed_target_name.empty()) {
-                        std::wstring w_target = utf8_to_wstring(g_armed_target_name);
-                        swprintf_s(sub_buf, L"Waiting for %ls...", w_target.c_str());
+                        sub_text = L"Waiting for " + utf8_to_wstring(g_armed_target_name) + L"...";
                     } else if (summary.is_monitor_all) {
-                        wcscpy_s(sub_buf, L"Session active \u2014 monitoring system-wide");
+                        sub_text = L"Session active \u2014 monitoring system-wide";
                     } else {
-                        wcscpy_s(sub_buf, L"Session active \u2014 waiting for frames...");
+                        sub_text = L"Session active \u2014 waiting for frames...";
                     }
                 } else {
-                    wcscpy_s(sub_buf, L"Session idle \u2014 click Start to begin monitoring");
+                    sub_text = L"Session idle \u2014 click Start to begin monitoring";
                 }
             } else {
                 const unsigned total_sec = static_cast<unsigned>(summary.duration_ms / 1000.0);
                 const unsigned mins = total_sec / 60;
                 const unsigned secs = total_sec % 60;
+                wchar_t dur_buf[32]{};
+                swprintf_s(dur_buf, L"%02u:%02u", mins, secs);
                 if (summary.audio_glitches_detected > 0) {
-                    swprintf_s(sub_buf, L"Duration: %02u:%02u  |  Total Frames: %llu  |  Stutters: %llu  |  Audio: %llu",
-                               mins, secs, summary.total_frames, summary.stutters_detected, summary.audio_glitches_detected);
+                    sub_text = L"Duration: " + std::wstring(dur_buf) +
+                               L"  |  Total Frames: " + std::to_wstring(summary.total_frames) +
+                               L"  |  Stutters: " + std::to_wstring(summary.stutters_detected) +
+                               L"  |  Audio: " + std::to_wstring(summary.audio_glitches_detected);
                 } else {
-                    swprintf_s(sub_buf, L"Duration: %02u:%02u  |  Total Frames: %llu  |  Stutters Detected: %llu",
-                               mins, secs, summary.total_frames, summary.stutters_detected);
+                    sub_text = L"Duration: " + std::wstring(dur_buf) +
+                               L"  |  Total Frames: " + std::to_wstring(summary.total_frames) +
+                               L"  |  Stutters Detected: " + std::to_wstring(summary.stutters_detected);
                 }
             }
 
             SelectObject(mem_dc, state->font_regular);
             SetTextColor(mem_dc, RGB(148, 163, 184));
             RECT sub_rc = { banner_rc.left + scale(16), banner_rc.top + scale(38), banner_rc.right - scale(16), banner_rc.top + scale(60) };
-            DrawTextW(mem_dc, sub_buf, -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(mem_dc, sub_text.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             // 2. Metrics Grid (6 Cards side-by-side)
             int grid_y = banner_y + banner_h + scale(12);

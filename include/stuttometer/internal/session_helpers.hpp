@@ -58,27 +58,45 @@ template <typename ConfigT>
 }
 
 [[nodiscard]] inline ProviderContext build_provider_context(
+    bool user_active,
+    bool kernel_active,
+    const ProviderStatus& status,
+    const EtwSessionConfig& etw_config,
+    uint32_t events_lost = 0,
+    uint32_t buffers_lost = 0) noexcept
+{
+    ProviderContext p_ctx;
+    p_ctx.kernel_dpc_active = kernel_active && etw_config.enable_kernel_dpc && status.kernel_dpc_enabled;
+    p_ctx.kernel_disk_active = kernel_active && etw_config.enable_kernel_disk && status.kernel_disk_enabled;
+    p_ctx.kernel_cswitch_active = kernel_active && etw_config.enable_kernel_cswitch && status.kernel_cswitch_enabled;
+    p_ctx.user_dxgi_active = user_active && etw_config.enable_dxgi && status.dxgi_enabled;
+    p_ctx.user_audio_active = user_active && etw_config.enable_audio && status.audio_enabled;
+    p_ctx.user_dxgkrnl_active = user_active && etw_config.enable_dxgkrnl && status.dxgkrnl_enabled;
+    p_ctx.user_dwm_active = user_active && etw_config.enable_dwm_core && status.dwm_core_enabled;
+    p_ctx.kernel_pagefault_active = kernel_active && etw_config.enable_kernel_pagefault && status.kernel_pagefault_enabled;
+    p_ctx.user_processor_power_active = user_active && etw_config.enable_processor_power && status.processor_power_enabled;
+    p_ctx.user_antimalware_active = user_active && etw_config.enable_antimalware && status.antimalware_enabled;
+    p_ctx.user_d3d12_active = user_active && etw_config.enable_d3d12 && status.d3d12_enabled;
+    p_ctx.user_vram_paging_active = user_active && etw_config.enable_dxgkrnl && status.dxgkrnl_enabled;
+    // Note: Kernel-Memory provider runs on the user trace session, not the NT Kernel Logger
+    p_ctx.kernel_memory_active = user_active && etw_config.enable_kernel_memory && status.kernel_memory_enabled;
+    p_ctx.etw_events_lost = events_lost;
+    p_ctx.etw_buffers_lost = buffers_lost;
+    return p_ctx;
+}
+
+[[nodiscard]] inline ProviderContext build_provider_context(
     const EtwSessionManager& session_mgr,
     const EtwSessionConfig& etw_config) noexcept
 {
-    ProviderContext p_ctx;
-    p_ctx.kernel_dpc_active = session_mgr.is_kernel_session_active() && etw_config.enable_kernel_dpc;
-    p_ctx.kernel_disk_active = session_mgr.is_kernel_session_active() && etw_config.enable_kernel_disk;
-    p_ctx.kernel_cswitch_active = session_mgr.is_kernel_session_active() && etw_config.enable_kernel_cswitch;
-    p_ctx.user_dxgi_active = session_mgr.is_user_session_active() && etw_config.enable_dxgi;
-    p_ctx.user_audio_active = session_mgr.is_user_session_active() && etw_config.enable_audio;
-    p_ctx.user_dxgkrnl_active = session_mgr.is_user_session_active() && etw_config.enable_dxgkrnl;
-    p_ctx.user_dwm_active = session_mgr.is_user_session_active() && etw_config.enable_dwm_core;
-    p_ctx.kernel_pagefault_active = session_mgr.is_kernel_session_active() && etw_config.enable_kernel_pagefault;
-    p_ctx.user_processor_power_active = session_mgr.is_user_session_active() && etw_config.enable_processor_power;
-    p_ctx.user_antimalware_active = session_mgr.is_user_session_active() && etw_config.enable_antimalware;
-    p_ctx.user_d3d12_active = session_mgr.is_user_session_active() && etw_config.enable_d3d12;
-    p_ctx.user_vram_paging_active = session_mgr.is_user_session_active() && etw_config.enable_dxgkrnl;
-    // Note: Kernel-Memory provider runs on the user trace session, not the NT Kernel Logger
-    p_ctx.kernel_memory_active = session_mgr.is_user_session_active() && etw_config.enable_kernel_memory;
-    p_ctx.etw_events_lost = session_mgr.events_lost();
-    p_ctx.etw_buffers_lost = session_mgr.buffers_lost();
-    return p_ctx;
+    return build_provider_context(
+        session_mgr.is_user_session_active(),
+        session_mgr.is_kernel_session_active(),
+        session_mgr.provider_status(),
+        etw_config,
+        session_mgr.events_lost(),
+        session_mgr.buffers_lost()
+    );
 }
 
 inline void capture_trigger_snapshot(

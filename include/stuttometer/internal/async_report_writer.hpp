@@ -51,16 +51,17 @@ public:
 
     // Signals the worker to stop after draining all currently queued tasks, and joins it.
     void stop() {
+        std::thread worker_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_ && !worker_.joinable()) {
-                return;
-            }
             stopping_ = true;
+            if (worker_.joinable()) {
+                worker_to_join = std::move(worker_);
+            }
         }
         cv_.notify_all();
-        if (worker_.joinable()) {
-            worker_.join();
+        if (worker_to_join.joinable()) {
+            worker_to_join.join();
         }
     }
 

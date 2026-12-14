@@ -6,6 +6,7 @@
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/ndjson_writer.hpp"
 #include "stuttometer/internal/timebase.hpp"
+#include "stuttometer/internal/session_helpers.hpp"
 #include <unordered_set>
 #include <vector>
 #include <filesystem>
@@ -1393,20 +1394,34 @@ static void test_kernel_process_start_image_name_parsing() {
     EtwSessionManager mgr(recorder, engine, cfg);
     mgr.set_running_for_test(true);
 
-    auto send_process_start = [&](uint32_t pid, const wchar_t* image_path) {
+    auto send_process_start = [&](uint32_t pid, const wchar_t* image_path, uint8_t version = 0, uint8_t sid_sub_auth_count = 1) {
         const size_t image_name_bytes = (std::wcslen(image_path) + 1) * sizeof(wchar_t);
-        const size_t payload_size = 8 + image_name_bytes;
+        size_t image_offset = 20; // v0: ProcessID(4) + CreateTime(8) + ParentProcessID(4) + SessionID(4)
+        if (version == 1 || version == 2) {
+            image_offset = 24; // + Flags(4)
+        } else if (version >= 3) {
+            image_offset = 48 + 8 + static_cast<size_t>(sid_sub_auth_count) * 4;
+        }
+        const size_t payload_size = image_offset + image_name_bytes;
 
         std::vector<uint8_t> payload(payload_size, 0);
         const uint32_t ppid = 1000;
         std::memcpy(payload.data() + 0, &pid, sizeof(uint32_t));
-        std::memcpy(payload.data() + 4, &ppid, sizeof(uint32_t));
-        std::memcpy(payload.data() + 8, image_path, image_name_bytes);
+        if (version >= 3) {
+            std::memcpy(payload.data() + 20, &ppid, sizeof(uint32_t));
+            payload[48] = 1; // SID Revision = 1
+            payload[49] = sid_sub_auth_count;
+            payload[55] = 16; // SECURITY_MANDATORY_LABEL_AUTHORITY
+        } else {
+            std::memcpy(payload.data() + 12, &ppid, sizeof(uint32_t));
+        }
+        std::memcpy(payload.data() + image_offset, image_path, image_name_bytes);
 
         EVENT_RECORD ev{};
         ev.UserContext = &mgr;
         ev.EventHeader.ProviderId = KERNEL_PROCESS_PROVIDER_GUID;
         ev.EventHeader.EventDescriptor.Id = 1; // ProcessStart
+        ev.EventHeader.EventDescriptor.Version = version;
         ev.EventHeader.ProcessId = pid;
         ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(get_current_qpc());
         ev.UserData = payload.data();
@@ -1428,44 +1443,67 @@ static void test_kernel_process_start_image_name_parsing() {
     ::operator delete(dummy_alloc);
     g_allocation_detected = false;
 
-    // Case 1: Pure filename (no directory prefix)
+    // Case 1: Pure filename (v0, no directory prefix)
     engine.update_target_pid(0, true);
     STUTTO_ASSERT(engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 0);
-    send_process_start(9871, L"GameTest.exe");
+    send_process_start(9871, L"GameTest.exe", 0);
     STUTTO_ASSERT(!engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 9871);
 
-    // Case 2: Windows backslash path
+    // Case 2: Windows backslash path (v1)
     engine.update_target_pid(0, true);
     STUTTO_ASSERT(engine.is_target_waiting());
-    send_process_start(9872, L"C:\\Games\\Cyberpunk\\GameTest.exe");
+    send_process_start(9872, L"C:\\Games\\Cyberpunk\\GameTest.exe", 1);
     STUTTO_ASSERT(!engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 9872);
 
-    // Case 3: Forward slash path
+    // Case 3: Forward slash path (v2)
     engine.update_target_pid(0, true);
     STUTTO_ASSERT(engine.is_target_waiting());
-    send_process_start(9873, L"D:/Games/GameTest.exe");
+    send_process_start(9873, L"D:/Games/GameTest.exe", 2);
     STUTTO_ASSERT(!engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 9873);
 
-    // Case 4: Multi-byte unicode characters in path
+    // Case 4: Multi-byte unicode characters in path (v3 with 1-subauthority SID)
     engine.update_target_pid(0, true);
     STUTTO_ASSERT(engine.is_target_waiting());
-    send_process_start(9874, L"C:\\Jeux_Vid\u00E9o\\SteamApps\\GameTest.exe");
+    send_process_start(9874, L"C:\\Jeux_Vid\u00E9o\\SteamApps\\GameTest.exe", 3, 1);
     STUTTO_ASSERT(!engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 9874);
 
-    // Case 5: Waiting bypass test: when target is already attached / not waiting, ProcessStart skips parsing
+    // Case 5: Waiting bypass test: when target is already attached / not waiting, ProcessStart skips target match
     STUTTO_ASSERT(!engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 9874);
-    send_process_start(9875, L"C:\\Other\\GameTest.exe");
+    send_process_start(9875, L"C:\\Other\\GameTest.exe", 4, 2);
     STUTTO_ASSERT(!engine.is_target_waiting());
     STUTTO_ASSERT(engine.active_target_pid() == 9874); // Unchanged
 
+    // Case 6: v4 long \Device\HarddiskVolume path (> MAX_PATH total length, short basename) + dwm.exe tracking
+    std::wstring long_dir = L"\\Device\\HarddiskVolume3\\";
+    for (int i = 0; i < 30; ++i) {
+        long_dir += L"LongSubdirName\\";
+    }
+    const std::wstring long_game_path = long_dir + L"GameTest.exe";
+    STUTTO_ASSERT(long_game_path.size() > MAX_PATH);
+    engine.update_target_pid(0, true);
+    send_process_start(9876, long_game_path.c_str(), 4, 3);
+    STUTTO_ASSERT(!engine.is_target_waiting());
+    STUTTO_ASSERT(engine.active_target_pid() == 9876);
+
+    const std::wstring dwm_path = L"\\Device\\HarddiskVolume3\\Windows\\System32\\dwm.exe";
+    send_process_start(4444, dwm_path.c_str(), 4, 1);
+    STUTTO_ASSERT(mgr.dwm_pid() == 4444);
+
+    // Case 7: Explicit overflow policy — basename length >= MAX_PATH skips matching
+    const std::wstring oversized_basename = L"C:\\" + std::wstring(MAX_PATH + 4, L'A');
+    engine.update_target_pid(0, true);
+    send_process_start(9877, oversized_basename.c_str(), 4, 1);
+    STUTTO_ASSERT(engine.is_target_waiting());
+    STUTTO_ASSERT(engine.active_target_pid() == 0);
+
     mgr.set_running_for_test(false);
-    std::cout << "  -> Kernel-Process ProcessStart 4-case extraction, waiting bypass & zero-alloc guard PASSED.\n";
+    std::cout << "  -> Kernel-Process ProcessStart v0-v4 extraction, long path, waiting bypass & zero-alloc guard PASSED.\n";
 }
 
 static void test_trigger_engine_stale_writer_generation_guard() {
@@ -2737,6 +2775,839 @@ static void test_cswitch_target_pid_short_circuit() {
     std::cout << "  -> CSwitch target PID short-circuiting PASSED.\n";
 }
 
+static void test_kernel_process_start_layout_drift_latch() {
+    std::cout << "[TEST] EtwSessionManager: Kernel-Process ProcessStart layout drift latch (C1-1)...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_process_name = "GameTest.exe";
+    TriggerEngine engine(trig_cfg, qpc_freq);
+
+    EtwSessionConfig cfg{};
+    cfg.enable_kernel_process_events = true;
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    auto send_raw_process_start = [&](uint8_t version, std::vector<uint8_t> payload) {
+        if (payload.size() >= sizeof(uint32_t)) {
+            const uint32_t pid = 7777;
+            std::memcpy(payload.data(), &pid, sizeof(uint32_t));
+        }
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = KERNEL_PROCESS_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Id = 1;
+        ev.EventHeader.EventDescriptor.Version = version;
+        ev.EventHeader.ProcessId = 7777;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(get_current_qpc());
+        ev.UserData = payload.data();
+        ev.UserDataLength = static_cast<USHORT>(payload.size());
+
+        g_allocation_detected = false;
+        g_disallow_allocations = true;
+        EtwSessionManager::on_event_record(&ev);
+        g_disallow_allocations = false;
+        STUTTO_ASSERT(!g_allocation_detected);
+    };
+
+    // 1. v4 with invalid SID Revision = 2
+    {
+        std::vector<uint8_t> p(80, 0);
+        p[48] = 2; // invalid revision
+        p[49] = 1;
+        send_raw_process_start(4, p);
+    }
+    // 2. v4 with SubAuthorityCount = 16 (> 15 max)
+    {
+        std::vector<uint8_t> p(160, 0);
+        p[48] = 1;
+        p[49] = 16;
+        send_raw_process_start(4, p);
+    }
+    // 3. v4 truncated so image offset + sizeof(wchar_t) > UserDataLength
+    {
+        std::vector<uint8_t> p(60, 0);
+        p[48] = 1;
+        p[49] = 2; // offset = 48 + 8 + 8 = 64 > 60
+        send_raw_process_start(4, p);
+    }
+    // 4. v0 non-null-terminated ImageName
+    {
+        std::vector<uint8_t> p(20 + 6 * sizeof(wchar_t), 0);
+        const wchar_t raw_chars[6] = {L'A', L'B', L'C', L'D', L'E', L'F'};
+        std::memcpy(p.data() + 20, raw_chars, sizeof(raw_chars));
+        send_raw_process_start(0, p);
+    }
+    // 5. v0 control char (0x07) in ImageName
+    {
+        std::vector<uint8_t> p(20 + 5 * sizeof(wchar_t), 0);
+        const wchar_t bad_str[] = L"a\x0007bc";
+        std::memcpy(p.data() + 20, bad_str, sizeof(bad_str));
+        send_raw_process_start(0, p);
+    }
+    // 6. v0 trailing slash (empty basename)
+    {
+        std::vector<uint8_t> p(20 + 8 * sizeof(wchar_t), 0);
+        const wchar_t dir_str[] = L"C:\\Dir\\";
+        std::memcpy(p.data() + 20, dir_str, sizeof(dir_str));
+        send_raw_process_start(0, p);
+    }
+
+    STUTTO_ASSERT(engine.is_target_waiting());
+    STUTTO_ASSERT(engine.active_target_pid() == 0);
+    STUTTO_ASSERT(mgr.dwm_pid() == 0);
+
+    // Capture std::cerr with RAII guard around mgr.stop() -> drain_hotpath_warnings()
+    struct CerrGuard {
+        std::streambuf* orig;
+        explicit CerrGuard(std::streambuf* next) : orig(std::cerr.rdbuf(next)) {}
+        ~CerrGuard() { std::cerr.rdbuf(orig); }
+    };
+
+    std::ostringstream cerr_first;
+    {
+        CerrGuard guard(cerr_first.rdbuf());
+        mgr.stop();
+    }
+    const std::string out1 = cerr_first.str();
+    const std::string needle = "ImageName failed layout sanity checks";
+    const size_t pos1 = out1.find(needle);
+    STUTTO_ASSERT(pos1 != std::string::npos);
+    STUTTO_ASSERT(out1.find(needle, pos1 + needle.size()) == std::string::npos);
+
+    // Re-arm and inject another malformed event: one-shot latch must NOT emit a second warning
+    mgr.set_running_for_test(true);
+    {
+        std::vector<uint8_t> p(80, 0);
+        p[48] = 2;
+        p[49] = 1;
+        send_raw_process_start(4, p);
+    }
+    std::ostringstream cerr_second;
+    {
+        CerrGuard guard(cerr_second.rdbuf());
+        mgr.stop();
+    }
+    STUTTO_ASSERT(cerr_second.str().find(needle) == std::string::npos);
+    std::cout << "  -> ProcessStart layout drift one-shot latch (C1-1) PASSED.\n";
+}
+
+static void test_nt_thread_tid_to_pid_and_cswitch_sentinel_pid() {
+    std::cout << "[TEST] EtwSessionManager: NT ThreadStart/DCStart/ThreadEnd & CSwitch 0xFFFFFFFF PID (C1-2)...\n";
+    const uint64_t qpc_freq = 10000000ULL; // 10 MHz (1 ms = 10,000 ticks)
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+
+    const std::string test_dir = "temp/test_c1_2_nt_thread";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    const std::filesystem::path ndjson_path = std::filesystem::path(test_dir) / "cswitch.ndjson";
+    auto writer = NdjsonWriter::create_for_file(ndjson_path, 1024 * 1024, 2);
+    STUTTO_ASSERT(writer != nullptr);
+
+    EtwSessionConfig cfg{};
+    cfg.enable_kernel_cswitch = true;
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_ndjson_writer(writer.get());
+    mgr.set_target_pid(4242);
+    mgr.set_running_for_test(true);
+
+    #pragma pack(push, 1)
+    struct ThreadMofPayload {
+        uint32_t process_id{0};
+        uint32_t thread_id{0};
+    };
+    struct CSwitchPayload {
+        uint32_t new_tid{0};
+        uint32_t old_tid{0};
+        uint8_t  dummy[6]{};
+        uint8_t  old_state{2};
+    };
+    #pragma pack(pop)
+
+    auto emit_thread_event = [&](uint8_t opcode, uint32_t pid, uint32_t tid, uint64_t qpc) {
+        ThreadMofPayload p{pid, tid};
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = THREAD_GUID;
+        ev.EventHeader.EventDescriptor.Opcode = opcode;
+        ev.EventHeader.ProcessId = 0xFFFFFFFFU;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        ev.UserData = &p;
+        ev.UserDataLength = sizeof(p);
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    auto emit_cswitch_sentinel = [&](uint32_t new_tid, uint32_t old_tid, uint64_t qpc) {
+        CSwitchPayload p{};
+        p.new_tid = new_tid;
+        p.old_tid = old_tid;
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = THREAD_GUID;
+        ev.EventHeader.EventDescriptor.Opcode = 36;
+        ev.EventHeader.ProcessId = 0xFFFFFFFFU; // NT Kernel Logger sentinel
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        ev.UserData = &p;
+        ev.UserDataLength = sizeof(p);
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 500000000ULL;
+
+    // 1. Thread DCStart (opcode 3) for target PID 4242 TID 3001, and Thread Start (opcode 1) for PID 9999 TID 2001
+    emit_thread_event(3, 4242, 3001, t0);
+    emit_thread_event(1, 9999, 2001, t0 + 100);
+
+    std::vector<EtwEventRecord> snap;
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.empty()); // Must skip emit_event
+
+    // 2. Unrelated CSwitch with sentinel PID 0xFFFFFFFF: short-circuited
+    emit_cswitch_sentinel(2001, 2002, t0 + 1000);
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.empty());
+
+    // 3. Target TID 3001 switching IN (from TID 2001, PID 9999)
+    emit_cswitch_sentinel(3001, 2001, t0 + 2000);
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.size() == 1);
+    STUTTO_ASSERT(snap[0].pid == 4242);
+    STUTTO_ASSERT(snap[0].tid == 3001);
+    STUTTO_ASSERT(snap[0].payload.cswitch.prev_pid == 9999);
+    STUTTO_ASSERT(snap[0].payload.cswitch.prev_tid == 2001);
+
+    // 4. Target TID 3001 switching OUT to TID 2001 (PID 9999)
+    emit_cswitch_sentinel(2001, 3001, t0 + 5000);
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[1].pid == 9999);
+    STUTTO_ASSERT(snap[1].tid == 2001);
+    STUTTO_ASSERT(snap[1].payload.cswitch.prev_pid == 4242);
+    STUTTO_ASSERT(snap[1].payload.cswitch.prev_tid == 3001);
+
+    // 5. Target TID 3001 switching back IN 2.0 ms later (20,000 ticks @ 10 MHz) -> duration_us == 2000
+    emit_cswitch_sentinel(3001, 2001, t0 + 25000);
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.size() == 3);
+    STUTTO_ASSERT(snap[2].pid == 4242);
+    STUTTO_ASSERT(snap[2].tid == 3001);
+    STUTTO_ASSERT(snap[2].duration_us == 2000);
+
+    // 6. Switch TID 3001 OUT again (records in_flight_threads_), then emit ThreadEnd (opcode 2)
+    emit_cswitch_sentinel(2001, 3001, t0 + 30000);
+    emit_thread_event(2, 4242, 3001, t0 + 31000);
+
+    // After ThreadEnd, switching IN TID 3001 with 0xFFFFFFFF must be short-circuited (erased from tid_to_pid_)
+    emit_cswitch_sentinel(3001, 2001, t0 + 35000);
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.size() == 4);
+
+    // Re-register TID 3001 under PID 4242 and switch IN: must NOT carry stale duration from pre-ThreadEnd switch-out
+    emit_thread_event(1, 4242, 3001, t0 + 36000);
+    emit_cswitch_sentinel(3001, 2001, t0 + 50000);
+    recorder.snapshot(0, t0 + 100000, snap);
+    STUTTO_ASSERT(snap.size() == 5);
+    STUTTO_ASSERT(snap[4].pid == 4242);
+    STUTTO_ASSERT(snap[4].duration_us == 0);
+
+    mgr.set_running_for_test(false);
+    mgr.set_ndjson_writer(nullptr);
+    writer->stop();
+
+    // Verify ThreadStart/DCStart/ThreadEnd skipped emit_ndjson_only (only 5 CSwitch event lines in NDJSON)
+    std::ifstream ifs(ndjson_path);
+    std::string line;
+    int event_lines = 0;
+    while (std::getline(ifs, line)) {
+        if (line.find("\"type\":\"meta\"") == std::string::npos && !line.empty()) {
+            ++event_lines;
+        }
+    }
+    STUTTO_ASSERT(event_lines == 5);
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> NT Thread TID->PID & CSwitch 0xFFFFFFFF sentinel (C1-2) PASSED.\n";
+}
+
+static void test_ndjson_writer_meta_source_detached_on_destroy_and_rebind() {
+    std::cout << "[TEST] EtwSessionManager: NdjsonWriter meta_source detached on destroy & rebind (C1-6)...\n";
+    static_assert(!noexcept(std::declval<EtwSessionManager&>().set_ndjson_writer(nullptr)),
+                  "set_ndjson_writer must not be noexcept");
+
+    const std::string test_dir = "temp/test_c1_6_meta_detach";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+
+    auto count_meta_lines_in_dir = [&](const std::filesystem::path& base) {
+        int meta_count = 0;
+        for (const auto& p : {base, std::filesystem::path(base.wstring() + L".1")}) {
+            if (!std::filesystem::exists(p)) continue;
+            std::ifstream ifs(p);
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.find("\"type\":\"meta\"") != std::string::npos) {
+                    ++meta_count;
+                }
+            }
+        }
+        return meta_count;
+    };
+
+    const uint64_t qpc_freq = 10000000ULL;
+
+    // Subcase A: Destructor detaches meta_source_ before writer resumes & rotates
+    {
+        const auto p1 = std::filesystem::path(test_dir) / "subcase_a.ndjson";
+        auto writer1 = NdjsonWriter::create_for_file(p1, 512, 2);
+        STUTTO_ASSERT(writer1 != nullptr);
+        writer1->pause_worker_for_test();
+
+        {
+            FlightRecorder recorder(256);
+            TriggerConfig trig_cfg{};
+            TriggerEngine engine(trig_cfg, qpc_freq);
+            EtwSessionConfig cfg{};
+            EtwSessionManager mgr(recorder, engine, cfg);
+            mgr.set_ndjson_writer(writer1.get());
+            // Exit scope without calling mgr.set_ndjson_writer(nullptr)
+        }
+
+        writer1->notify_resync();
+        EtwEventRecord dummy{};
+        dummy.category = static_cast<uint16_t>(EventCategory::DXGI);
+        for (int i = 0; i < 30; ++i) {
+            dummy.qpc_timestamp = 1000000ULL + static_cast<uint64_t>(i) * 1000ULL;
+            writer1->push(dummy);
+        }
+        writer1->resume_worker_for_test();
+        writer1->stop();
+
+        STUTTO_ASSERT(writer1->io_errors() == 0);
+        STUTTO_ASSERT(count_meta_lines_in_dir(p1) == 0);
+    }
+
+    // Subcase B: Rebinding writer1 -> writer2 detaches writer1, and destructor detaches writer2
+    {
+        const auto p1 = std::filesystem::path(test_dir) / "subcase_b1.ndjson";
+        const auto p2 = std::filesystem::path(test_dir) / "subcase_b2.ndjson";
+        auto writer1 = NdjsonWriter::create_for_file(p1, 512, 2);
+        auto writer2 = NdjsonWriter::create_for_file(p2, 512, 2);
+        STUTTO_ASSERT(writer1 != nullptr && writer2 != nullptr);
+        writer1->pause_worker_for_test();
+        writer2->pause_worker_for_test();
+
+        {
+            FlightRecorder recorder(256);
+            TriggerConfig trig_cfg{};
+            TriggerEngine engine(trig_cfg, qpc_freq);
+            EtwSessionConfig cfg{};
+            EtwSessionManager mgr(recorder, engine, cfg);
+            mgr.set_ndjson_writer(writer1.get());
+            mgr.set_ndjson_writer(writer2.get());
+        }
+
+        EtwEventRecord dummy{};
+        dummy.category = static_cast<uint16_t>(EventCategory::DXGI);
+        for (auto* w : {writer1.get(), writer2.get()}) {
+            w->notify_resync();
+            for (int i = 0; i < 30; ++i) {
+                dummy.qpc_timestamp = 2000000ULL + static_cast<uint64_t>(i) * 1000ULL;
+                w->push(dummy);
+            }
+            w->resume_worker_for_test();
+            w->stop();
+            STUTTO_ASSERT(w->io_errors() == 0);
+        }
+        STUTTO_ASSERT(count_meta_lines_in_dir(p1) == 0);
+        STUTTO_ASSERT(count_meta_lines_in_dir(p2) == 0);
+    }
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> NdjsonWriter meta_source detach on destroy & rebind (C1-6) PASSED.\n";
+}
+
+static void test_dxgi_present_32bit_wow64_payload_parsing() {
+    std::cout << "[TEST] EtwSessionManager: 32-bit WOW64 DXGI Present payload parsing (C1-7)...\n";
+    const uint64_t qpc_freq = 10000000ULL; // 10 MHz
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 5555;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+
+    const std::string test_dir = "temp/test_c1_7_wow64";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    const std::filesystem::path ndjson_path = std::filesystem::path(test_dir) / "wow64.ndjson";
+    auto writer = NdjsonWriter::create_for_file(ndjson_path, 1024 * 1024, 2);
+    STUTTO_ASSERT(writer != nullptr);
+
+    EtwSessionConfig cfg{};
+    cfg.enable_dxgi = true;
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_ndjson_writer(writer.get());
+    mgr.set_running_for_test(true);
+
+    #pragma pack(push, 1)
+    struct DxgiStart32 {
+        uint32_t swapchain;
+        uint32_t flags;
+        uint32_t sync_interval;
+    };
+    struct DxgiStart32Short {
+        uint32_t swapchain;
+        uint32_t flags;
+    };
+    struct DxgiStart64 {
+        uint64_t swapchain;
+        uint32_t flags;
+        uint32_t sync_interval;
+    };
+    #pragma pack(pop)
+
+    auto emit_dxgi = [&](USHORT id, USHORT hdr_flags, uint32_t tid, uint64_t qpc, const void* data, USHORT len) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.Flags = hdr_flags;
+        ev.EventHeader.ProcessId = 5555;
+        ev.EventHeader.ThreadId = tid;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        ev.UserData = const_cast<void*>(data);
+        ev.UserDataLength = len;
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 100000000ULL;
+    const uint64_t frame_ticks = 166700ULL; // 16.67 ms
+
+    // Subcase A: Valid 12-byte 32-bit WOW64 payload on 42/43 (2 frames) and MPO 55/56
+    const DxgiStart32 p32{0x12345678U, 0x200U, 1U};
+    emit_dxgi(42, EVENT_HEADER_FLAG_32_BIT_HEADER, 101, t0, &p32, sizeof(p32));
+    emit_dxgi(43, EVENT_HEADER_FLAG_32_BIT_HEADER, 101, t0 + 5000, nullptr, 0);
+    emit_dxgi(42, EVENT_HEADER_FLAG_32_BIT_HEADER, 101, t0 + frame_ticks, &p32, sizeof(p32));
+    emit_dxgi(43, EVENT_HEADER_FLAG_32_BIT_HEADER, 101, t0 + frame_ticks + 5000, nullptr, 0);
+
+    const DxgiStart32 p32_mpo{0x22334455U, 0x400U, 2U};
+    emit_dxgi(55, EVENT_HEADER_FLAG_32_BIT_HEADER, 102, t0 + 2 * frame_ticks, &p32_mpo, sizeof(p32_mpo));
+    emit_dxgi(56, EVENT_HEADER_FLAG_32_BIT_HEADER, 102, t0 + 2 * frame_ticks + 3000, nullptr, 0);
+
+    // Subcase B: Short 8-byte 32-bit payload (< 12) -> sentinel 0xFFFFFFFFU
+    const DxgiStart32Short p32_short{0x33445566U, 0x100U};
+    emit_dxgi(42, EVENT_HEADER_FLAG_32_BIT_HEADER, 103, t0 + 3 * frame_ticks, &p32_short, sizeof(p32_short));
+    emit_dxgi(43, EVENT_HEADER_FLAG_32_BIT_HEADER, 103, t0 + 3 * frame_ticks + 4000, nullptr, 0);
+
+    // Subcase C: 64-bit (Flags == 0) 16-byte payload
+    const DxgiStart64 p64{0x00007FF7AABBCCDDULL, 0x800U, 0U};
+    emit_dxgi(42, 0, 104, t0 + 4 * frame_ticks, &p64, sizeof(p64));
+    emit_dxgi(43, 0, 104, t0 + 4 * frame_ticks + 4000, nullptr, 0);
+
+    mgr.set_running_for_test(false);
+    mgr.set_ndjson_writer(nullptr);
+    writer->stop();
+
+    std::vector<EtwEventRecord> snap;
+    recorder.snapshot(t0, t0 + 5 * frame_ticks, snap);
+    STUTTO_ASSERT(snap.size() == 5);
+
+    // Frame 1 & 2 (32-bit 42/43)
+    STUTTO_ASSERT(snap[0].payload.dxgi_present.present_flags == 0x200U);
+    STUTTO_ASSERT(snap[0].payload.dxgi_present.sync_interval == 1U);
+    STUTTO_ASSERT(snap[1].payload.dxgi_present.present_flags == 0x200U);
+    STUTTO_ASSERT(snap[1].payload.dxgi_present.sync_interval == 1U);
+    STUTTO_ASSERT(snap[1].duration_us >= 16668 && snap[1].duration_us <= 16672);
+
+    // MPO 55/56 (32-bit)
+    STUTTO_ASSERT(snap[2].payload.dxgi_present.present_flags == 0x400U);
+    STUTTO_ASSERT(snap[2].payload.dxgi_present.sync_interval == 2U);
+
+    // Short 8-byte 32-bit payload -> sentinel
+    STUTTO_ASSERT(snap[3].payload.dxgi_present.present_flags == 0xFFFFFFFFU);
+    STUTTO_ASSERT(snap[3].payload.dxgi_present.sync_interval == 0xFFFFFFFFU);
+
+    // 64-bit payload
+    STUTTO_ASSERT(snap[4].payload.dxgi_present.present_flags == 0x800U);
+    STUTTO_ASSERT(snap[4].payload.dxgi_present.sync_interval == 0U);
+
+    // Verify NDJSON Present Start (42) recorded exact 32-bit widened swapchain pointer (0x12345678 = 305419896)
+    std::ifstream ifs(ndjson_path);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    STUTTO_ASSERT(content.find("\"aux\":305419896") != std::string::npos);
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> 32-bit WOW64 DXGI Present payload parsing (C1-7) PASSED.\n";
+}
+
+static void test_start_initializes_sync_time_and_notifies_ndjson_resync() {
+    std::cout << "[TEST] EtwSessionManager: start() initializes sync_time & notifies NDJSON resync (C1-8)...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(256);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+
+    const std::string test_dir = "temp/test_c1_8_sync_resync";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    const std::filesystem::path ndjson_path = std::filesystem::path(test_dir) / "sync.ndjson";
+    auto writer = NdjsonWriter::create_for_file(ndjson_path, 1024 * 1024, 2);
+    STUTTO_ASSERT(writer != nullptr);
+
+    // All providers disabled -> start() initializes sync_time + calls notify_resync(), then returns FAILED without StartTraceW
+    EtwSessionConfig cfg{};
+    cfg.enable_dxgi = false;
+    cfg.enable_audio = false;
+    cfg.enable_kernel_dpc = false;
+    cfg.enable_kernel_disk = false;
+    cfg.enable_kernel_cswitch = false;
+    cfg.enable_kernel_profile = false;
+    cfg.enable_dxgkrnl = false;
+    cfg.enable_dwm_core = false;
+    cfg.enable_kernel_pagefault = false;
+    cfg.enable_processor_power = false;
+    cfg.enable_antimalware = false;
+    cfg.enable_d3d12 = false;
+    cfg.enable_kernel_memory = false;
+    cfg.enable_kernel_process_events = false;
+
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_ndjson_writer(writer.get());
+
+    uint64_t utc0 = 1, qpc0 = 1;
+    mgr.read_sync_time(utc0, qpc0);
+    STUTTO_ASSERT(utc0 == 0 && qpc0 == 0);
+
+    STUTTO_ASSERT(mgr.start() == SessionStartResult::FAILED);
+
+    uint64_t utc1 = 0, qpc1 = 0;
+    mgr.read_sync_time(utc1, qpc1);
+    STUTTO_ASSERT(utc1 > MIN_VALID_FILETIME);
+    STUTTO_ASSERT(qpc1 > 0);
+
+    EtwEventRecord dummy{};
+    dummy.qpc_timestamp = qpc1;
+    writer->push(dummy);
+    writer->stop();
+    mgr.set_ndjson_writer(nullptr);
+
+    // Assert the last meta line in NDJSON has non-zero sync_utc and sync_qpc matching start()
+    std::ifstream ifs(ndjson_path);
+    std::string line, last_meta;
+    while (std::getline(ifs, line)) {
+        if (line.find("\"type\":\"meta\"") != std::string::npos) {
+            last_meta = line;
+        }
+    }
+    STUTTO_ASSERT(!last_meta.empty());
+    STUTTO_ASSERT(last_meta.find("\"sync_utc\":" + std::to_string(utc1)) != std::string::npos);
+    STUTTO_ASSERT(last_meta.find("\"sync_qpc\":" + std::to_string(qpc1)) != std::string::npos);
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> start() sync_time init & NDJSON resync notification (C1-8) PASSED.\n";
+}
+
+static void test_hardfault_negative_initial_time_and_filetime_to_qpc_overflow_guards() {
+    std::cout << "[TEST] EtwSessionManager: HardFault negative InitialTime & filetime_to_qpc overflow guards (C1-12)...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig cfg{};
+    cfg.enable_kernel_pagefault = true;
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    constexpr uint64_t sync_utc = 134358865120687882ULL;
+    const uint64_t sync_qpc = 339191978391ULL;
+    mgr.update_sync_time_for_test(sync_utc, sync_qpc);
+
+    #pragma pack(push, 1)
+    struct HardFaultPayload {
+        int64_t  initial_time;
+        uint64_t read_offset;
+        uint64_t virtual_address;
+        uint64_t file_object;
+        uint32_t t_thread_id;
+        uint32_t byte_count;
+    };
+    #pragma pack(pop)
+
+    const int64_t bad_times[3] = {-1, (std::numeric_limits<int64_t>::min)(), 0};
+    for (int i = 0; i < 3; ++i) {
+        HardFaultPayload pf{};
+        pf.initial_time = bad_times[i];
+        pf.file_object = 0xFFFF918ED4ECA520ULL;
+        pf.byte_count = 4096;
+
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = PAGE_FAULT_GUID;
+        ev.EventHeader.EventDescriptor.Opcode = 32;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(sync_qpc + 1000ULL + static_cast<uint64_t>(i) * 100ULL);
+        ev.UserData = &pf;
+        ev.UserDataLength = sizeof(pf);
+        EtwSessionManager::on_event_record(&ev);
+    }
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    recorder.snapshot(sync_qpc, sync_qpc + 5000ULL, snap);
+    STUTTO_ASSERT(snap.size() == 3);
+    for (const auto& rec : snap) {
+        STUTTO_ASSERT(rec.category == static_cast<uint16_t>(EventCategory::PAGE_FAULT));
+        STUTTO_ASSERT(rec.duration_us == 0);
+    }
+
+    // Part B: Direct filetime_to_qpc() boundary & overflow/underflow checks
+    STUTTO_ASSERT(filetime_to_qpc(sync_utc, sync_utc, sync_qpc, 0) == 0);
+    STUTTO_ASSERT(filetime_to_qpc(sync_utc, 0, sync_qpc, 10000000ULL) == 0);
+    STUTTO_ASSERT(filetime_to_qpc(sync_utc, sync_utc, 0, 10000000ULL) == 0);
+
+    // q > UINT64_MAX / qpc_freq overflow
+    STUTTO_ASSERT(filetime_to_qpc(UINT64_MAX, 1ULL, 1000ULL, 10000000000ULL) == 0);
+
+    // Forward sync_qpc + delta_qpc overflow
+    STUTTO_ASSERT(filetime_to_qpc(sync_utc + 10000000ULL, sync_utc, UINT64_MAX - 10ULL, 10000000ULL) == 0);
+
+    // Backward sync_qpc - delta_qpc underflow
+    STUTTO_ASSERT(filetime_to_qpc(sync_utc - 10000000ULL, sync_utc, 100ULL, 10000000ULL) == 0);
+
+    // Large synthetic qpc_freq (10 THz) where naive r * qpc_freq would overflow uint64_t (5e6 * 1e13 > 2^64)
+    constexpr uint64_t TEN_THZ = 10000000000000ULL;
+    const uint64_t expected_large = sync_qpc + 5000000000000ULL; // +0.5 s at 10 THz
+    STUTTO_ASSERT(filetime_to_qpc(sync_utc + 5000000ULL, sync_utc, sync_qpc, TEN_THZ) == expected_large);
+
+    std::cout << "  -> HardFault negative InitialTime & filetime_to_qpc overflow guards (C1-12) PASSED.\n";
+}
+
+static void test_trigger_engine_stale_writer_cooldown_and_zero_post_window() {
+    std::cout << "[TEST] Validating TriggerEngine stale writer COOLDOWN & zero-post-window FROZEN guards (C2-2)...\n";
+
+    const uint64_t qpc_freq = get_qpc_frequency();
+    TriggerConfig trig_cfg{};
+    trig_cfg.window_post_ms = 0.0;
+    trig_cfg.cooldown_ms = 1000.0;
+    trig_cfg.min_report_severity = ReportSeverity::ALL;
+
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    const uint64_t t_base = get_current_qpc();
+
+    // Subtest 1: Watchdog -> COOLDOWN with unchanged claim_generation_ (only state_ == CLAIMED rejects stale writer)
+    {
+        engine.reset_test_seams();
+        const uint64_t gen1 = engine.current_claim_generation_for_test() + 1;
+        engine.set_pause_only_generation_for_test(gen1);
+        engine.set_pause_after_claim_for_test(true);
+
+        std::atomic<bool> a_ok{true};
+        std::thread thread_a([&]() {
+            a_ok.store(engine.on_audio_glitch(1111, 100, 3, t_base, 0), std::memory_order_release);
+        });
+
+        while (!engine.claim_phase_entered_for_test()) {
+            cpu_pause();
+        }
+
+        TriggerInfo tmp{};
+        uint64_t fq = 0, tq = 0;
+        STUTTO_ASSERT(!engine.poll_state(t_base + 6 * qpc_freq, tmp, fq, tq));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::COOLDOWN);
+        STUTTO_ASSERT(engine.current_claim_generation_for_test() == gen1);
+
+        // Unpause Thread A while still in COOLDOWN (claim_generation_ == gen1!)
+        engine.set_pause_after_claim_for_test(false);
+        thread_a.join();
+        STUTTO_ASSERT(!a_ok.load(std::memory_order_acquire));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::COOLDOWN);
+        STUTTO_ASSERT(engine.suppressed_trigger_count() == 1);
+
+        // Expire cooldown -> ARMED
+        STUTTO_ASSERT(!engine.poll_state(t_base + 8 * qpc_freq, tmp, fq, tq));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+    }
+
+    // Subtest 2: Zero post-window non-probe-eligible trigger (AUDIO_GLITCH) -> FROZEN, stale writer must not clobber
+    {
+        engine.reset_test_seams();
+        const uint64_t gen2 = engine.current_claim_generation_for_test() + 1;
+        engine.set_pause_only_generation_for_test(gen2);
+        engine.set_pause_after_claim_for_test(true);
+
+        std::atomic<bool> a_ok{true};
+        std::thread thread_a([&]() {
+            a_ok.store(engine.on_audio_glitch(1111, 100, 3, t_base + 9 * qpc_freq, 0), std::memory_order_release);
+        });
+
+        while (!engine.claim_phase_entered_for_test()) {
+            cpu_pause();
+        }
+
+        TriggerInfo tmp{};
+        uint64_t fq = 0, tq = 0;
+        // Watchdog -> COOLDOWN, then cooldown -> ARMED
+        STUTTO_ASSERT(!engine.poll_state(t_base + 15 * qpc_freq, tmp, fq, tq));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::COOLDOWN);
+        STUTTO_ASSERT(!engine.poll_state(t_base + 17 * qpc_freq, tmp, fq, tq));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+
+        // Thread B triggers AUDIO_GLITCH with window_post_ms == 0.0 -> transitions directly to FROZEN
+        STUTTO_ASSERT(engine.on_audio_glitch(2222, 200, 7, t_base + 18 * qpc_freq, 1));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::FROZEN);
+
+        // Unpause stale Thread A: must return false and leave Thread B's FROZEN payload intact
+        engine.set_pause_after_claim_for_test(false);
+        thread_a.join();
+        STUTTO_ASSERT(!a_ok.load(std::memory_order_acquire));
+        STUTTO_ASSERT(engine.current_state() == TriggerState::FROZEN);
+
+        TriggerInfo out{};
+        const uint64_t poll_now = get_current_qpc();
+        STUTTO_ASSERT(engine.poll_state(poll_now, out, fq, tq));
+        STUTTO_ASSERT(out.source == TriggerSource::AUDIO_GLITCH);
+        STUTTO_ASSERT(out.audio_origin_pid == 2222);
+        STUTTO_ASSERT(out.glitch_count == 7);
+        STUTTO_ASSERT(out.cpu_index == 1);
+        engine.on_report_completed(poll_now);
+    }
+
+    std::cout << "  -> TriggerEngine stale writer COOLDOWN & zero-post-window FROZEN guards (C2-2) PASSED.\n";
+}
+
+static void test_trigger_engine_target_transition_mixed_writer_stress() {
+    std::cout << "[TEST] Validating TriggerEngine target_transition_lock_ mixed-writer stress (C2-9)...\n";
+
+    const uint64_t qpc_freq = get_qpc_frequency();
+    TriggerConfig cfg{};
+    cfg.target_process_name = "Game.exe";
+    TriggerEngine engine(cfg, qpc_freq);
+
+    // 1. Deterministic last_detached_pid_ clearing across update_target_pid()
+    STUTTO_ASSERT(engine.is_target_waiting());
+    STUTTO_ASSERT(engine.try_attach_pid(100));
+    STUTTO_ASSERT(engine.active_target_pid() == 100);
+    STUTTO_ASSERT(engine.try_detach_pid(100));
+    STUTTO_ASSERT(engine.try_detach_pid(100)); // idempotent while last_detached_pid_ == 100
+    engine.update_target_pid(200, false);      // clears last_detached_pid_
+    engine.update_target_pid(0, true);         // returns to waiting with last_detached_pid_ == 0
+    STUTTO_ASSERT(!engine.try_detach_pid(100));
+
+    // 2. Bounded mixed-writer stress (6 writers + 2 lock-free readers)
+    std::atomic<bool> stop_readers{false};
+    std::vector<std::thread> writers;
+    std::vector<std::thread> readers;
+
+    for (int w = 0; w < 6; ++w) {
+        writers.emplace_back([&, w]() {
+            const uint32_t pid = 1000U + static_cast<uint32_t>(w);
+            for (int i = 0; i < 2000; ++i) {
+                switch ((i + w) % 4) {
+                    case 0: (void)engine.try_attach_pid(pid); break;
+                    case 1: (void)engine.try_detach_pid(pid); break;
+                    case 2: engine.update_target_pid(pid, false); break;
+                    case 3: engine.update_target_pid(0, true); break;
+                }
+            }
+        });
+    }
+
+    for (int r = 0; r < 2; ++r) {
+        readers.emplace_back([&]() {
+            uint64_t qpc = get_current_qpc();
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                (void)engine.active_target_pid();
+                (void)engine.is_target_waiting();
+                (void)engine.on_dxgi_present(1001, 1, 8.0, qpc += 1000, 0x5555ULL, 0);
+            }
+        });
+    }
+
+    for (auto& t : writers) t.join();
+    stop_readers.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+
+    // Post-join final state invariant
+    if (engine.is_target_waiting()) {
+        STUTTO_ASSERT(engine.active_target_pid() == 0);
+    }
+
+    std::cout << "  -> TriggerEngine target_transition_lock_ mixed-writer stress (C2-9) PASSED.\n";
+}
+
+static void test_build_provider_context_respects_provider_status() {
+    std::cout << "[TEST] Validating build_provider_context combines session active state & ProviderStatus (C1-10)...\n";
+
+    EtwSessionConfig etw_cfg{};
+    etw_cfg.enable_dxgi = true;
+    etw_cfg.enable_audio = true;
+    etw_cfg.enable_dxgkrnl = true;
+    etw_cfg.enable_dwm_core = true;
+    etw_cfg.enable_processor_power = true;
+    etw_cfg.enable_antimalware = true;
+    etw_cfg.enable_d3d12 = true;
+    etw_cfg.enable_kernel_memory = true;
+    etw_cfg.enable_kernel_dpc = true;
+    etw_cfg.enable_kernel_disk = true;
+    etw_cfg.enable_kernel_cswitch = true;
+    etw_cfg.enable_kernel_pagefault = true;
+
+    // 1. Partial provider failure with both sessions active
+    ProviderStatus partial{};
+    partial.dxgi_enabled = true;
+    partial.audio_enabled = true;
+    partial.dxgkrnl_enabled = false;
+    partial.dwm_core_enabled = true;
+    partial.processor_power_enabled = false;
+    partial.antimalware_enabled = true;
+    partial.d3d12_enabled = false;
+    partial.kernel_memory_enabled = false;
+    partial.kernel_dpc_enabled = true;
+    partial.kernel_disk_enabled = false;
+    partial.kernel_cswitch_enabled = false;
+    partial.kernel_pagefault_enabled = true;
+
+    const ProviderContext p = session_helpers::build_provider_context(true, true, partial, etw_cfg, 7, 2);
+    STUTTO_ASSERT(p.user_dxgi_active == true);
+    STUTTO_ASSERT(p.user_audio_active == true);
+    STUTTO_ASSERT(p.user_dxgkrnl_active == false);
+    STUTTO_ASSERT(p.user_vram_paging_active == false);
+    STUTTO_ASSERT(p.user_dwm_active == true);
+    STUTTO_ASSERT(p.user_processor_power_active == false);
+    STUTTO_ASSERT(p.user_antimalware_active == true);
+    STUTTO_ASSERT(p.user_d3d12_active == false);
+    STUTTO_ASSERT(p.kernel_memory_active == false); // user-session provider
+    STUTTO_ASSERT(p.kernel_dpc_active == true);
+    STUTTO_ASSERT(p.kernel_disk_active == false);
+    STUTTO_ASSERT(p.kernel_cswitch_active == false);
+    STUTTO_ASSERT(p.kernel_pagefault_active == true);
+    STUTTO_ASSERT(p.etw_events_lost == 7);
+    STUTTO_ASSERT(p.etw_buffers_lost == 2);
+
+    // 2. Inactive user session disables all user-session providers (including kernel_memory_active) even if status=true
+    ProviderStatus all_on{};
+    all_on.dxgi_enabled = all_on.audio_enabled = all_on.dxgkrnl_enabled = all_on.dwm_core_enabled = true;
+    all_on.processor_power_enabled = all_on.antimalware_enabled = all_on.d3d12_enabled = all_on.kernel_memory_enabled = true;
+    all_on.kernel_dpc_enabled = all_on.kernel_disk_enabled = all_on.kernel_cswitch_enabled = all_on.kernel_pagefault_enabled = true;
+
+    const ProviderContext p_no_user = session_helpers::build_provider_context(false, true, all_on, etw_cfg);
+    STUTTO_ASSERT(p_no_user.user_dxgi_active == false);
+    STUTTO_ASSERT(p_no_user.kernel_memory_active == false);
+    STUTTO_ASSERT(p_no_user.kernel_dpc_active == true);
+
+    // 3. Unstarted EtwSessionManager via original 2-arg overload yields all-false
+    FlightRecorder recorder(256);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, get_qpc_frequency());
+    EtwSessionManager mgr(recorder, engine, etw_cfg);
+    const ProviderContext p_unstarted = session_helpers::build_provider_context(mgr, etw_cfg);
+    STUTTO_ASSERT(!p_unstarted.user_dxgi_active && !p_unstarted.kernel_dpc_active && !p_unstarted.kernel_memory_active);
+
+    std::cout << "  -> build_provider_context ProviderStatus gating (C1-10) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -2779,6 +3650,15 @@ int main() {
         test_antimalware_userdata_path_extraction();
         test_set_associative_cache_lru_and_crud();
         test_cswitch_target_pid_short_circuit();
+        test_kernel_process_start_layout_drift_latch();
+        test_nt_thread_tid_to_pid_and_cswitch_sentinel_pid();
+        test_ndjson_writer_meta_source_detached_on_destroy_and_rebind();
+        test_dxgi_present_32bit_wow64_payload_parsing();
+        test_start_initializes_sync_time_and_notifies_ndjson_resync();
+        test_hardfault_negative_initial_time_and_filetime_to_qpc_overflow_guards();
+        test_trigger_engine_stale_writer_cooldown_and_zero_post_window();
+        test_trigger_engine_target_transition_mixed_writer_stress();
+        test_build_provider_context_respects_provider_status();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

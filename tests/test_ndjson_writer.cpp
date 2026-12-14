@@ -572,6 +572,227 @@ static void test_ndjson_unicode_path_rotation() {
     std::cout << "  -> Unicode wide-path rotation verification PASSED.\n";
 }
 
+static void test_ndjson_pause_resume_stop_no_deadlock() {
+    std::cout << "[TEST] Verifying NdjsonWriter pause/resume/stop has no lost-wakeup deadlock (C3-5)...\n";
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c3_5_pause";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    const auto file_path = test_dir / "pause.ndjson";
+
+    auto writer = stuttometer::NdjsonWriter::create_for_file(file_path, 1024 * 1024, 2);
+    STUTTO_ASSERT(writer != nullptr);
+
+    // 1. 50 tight pause/resume cycles without sleeps
+    for (int i = 0; i < 50; ++i) {
+        writer->pause_worker_for_test();
+        writer->resume_worker_for_test();
+    }
+
+    // 2. Pause worker, enqueue 1 record, call stop() while paused -> drains cleanly
+    writer->pause_worker_for_test();
+    stuttometer::EtwEventRecord rec{};
+    rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+    rec.qpc_timestamp = 12345ULL;
+    STUTTO_ASSERT(writer->push(rec));
+    writer->stop();
+    STUTTO_ASSERT(writer->written_records() == 1);
+
+    // 3. Calling pause_worker_for_test() after stop() returns immediately (no hang on pause_cv_)
+    writer->pause_worker_for_test();
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> NdjsonWriter pause/resume/stop no deadlock (C3-5) PASSED.\n";
+}
+
+static void test_meta_resync_emitted_before_stop() {
+    std::cout << "[TEST] Verifying pending meta & notify_resync emitted before worker exits on stop() (C3-8)...\n";
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c3_8_meta";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+
+    for (int iter = 0; iter < 20; ++iter) {
+        // 1. set_meta_source + 0 events + immediate stop() -> meta line emitted
+        {
+            const auto p = test_dir / ("meta_init_" + std::to_string(iter) + ".ndjson");
+            auto writer = stuttometer::NdjsonWriter::create_for_file(p, 1024 * 1024, 2);
+            STUTTO_ASSERT(writer != nullptr);
+            writer->set_meta_source([]() {
+                return stuttometer::NdjsonMetaSnapshot{10000000ULL, 133000000000000000ULL, 777000ULL};
+            });
+            writer->stop();
+
+            std::ifstream ifs(p);
+            std::string line;
+            STUTTO_ASSERT(static_cast<bool>(std::getline(ifs, line)));
+            const auto j = nlohmann::json::parse(line);
+            STUTTO_ASSERT(j["type"] == "meta");
+            STUTTO_ASSERT(j["sync_qpc"] == 777000ULL);
+        }
+
+        // 2. Drain initial meta (via 1 event), update sync_qpc, call notify_resync() + immediate stop()
+        {
+            const auto p = test_dir / ("meta_resync_" + std::to_string(iter) + ".ndjson");
+            auto writer = stuttometer::NdjsonWriter::create_for_file(p, 1024 * 1024, 2);
+            STUTTO_ASSERT(writer != nullptr);
+
+            std::atomic<uint64_t> cur_qpc{1000ULL};
+            writer->set_meta_source([&cur_qpc]() {
+                return stuttometer::NdjsonMetaSnapshot{10000000ULL, 133000000000000000ULL, cur_qpc.load(std::memory_order_acquire)};
+            });
+
+            stuttometer::EtwEventRecord rec{};
+            rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+            rec.qpc_timestamp = 1000ULL;
+            STUTTO_ASSERT(writer->push(rec));
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (writer->written_records() < 1 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            STUTTO_ASSERT(writer->written_records() >= 1);
+
+            cur_qpc.store(2000ULL + static_cast<uint64_t>(iter), std::memory_order_release);
+            writer->notify_resync();
+            writer->stop();
+
+            std::ifstream ifs(p);
+            std::string line;
+            int meta_lines = 0;
+            uint64_t last_sync_qpc = 0;
+            while (std::getline(ifs, line)) {
+                if (line.empty()) continue;
+                const auto j = nlohmann::json::parse(line);
+                if (j.value("type", "") == "meta") {
+                    ++meta_lines;
+                    last_sync_qpc = j["sync_qpc"].get<uint64_t>();
+                }
+            }
+            STUTTO_ASSERT(meta_lines >= 2);
+            STUTTO_ASSERT(last_sync_qpc == 2000ULL + static_cast<uint64_t>(iter));
+        }
+    }
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> Pending meta & notify_resync before stop (C3-8) PASSED.\n";
+}
+
+static void test_ndjson_rotation_rename_failure_and_io_errors() {
+    std::cout << "[TEST] Verifying NdjsonWriter rotation rename failure append preservation, 2x cap & io_errors (C3-9)...\n";
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c3_9_rot";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+
+    // 1. Reopen failure (read-only file with max_files = 1) must increment io_errors() > 0
+    {
+        const auto ro_path = test_dir / "ro.ndjson";
+        auto writer = stuttometer::NdjsonWriter::create_for_file(ro_path, /*max_bytes=*/128, /*max_files=*/1);
+        STUTTO_ASSERT(writer != nullptr);
+
+        stuttometer::EtwEventRecord rec{};
+        rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+        rec.qpc_timestamp = 1;
+        STUTTO_ASSERT(writer->push(rec));
+        const auto d1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (writer->written_records() < 1 && std::chrono::steady_clock::now() < d1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        SetFileAttributesW(ro_path.c_str(), FILE_ATTRIBUTE_READONLY);
+        for (int i = 0; i < 15; ++i) {
+            rec.qpc_timestamp = static_cast<uint64_t>(i + 2);
+            writer->push(rec);
+        }
+        writer->stop();
+        SetFileAttributesW(ro_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+
+        STUTTO_ASSERT(writer->io_errors() > 0);
+        STUTTO_ASSERT(writer->dropped_records() > 0);
+    }
+
+    // 2. Rename failure (Windows sharing lock omitting FILE_SHARE_DELETE):
+    //    reopens "ab" preserving line 1 while < 2 * max_bytes, then caps & drops when >= 2 * max_bytes
+    {
+        const auto base_path = test_dir / "locked.ndjson";
+        constexpr uint64_t MAX_BYTES = 512;
+        auto writer = stuttometer::NdjsonWriter::create_for_file(base_path, MAX_BYTES, /*max_files=*/2);
+        STUTTO_ASSERT(writer != nullptr);
+
+        stuttometer::EtwEventRecord rec{};
+        rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DISK);
+        rec.pid = 42;
+        rec.qpc_timestamp = 11111ULL;
+        STUTTO_ASSERT(writer->push(rec));
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (writer->written_records() < 1 && std::chrono::steady_clock::now() < d) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            STUTTO_ASSERT(writer->written_records() >= 1);
+        }
+
+        struct HandleGuard {
+            HANDLE h{INVALID_HANDLE_VALUE};
+            ~HandleGuard() {
+                if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            }
+        } lock_guard;
+
+        // Omit FILE_SHARE_DELETE so rename(base, base.1) fails while "ab" reopen succeeds
+        lock_guard.h = CreateFileW(
+            base_path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        STUTTO_ASSERT(lock_guard.h != INVALID_HANDLE_VALUE);
+
+        // Push enough records (~650 bytes) to trigger first failed rotation while staying < 2 * 512
+        for (int i = 0; i < 6; ++i) {
+            rec.qpc_timestamp = 20000ULL + static_cast<uint64_t>(i);
+            STUTTO_ASSERT(writer->push(rec));
+        }
+        {
+            const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (writer->io_errors() < 1 && std::chrono::steady_clock::now() < d) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            STUTTO_ASSERT(writer->io_errors() >= 1);
+        }
+
+        // Push ~35 more records (~4 KB >> 2 * 512) -> must hit 2x cap and drop rather than grow unbounded
+        for (int i = 0; i < 35; ++i) {
+            rec.qpc_timestamp = 30000ULL + static_cast<uint64_t>(i);
+            writer->push(rec);
+        }
+        writer->stop();
+        STUTTO_ASSERT(writer->dropped_records() > 0);
+
+        // Release lock before inspecting & cleaning up
+        CloseHandle(lock_guard.h);
+        lock_guard.h = INVALID_HANDLE_VALUE;
+
+        const auto rot1 = std::filesystem::path(base_path.wstring() + L".1");
+        STUTTO_ASSERT(!std::filesystem::exists(rot1));
+        STUTTO_ASSERT(std::filesystem::file_size(base_path) < 2500ULL);
+
+        // Line 1 must still have ts_qpc == 11111 (proves "ab" preserved data, never truncated with "wb")
+        std::ifstream ifs(base_path);
+        std::string first_line;
+        STUTTO_ASSERT(static_cast<bool>(std::getline(ifs, first_line)));
+        const auto j1 = nlohmann::json::parse(first_line);
+        STUTTO_ASSERT(j1["ts_qpc"].get<uint64_t>() == 11111ULL);
+    }
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> NdjsonWriter rotation rename failure, 2x cap & io_errors (C3-9) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer NDJSON Writer Unit Tests ===\n";
     try {
@@ -585,6 +806,9 @@ int main() {
         test_ndjson_max_files_zero_clamping();
         test_ndjson_rotation_failure_dropped_records();
         test_ndjson_unicode_path_rotation();
+        test_ndjson_pause_resume_stop_no_deadlock();
+        test_meta_resync_emitted_before_stop();
+        test_ndjson_rotation_rename_failure_and_io_errors();
         std::cout << ">>> All NDJSON Writer tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

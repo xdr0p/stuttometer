@@ -33,7 +33,6 @@ static std::atomic<bool> g_stop_requested{false};
 static std::atomic<bool> g_shutdown_done{false};
 static std::mutex g_shutdown_mutex;
 static std::condition_variable g_shutdown_cv;
-static stuttometer::ProcessWatcher g_watcher;
 
 static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
@@ -67,7 +66,28 @@ void with_info_stream(Fn&& fn) {
 }
 }
 
-int main(int argc, char** argv) {
+struct ConsoleCtrlHandlerGuard {
+    bool installed{false};
+    ConsoleCtrlHandlerGuard() {
+        g_stop_requested.store(false, std::memory_order_release);
+        g_shutdown_done.store(false, std::memory_order_release);
+        installed = (SetConsoleCtrlHandler(console_ctrl_handler, TRUE) != FALSE);
+    }
+    ~ConsoleCtrlHandlerGuard() {
+        {
+            std::lock_guard<std::mutex> lock(g_shutdown_mutex);
+            g_shutdown_done.store(true, std::memory_order_release);
+        }
+        g_shutdown_cv.notify_all();
+        if (installed) {
+            SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+        }
+    }
+    ConsoleCtrlHandlerGuard(const ConsoleCtrlHandlerGuard&) = delete;
+    ConsoleCtrlHandlerGuard& operator=(const ConsoleCtrlHandlerGuard&) = delete;
+};
+
+static int run_stuttometer_cli(int argc, const char* const* argv) {
 #if defined(_WIN32)
     if (argc <= 1) {
         DWORD console_pids[2]{};
@@ -139,23 +159,37 @@ int main(int argc, char** argv) {
     std::string export_csv_path = config.export_csv_path;
     const bool target_pid_manual = config.target_pid_manual;
 
+    const bool is_admin = stuttometer::is_running_as_admin();
+    if (!is_admin) {
+        std::cerr << "\nerror: [STUTTOMETER] Running in Standard (Non-Elevated) Mode.\n";
+        std::cerr << "Kernel ETW providers (DPC, ISR, Disk I/O, Context Switches) require Administrator privileges.\n\n";
+        std::cerr << "To verify your system ETW providers and environment before elevating, run:\n";
+        std::cerr << "  .\\stuttometer.exe --self-check\n\n";
+        std::cerr << "To run live capture, please launch PowerShell as Administrator and run:\n";
+        std::cerr << "  .\\stuttometer.exe [OPTIONS]\n\n";
+        return 1;
+    }
+
     if (!output_dir.empty()) {
         std::error_code ec;
-        std::filesystem::create_directories(output_dir, ec);
+        std::filesystem::create_directories(std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)), ec);
         if (ec) {
             std::cerr << "error: [STUTTOMETER] Failed to create output directory '" << output_dir << "': " << ec.message() << "\n";
             return 1;
         }
     }
     if (!output_file.empty()) {
-        std::filesystem::path p(output_file);
+        std::filesystem::path p(stuttometer::utf8_to_utf16(output_file));
         if (p.has_parent_path()) {
             std::error_code ec;
             std::filesystem::create_directories(p.parent_path(), ec);
         }
     }
 
-    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    // Declared FIRST so session_mgr, trigger_engine, flight_recorder, and ndjson_writer
+    // always stop and unwind completely before g_shutdown_done unblocks Windows termination
+    // and unregisters console_ctrl_handler.
+    ConsoleCtrlHandlerGuard ctrl_guard;
 
     struct CoutRedirectGuard {
         std::streambuf* old_rdbuf{nullptr};
@@ -186,7 +220,7 @@ int main(int argc, char** argv) {
             }
         } else {
             ndjson_writer = stuttometer::NdjsonWriter::create_for_file(
-                dump_events_path,
+                std::filesystem::path(stuttometer::utf8_to_utf16(dump_events_path)),
                 dump_max_mb * 1024 * 1024,
                 dump_max_files,
                 ndjson_ring_cap
@@ -196,17 +230,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-    }
-
-    const bool is_admin = stuttometer::is_running_as_admin();
-    if (!is_admin) {
-        std::cerr << "\nerror: [STUTTOMETER] Running in Standard (Non-Elevated) Mode.\n";
-        std::cerr << "Kernel ETW providers (DPC, ISR, Disk I/O, Context Switches) require Administrator privileges.\n\n";
-        std::cerr << "To verify your system ETW providers and environment before elevating, run:\n";
-        std::cerr << "  .\\stuttometer.exe --self-check\n\n";
-        std::cerr << "To run live capture, please launch PowerShell as Administrator and run:\n";
-        std::cerr << "  .\\stuttometer.exe [OPTIONS]\n\n";
-        return 1;
     }
 
     if (!target_pid_manual && !target_process_name.empty()) {
@@ -295,6 +318,10 @@ int main(int argc, char** argv) {
     const auto start_result = session_mgr.start();
     if (start_result == stuttometer::SessionStartResult::FAILED) {
         std::cerr << "error: [STUTTOMETER] Failed to start ETW sessions.\n";
+        session_mgr.set_ndjson_writer(nullptr);
+        if (ndjson_writer) {
+            ndjson_writer->stop();
+        }
         return 1;
     } else if (start_result == stuttometer::SessionStartResult::DEGRADED_USER_ONLY) {
         info << "info: [STUTTOMETER] Notice: Running in DEGRADED USER-ONLY mode (Kernel trace session unavailable).\n";
@@ -302,304 +329,351 @@ int main(int argc, char** argv) {
         info << "info: [STUTTOMETER] Notice: Running in DEGRADED KERNEL-ONLY mode (User DXGI/Audio session unavailable).\n";
     }
 
-    const auto ps = session_mgr.provider_status();
-    auto warn_provider = [&info](bool active, bool requested, const char* name) {
-        if (requested && !active) {
-            info << "warn: [STUTTOMETER] Notice: " << name << " provider failed to enable.\n";
-        }
-    };
-    warn_provider(ps.dxgi_enabled, etw_config.enable_dxgi, "DXGI");
-    warn_provider(ps.audio_enabled, etw_config.enable_audio, "Audio");
-    warn_provider(ps.dxgkrnl_enabled, etw_config.enable_dxgkrnl, "DxgKrnl");
-    warn_provider(ps.dwm_core_enabled, etw_config.enable_dwm_core, "DWM-Core");
-    warn_provider(ps.kernel_dpc_enabled, etw_config.enable_kernel_dpc, "Kernel DPC/ISR");
-    warn_provider(ps.kernel_disk_enabled, etw_config.enable_kernel_disk, "Kernel Disk I/O");
-    warn_provider(ps.kernel_cswitch_enabled, etw_config.enable_kernel_cswitch, "Kernel Context Switch");
-    warn_provider(ps.kernel_pagefault_enabled, etw_config.enable_kernel_pagefault, "Kernel Page Fault");
-    warn_provider(ps.processor_power_enabled, etw_config.enable_processor_power, "Processor Power");
-    warn_provider(ps.antimalware_enabled, etw_config.enable_antimalware, "Antimalware Engine");
-    warn_provider(ps.d3d12_enabled, etw_config.enable_d3d12, "Direct3D 12");
-    warn_provider(ps.kernel_memory_enabled, etw_config.enable_kernel_memory, "Kernel Memory");
-    warn_provider(ps.kernel_process_enabled, etw_config.enable_kernel_process_events, "Kernel Process");
-
-    info << "info: [STUTTOMETER] Active. Monitoring frame delivery (Mode: " << stuttometer::frame_trigger_mode_to_string(frame_trig_mode)
-         << ", Spike: " << spike_multiplier << "x, Static Threshold: " << present_threshold_ms << "ms)...\n";
-    info << "Press Ctrl+C to stop.\n\n";
-
-    stuttometer::DriverSymbolResolver driver_resolver;
-    stuttometer::CorrelatorThresholds thresholds = stuttometer::session_helpers::make_correlator_thresholds(config);
-
-    stuttometer::CorrelationEngine correlator(driver_resolver, thresholds, &session_mgr);
-    stuttometer::JsonReporter reporter(config.redact_addresses);
-    // Declared strictly before async_writer so it outlives async_writer.stop();
-    // mutated exclusively on async_writer's single worker thread for per-trigger saves.
-    stuttometer::IdRemapper per_trigger_remapper;
-    stuttometer::session_helpers::AsyncReportWriter async_writer;
-
-    stuttometer::SessionBundleWriter bundle_writer;
-    if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
-        const nlohmann::json cfg_snap = {
-            {"provider_tier", provider_tier},
-            {"window_pre_ms", window_pre_ms},
-            {"window_post_ms", window_post_ms},
-            {"cooldown_ms", cooldown_ms},
-            {"present_threshold_ms", present_threshold_ms},
-            {"hardware_vblank_ms", trig_config.vblank_interval_ms},
-            {"target_process", target_process_name},
-            {"output_dir", output_dir},
-            {"session_file", config.session_file}
-        };
-        if (!config.session_file.empty()) {
-            if (!bundle_writer.open(
-                    std::filesystem::path(config.session_file),
-                    cfg_snap,
-                    redact,
-                    stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
-                    false,
-                    config.redact_addresses)) {
-                std::cerr << "error: [STUTTOMETER] Failed to open session file '" << config.session_file << "'\n";
-            }
-        } else {
-            if (!bundle_writer.open_in_dir(
-                    std::filesystem::path(output_dir),
-                    cfg_snap,
-                    redact,
-                    stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
-                    config.redact_addresses)) {
-                std::cerr << "error: [STUTTOMETER] Failed to open session bundle in '" << output_dir << "'\n";
-            }
-        }
-    }
-
-    const uint64_t session_start_qpc = stuttometer::get_current_qpc();
-    uint32_t report_count = 0;
-    uint32_t loop_counter = 0;
-
-    // Dedicated background thread for CLI process name watcher (eliminates main loop jitter)
-    if (!target_pid_manual && !target_process_name.empty()) {
-        stuttometer::WatcherCallbacks callbacks;
-        callbacks.user_data = &trigger_engine;
-        callbacks.try_attach = [](uint32_t pid, void* ud) -> bool {
-            return static_cast<stuttometer::TriggerEngine*>(ud)->try_attach_pid(pid);
-        };
-        callbacks.try_detach = [](uint32_t pid, void* ud) -> bool {
-            return static_cast<stuttometer::TriggerEngine*>(ud)->try_detach_pid(pid);
-        };
-        callbacks.is_waiting = [](void* ud) -> bool {
-            return static_cast<stuttometer::TriggerEngine*>(ud)->is_target_waiting();
-        };
-        callbacks.get_active_pid = [](void* ud) -> uint32_t {
-            return static_cast<stuttometer::TriggerEngine*>(ud)->active_target_pid();
-        };
-        static std::atomic<bool> s_cli_present_manual{false};
-        s_cli_present_manual.store(config.present_threshold_manual, std::memory_order_release);
-        callbacks.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
-            with_info_stream([&](std::ostream& os) {
-                os << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
-            });
-            stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(pid);
-            if (disp.query_succeeded && disp.vblank_interval_ms > 0.0 && ud) {
-                auto* eng = static_cast<stuttometer::TriggerEngine*>(ud);
-                eng->update_display_timing(
-                    disp.vblank_interval_ms,
-                    !s_cli_present_manual.load(std::memory_order_acquire) ? disp.vblank_interval_ms : 0.0);
+    try {
+        const auto ps = session_mgr.provider_status();
+        auto warn_provider = [&info](bool active, bool requested, const char* name) {
+            if (requested && !active) {
+                info << "warn: [STUTTOMETER] Notice: " << name << " provider failed to enable.\n";
             }
         };
-        callbacks.on_detach_success = [](uint32_t, std::string_view name, void*) {
-            with_info_stream([&](std::ostream& os) {
-                os << "info: [STUTTOMETER] Target process '" << name << "' closed. Waiting for restart...\n";
-            });
-        };
-        g_watcher.start(target_process_name, callbacks);
-    }
+        warn_provider(ps.dxgi_enabled, etw_config.enable_dxgi, "DXGI");
+        warn_provider(ps.audio_enabled, etw_config.enable_audio, "Audio");
+        warn_provider(ps.dxgkrnl_enabled, etw_config.enable_dxgkrnl, "DxgKrnl");
+        warn_provider(ps.dwm_core_enabled, etw_config.enable_dwm_core, "DWM-Core");
+        warn_provider(ps.kernel_dpc_enabled, etw_config.enable_kernel_dpc, "Kernel DPC/ISR");
+        warn_provider(ps.kernel_disk_enabled, etw_config.enable_kernel_disk, "Kernel Disk I/O");
+        warn_provider(ps.kernel_cswitch_enabled, etw_config.enable_kernel_cswitch, "Kernel Context Switch");
+        warn_provider(ps.kernel_pagefault_enabled, etw_config.enable_kernel_pagefault, "Kernel Page Fault");
+        warn_provider(ps.processor_power_enabled, etw_config.enable_processor_power, "Processor Power");
+        warn_provider(ps.antimalware_enabled, etw_config.enable_antimalware, "Antimalware Engine");
+        warn_provider(ps.d3d12_enabled, etw_config.enable_d3d12, "Direct3D 12");
+        warn_provider(ps.kernel_memory_enabled, etw_config.enable_kernel_memory, "Kernel Memory");
+        warn_provider(ps.kernel_process_enabled, etw_config.enable_kernel_process_events, "Kernel Process");
 
-    std::vector<stuttometer::EtwEventRecord> snapshot_buffer;
-    snapshot_buffer.reserve(4096);
-    uint32_t last_report_events_lost = 0;
-    uint32_t last_report_buffers_lost = 0;
-    bool short_dpc_warned = false;
-    auto last_refresh_query_tp = std::chrono::steady_clock::now();
+        info << "info: [STUTTOMETER] Active. Monitoring frame delivery (Mode: " << stuttometer::frame_trigger_mode_to_string(frame_trig_mode)
+             << ", Spike: " << spike_multiplier << "x, Static Threshold: " << present_threshold_ms << "ms)...\n";
+        info << "Press Ctrl+C to stop.\n\n";
 
-    while (!g_stop_requested.load(std::memory_order_relaxed)) {
-        const uint64_t current_qpc = stuttometer::get_current_qpc();
-        stuttometer::TriggerInfo trigger_info;
-        uint64_t from_qpc = 0;
-        uint64_t to_qpc = 0;
+        stuttometer::DriverSymbolResolver driver_resolver;
+        stuttometer::CorrelatorThresholds thresholds = stuttometer::session_helpers::make_correlator_thresholds(config);
 
-        ++loop_counter;
-        session_mgr.set_target_pid(trigger_engine.active_target_pid());
-
-        if (!short_dpc_warned && session_mgr.short_dpc_drops() > 0) {
-            short_dpc_warned = true;
-            const uint32_t info_packed = session_mgr.short_dpc_first_info();
-            const unsigned opcode = (info_packed >> 16) & 0xFFFFU;
-            const unsigned len = info_packed & 0xFFFFU;
-            std::cerr << "[ETW] Warning: DPC/ISR event opcode=" << opcode
-                      << " UserDataLength=" << len
-                      << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
-        }
-
-        // Periodic ~10s display refresh & DWM PID re-query (catches monitor drags & dwm.exe restarts)
-        const auto now_tp = std::chrono::steady_clock::now();
-        if (now_tp - last_refresh_query_tp >= std::chrono::seconds(10)) {
-            last_refresh_query_tp = now_tp;
-            session_mgr.refresh_dwm_pid();
-            const uint32_t active_pid = trigger_engine.active_target_pid();
-            if (active_pid != 0) {
-                stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(active_pid);
-                if (disp.query_succeeded && disp.vblank_interval_ms > 0.0) {
-                    trigger_engine.update_display_timing(
-                        disp.vblank_interval_ms,
-                        !config.present_threshold_manual ? disp.vblank_interval_ms : 0.0);
+        stuttometer::CorrelationEngine correlator(driver_resolver, thresholds, &session_mgr);
+        stuttometer::JsonReporter reporter(config.redact_addresses);
+        // Declared strictly before async_writer so they outlive async_writer.stop();
+        // per_trigger_remapper and bundle_writer are mutated on async_writer's single worker thread.
+        stuttometer::IdRemapper per_trigger_remapper;
+        stuttometer::SessionBundleWriter bundle_writer;
+        if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
+            const nlohmann::json cfg_snap = {
+                {"provider_tier", provider_tier},
+                {"window_pre_ms", window_pre_ms},
+                {"window_post_ms", window_post_ms},
+                {"cooldown_ms", cooldown_ms},
+                {"present_threshold_ms", present_threshold_ms},
+                {"hardware_vblank_ms", trig_config.vblank_interval_ms},
+                {"target_process", target_process_name},
+                {"output_dir", output_dir},
+                {"session_file", config.session_file}
+            };
+            if (!config.session_file.empty()) {
+                if (!bundle_writer.open(
+                        std::filesystem::path(stuttometer::utf8_to_utf16(config.session_file)),
+                        cfg_snap,
+                        redact,
+                        stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
+                        false,
+                        config.redact_addresses)) {
+                    std::cerr << "error: [STUTTOMETER] Failed to open session file '" << config.session_file << "'\n";
+                }
+            } else {
+                if (!bundle_writer.open_in_dir(
+                        std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)),
+                        cfg_snap,
+                        redact,
+                        stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
+                        config.redact_addresses)) {
+                    std::cerr << "error: [STUTTOMETER] Failed to open session bundle in '" << output_dir << "'\n";
                 }
             }
         }
+        stuttometer::session_helpers::AsyncReportWriter async_writer;
+        // Stack-local watcher declared after trigger_engine & session_mgr so it stops before them on unwind.
+        stuttometer::ProcessWatcher watcher;
 
-        if (verbose && loop_counter % stuttometer::gui_constants::VERBOSE_LOG_INTERVAL_LOOPS == 0) {
-            with_info_stream([&](std::ostream& os) {
-                os << "[VERBOSE] Head: " << flight_recorder.current_head()
-                   << " | Upstream Lost Events: " << session_mgr.events_lost()
-                   << " | Lost Buffers: " << session_mgr.buffers_lost()
-                   << " | Unpaired Evictions: " << session_mgr.unpaired_evictions()
-                   << " | Insertion Failures: " << session_mgr.insertion_failures()
-                   << " | Suppressed Triggers: " << trigger_engine.suppressed_trigger_count() << "\n";
-            });
-        }
+        const uint64_t session_start_qpc = stuttometer::get_current_qpc();
+        uint32_t report_count = 0;
+        uint32_t bundle_report_count = 0;
+        uint32_t loop_counter = 0;
 
-        if (ndjson_writer) {
-            stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer, 64);
-        }
-
-        if (trigger_engine.poll_state(current_qpc, trigger_info, from_qpc, to_qpc)) {
-            struct ReportScopeGuard {
-                stuttometer::TriggerEngine& engine;
-                ~ReportScopeGuard() {
-                    engine.on_report_completed(stuttometer::get_current_qpc());
-                }
-            } guard{trigger_engine};
-
-            try {
-                uint64_t drops = 0;
-                stuttometer::session_helpers::capture_trigger_snapshot(session_mgr, flight_recorder, from_qpc, to_qpc, snapshot_buffer, drops);
-
-                stuttometer::ProviderContext p_ctx = stuttometer::session_helpers::build_provider_context(session_mgr, etw_config);
-                p_ctx.etw_events_lost_delta = (p_ctx.etw_events_lost >= last_report_events_lost)
-                    ? (p_ctx.etw_events_lost - last_report_events_lost)
-                    : p_ctx.etw_events_lost;
-                p_ctx.etw_buffers_lost_delta = (p_ctx.etw_buffers_lost >= last_report_buffers_lost)
-                    ? (p_ctx.etw_buffers_lost - last_report_buffers_lost)
-                    : p_ctx.etw_buffers_lost;
-                last_report_events_lost = p_ctx.etw_events_lost;
-                last_report_buffers_lost = p_ctx.etw_buffers_lost;
-
-                uint64_t unpaired_evicts = session_mgr.unpaired_evictions();
-                uint64_t ins_failures = session_mgr.insertion_failures();
-
-                const double effective_post_ms = (to_qpc > trigger_info.trigger_timestamp_qpc)
-                    ? stuttometer::qpc_delta_to_ms(to_qpc - trigger_info.trigger_timestamp_qpc, qpc_freq)
-                    : window_post_ms;
-
-                stuttometer::CorrelateOptions correlate_opts{
-                    .window_pre_ms = window_pre_ms,
-                    .window_post_ms = effective_post_ms,
-                    .present_threshold_ms = trigger_engine.present_threshold_ms(),
-                    .hardware_vblank_ms = trigger_engine.vblank_interval_ms(),
-                    .provider_tier = provider_tier,
-                    .redact = redact,
-                    .judder_swing_ratio = judder_swing_ratio,
-                    .enable_transition_salience = config.enable_transition_salience,
-                    .dwm_pid = session_mgr.dwm_pid()
-                };
-
-                auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
-
+        // Dedicated background thread for CLI process name watcher (eliminates main loop jitter)
+        if (!target_pid_manual && !target_process_name.empty()) {
+            stuttometer::WatcherCallbacks callbacks;
+            callbacks.user_data = &trigger_engine;
+            callbacks.try_attach = [](uint32_t pid, void* ud) -> bool {
+                return static_cast<stuttometer::TriggerEngine*>(ud)->try_attach_pid(pid);
+            };
+            callbacks.try_detach = [](uint32_t pid, void* ud) -> bool {
+                return static_cast<stuttometer::TriggerEngine*>(ud)->try_detach_pid(pid);
+            };
+            callbacks.is_waiting = [](void* ud) -> bool {
+                return static_cast<stuttometer::TriggerEngine*>(ud)->is_target_waiting();
+            };
+            callbacks.get_active_pid = [](void* ud) -> uint32_t {
+                return static_cast<stuttometer::TriggerEngine*>(ud)->active_target_pid();
+            };
+            static std::atomic<bool> s_cli_present_manual{false};
+            s_cli_present_manual.store(config.present_threshold_manual, std::memory_order_release);
+            callbacks.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
                 with_info_stream([&](std::ostream& os) {
-                    reporter.print_console_summary(report, os, redact);
+                    os << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
                 });
-
-                const bool has_disk_outputs = !output_file.empty() ||
-                                              !export_csv_path.empty() ||
-                                              bundle_writer.is_open() ||
-                                              (!output_dir.empty() && config.auto_save_mode == "per_trigger");
-                if (has_disk_outputs) {
-                    const uint32_t seq_idx = report_count;
-                    const bool bundle_open = bundle_writer.is_open();
-                    async_writer.enqueue([report_copy = report,
-                                          output_file,
-                                          export_csv_path,
-                                          output_dir,
-                                          auto_save_mode = config.auto_save_mode,
-                                          bundle_open,
-                                          seq_idx,
-                                          current_qpc,
-                                          redact,
-                                          &reporter,
-                                          &per_trigger_remapper,
-                                          &bundle_writer]() {
-                        if (!output_file.empty()) {
-                            // Standalone overwritten --output file uses a fresh local remapper (nullptr)
-                            if (!reporter.save_to_file(report_copy, std::filesystem::path(output_file), redact)) {
-                                std::cerr << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
-                            }
-                        }
-                        if (!export_csv_path.empty()) {
-                            if (!stuttometer::csv::export_to_file(report_copy, std::filesystem::path(export_csv_path))) {
-                                std::cerr << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
-                            }
-                        }
-                        if (bundle_open && bundle_writer.is_open()) {
-                            if (!bundle_writer.write_report(report_copy, redact)) {
-                                std::cerr << "error: [STUTTOMETER] Failed to append report to session bundle\n";
-                            }
-                        }
-                        if (!output_dir.empty() && auto_save_mode == "per_trigger") {
-                            stuttometer::session_helpers::save_per_trigger_reports(
-                                report_copy, std::filesystem::path(output_dir), seq_idx, current_qpc, redact, reporter,
-                                "error: [STUTTOMETER] ", redact ? &per_trigger_remapper : nullptr);
-                        }
-                    });
+                stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(pid);
+                if (disp.query_succeeded && disp.vblank_interval_ms > 0.0 && ud) {
+                    auto* eng = static_cast<stuttometer::TriggerEngine*>(ud);
+                    eng->update_display_timing(
+                        disp.vblank_interval_ms,
+                        !s_cli_present_manual.load(std::memory_order_acquire) ? disp.vblank_interval_ms : 0.0);
                 }
+            };
+            callbacks.on_detach_success = [](uint32_t, std::string_view name, void*) {
+                with_info_stream([&](std::ostream& os) {
+                    os << "info: [STUTTOMETER] Target process '" << name << "' closed. Waiting for restart...\n";
+                });
+            };
+            watcher.start(target_process_name, callbacks);
+        }
 
-                ++report_count;
+        std::vector<stuttometer::EtwEventRecord> snapshot_buffer;
+        snapshot_buffer.reserve(4096);
+        uint32_t last_report_events_lost = 0;
+        uint32_t last_report_buffers_lost = 0;
+        bool short_dpc_warned = false;
+        auto last_refresh_query_tp = std::chrono::steady_clock::now();
 
-                if (max_reports > 0 && report_count >= max_reports) {
-                    break;
-                }
-            } catch (const std::exception& ex) {
-                std::cerr << "error: [STUTTOMETER] Exception during report processing: " << ex.what() << "\n";
+        while (!g_stop_requested.load(std::memory_order_relaxed)) {
+            const uint64_t current_qpc = stuttometer::get_current_qpc();
+            stuttometer::TriggerInfo trigger_info;
+            uint64_t from_qpc = 0;
+            uint64_t to_qpc = 0;
+
+            ++loop_counter;
+            session_mgr.set_target_pid(trigger_engine.active_target_pid());
+
+            if (!short_dpc_warned && session_mgr.short_dpc_drops() > 0) {
+                short_dpc_warned = true;
+                const uint32_t info_packed = session_mgr.short_dpc_first_info();
+                const unsigned opcode = (info_packed >> 16) & 0xFFFFU;
+                const unsigned len = info_packed & 0xFFFFU;
+                std::cerr << "[ETW] Warning: DPC/ISR event opcode=" << opcode
+                          << " UserDataLength=" << len
+                          << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
             }
+
+            // Periodic ~10s display refresh & DWM PID re-query (catches monitor drags & dwm.exe restarts)
+            const auto now_tp = std::chrono::steady_clock::now();
+            if (now_tp - last_refresh_query_tp >= std::chrono::seconds(10)) {
+                last_refresh_query_tp = now_tp;
+                session_mgr.refresh_dwm_pid();
+                const uint32_t active_pid = trigger_engine.active_target_pid();
+                if (active_pid != 0) {
+                    stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(active_pid);
+                    if (disp.query_succeeded && disp.vblank_interval_ms > 0.0) {
+                        trigger_engine.update_display_timing(
+                            disp.vblank_interval_ms,
+                            !config.present_threshold_manual ? disp.vblank_interval_ms : 0.0);
+                    }
+                }
+            }
+
+            if (verbose && loop_counter % stuttometer::gui_constants::VERBOSE_LOG_INTERVAL_LOOPS == 0) {
+                with_info_stream([&](std::ostream& os) {
+                    os << "[VERBOSE] Head: " << flight_recorder.current_head()
+                       << " | Upstream Lost Events: " << session_mgr.events_lost()
+                       << " | Lost Buffers: " << session_mgr.buffers_lost()
+                       << " | Unpaired Evictions: " << session_mgr.unpaired_evictions()
+                       << " | Insertion Failures: " << session_mgr.insertion_failures()
+                       << " | Suppressed Triggers: " << trigger_engine.suppressed_trigger_count() << "\n";
+                });
+            }
+
+            if (ndjson_writer) {
+                stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer, 64);
+            }
+
+            if (trigger_engine.poll_state(current_qpc, trigger_info, from_qpc, to_qpc)) {
+                struct ReportScopeGuard {
+                    stuttometer::TriggerEngine& engine;
+                    ~ReportScopeGuard() {
+                        engine.on_report_completed(stuttometer::get_current_qpc());
+                    }
+                } guard{trigger_engine};
+
+                try {
+                    uint64_t drops = 0;
+                    stuttometer::session_helpers::capture_trigger_snapshot(session_mgr, flight_recorder, from_qpc, to_qpc, snapshot_buffer, drops);
+
+                    stuttometer::ProviderContext p_ctx = stuttometer::session_helpers::build_provider_context(session_mgr, etw_config);
+                    p_ctx.etw_events_lost_delta = (p_ctx.etw_events_lost >= last_report_events_lost)
+                        ? (p_ctx.etw_events_lost - last_report_events_lost)
+                        : p_ctx.etw_events_lost;
+                    p_ctx.etw_buffers_lost_delta = (p_ctx.etw_buffers_lost >= last_report_buffers_lost)
+                        ? (p_ctx.etw_buffers_lost - last_report_buffers_lost)
+                        : p_ctx.etw_buffers_lost;
+                    last_report_events_lost = p_ctx.etw_events_lost;
+                    last_report_buffers_lost = p_ctx.etw_buffers_lost;
+
+                    uint64_t unpaired_evicts = session_mgr.unpaired_evictions();
+                    uint64_t ins_failures = session_mgr.insertion_failures();
+
+                    const double effective_post_ms = (to_qpc > trigger_info.trigger_timestamp_qpc)
+                        ? stuttometer::qpc_delta_to_ms(to_qpc - trigger_info.trigger_timestamp_qpc, qpc_freq)
+                        : window_post_ms;
+
+                    stuttometer::CorrelateOptions correlate_opts{
+                        .window_pre_ms = window_pre_ms,
+                        .window_post_ms = effective_post_ms,
+                        .present_threshold_ms = trigger_engine.present_threshold_ms(),
+                        .hardware_vblank_ms = trigger_engine.vblank_interval_ms(),
+                        .provider_tier = provider_tier,
+                        .redact = redact,
+                        .judder_swing_ratio = judder_swing_ratio,
+                        .enable_transition_salience = config.enable_transition_salience,
+                        .dwm_pid = session_mgr.dwm_pid()
+                    };
+
+                    auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
+
+                    with_info_stream([&](std::ostream& os) {
+                        reporter.print_console_summary(report, os, redact);
+                    });
+
+                    const bool has_disk_outputs = !output_file.empty() ||
+                                                  !export_csv_path.empty() ||
+                                                  bundle_writer.is_open() ||
+                                                  (!output_dir.empty() && config.auto_save_mode == "per_trigger");
+                    if (has_disk_outputs) {
+                        const uint32_t seq_idx = report_count;
+                        const bool bundle_open = bundle_writer.is_open();
+                        const bool enqueued = async_writer.enqueue([report_copy = report,
+                                                                    output_file,
+                                                                    export_csv_path,
+                                                                    output_dir,
+                                                                    auto_save_mode = config.auto_save_mode,
+                                                                    bundle_open,
+                                                                    seq_idx,
+                                                                    current_qpc,
+                                                                    redact,
+                                                                    &reporter,
+                                                                    &per_trigger_remapper,
+                                                                    &bundle_writer]() {
+                            if (!output_file.empty()) {
+                                // Standalone overwritten --output file uses a fresh local remapper (nullptr)
+                                if (!reporter.save_to_file(report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_file)), redact)) {
+                                    std::cerr << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
+                                }
+                            }
+                            if (!export_csv_path.empty()) {
+                                if (!stuttometer::csv::export_to_file(report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(export_csv_path)))) {
+                                    std::cerr << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
+                                }
+                            }
+                            if (bundle_open && bundle_writer.is_open()) {
+                                if (!bundle_writer.write_report(report_copy, redact)) {
+                                    std::cerr << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                                }
+                            }
+                            if (!output_dir.empty() && auto_save_mode == "per_trigger") {
+                                stuttometer::session_helpers::save_per_trigger_reports(
+                                    report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)), seq_idx, current_qpc, redact, reporter,
+                                    "error: [STUTTOMETER] ", redact ? &per_trigger_remapper : nullptr);
+                            }
+                        });
+                        if (enqueued) {
+                            if (bundle_open) {
+                                ++bundle_report_count;
+                            }
+                        } else {
+                            std::cerr << "warn: [STUTTOMETER] Background report writer queue full; report #"
+                                      << (seq_idx + 1) << " was dropped from disk output.\n";
+                        }
+                    }
+
+                    ++report_count;
+
+                    if (max_reports > 0 && report_count >= max_reports) {
+                        break;
+                    }
+                } catch (const std::exception& ex) {
+                    std::cerr << "error: [STUTTOMETER] Exception during report processing: " << ex.what() << "\n";
+                }
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(stuttometer::gui_constants::SESSION_LOOP_SLEEP_MS));
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(stuttometer::gui_constants::SESSION_LOOP_SLEEP_MS));
-    }
+        watcher.stop();
 
-    g_watcher.stop();
-
-    info << "\ninfo: [STUTTOMETER] Stopping trace sessions and cleaning up...\n";
-    session_mgr.stop();
-    async_writer.stop();
-    if (bundle_writer.is_open()) {
-        const double session_dur_ms = stuttometer::qpc_delta_to_ms(stuttometer::get_current_qpc() - session_start_qpc, qpc_freq);
-        bundle_writer.write_cli_summary(report_count, session_dur_ms);
-        bundle_writer.close();
-    }
-    if (ndjson_writer) {
-        stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer);
-        ndjson_writer->stop();
-        info << "info: [STUTTOMETER] NDJSON writer: " << ndjson_writer->written_records()
-             << " written, " << ndjson_writer->dropped_records() << " dropped";
-        if (ndjson_writer->io_errors() > 0) {
-            info << ", " << ndjson_writer->io_errors() << " I/O error(s)";
+        info << "\ninfo: [STUTTOMETER] Stopping trace sessions and cleaning up...\n";
+        session_mgr.stop();
+        session_mgr.set_ndjson_writer(nullptr);
+        async_writer.stop();
+        if (async_writer.dropped_tasks() > 0) {
+            std::cerr << "warn: [STUTTOMETER] Background report writer dropped "
+                      << async_writer.dropped_tasks() << " disk write task(s) due to queue saturation.\n";
         }
-        info << ".\n";
+        if (bundle_writer.is_open()) {
+            const double session_dur_ms = stuttometer::qpc_delta_to_ms(stuttometer::get_current_qpc() - session_start_qpc, qpc_freq);
+            bundle_writer.write_cli_summary(bundle_report_count, session_dur_ms);
+            bundle_writer.close();
+        }
+        if (ndjson_writer) {
+            stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer);
+            ndjson_writer->stop();
+            info << "info: [STUTTOMETER] NDJSON writer: " << ndjson_writer->written_records()
+                 << " written, " << ndjson_writer->dropped_records() << " dropped";
+            if (ndjson_writer->io_errors() > 0) {
+                info << ", " << ndjson_writer->io_errors() << " I/O error(s)";
+            }
+            info << ".\n";
+        }
+        info << "info: [STUTTOMETER] Done. Total reports generated: " << report_count << "\n";
+    } catch (const std::exception& ex) {
+        std::cerr << "error: [STUTTOMETER] Fatal exception in monitoring session: " << ex.what() << "\n";
+        session_mgr.stop();
+        session_mgr.set_ndjson_writer(nullptr);
+        if (ndjson_writer) {
+            stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer);
+            ndjson_writer->stop();
+        }
+        return 1;
+    } catch (...) {
+        std::cerr << "error: [STUTTOMETER] Fatal unknown exception in monitoring session.\n";
+        session_mgr.stop();
+        session_mgr.set_ndjson_writer(nullptr);
+        if (ndjson_writer) {
+            stuttometer::session_helpers::drain_filtered_events(trigger_engine, *ndjson_writer);
+            ndjson_writer->stop();
+        }
+        return 1;
     }
-    info << "info: [STUTTOMETER] Done. Total reports generated: " << report_count << "\n";
-
-    {
-        std::lock_guard<std::mutex> lock(g_shutdown_mutex);
-        g_shutdown_done.store(true, std::memory_order_release);
-    }
-    g_shutdown_cv.notify_all();
 
     return 0;
 }
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> utf8_args;
+    utf8_args.reserve(static_cast<size_t>(argc > 0 ? argc : 0));
+    std::vector<const char*> utf8_argv;
+    utf8_argv.reserve(static_cast<size_t>(argc > 0 ? argc : 0));
+    for (int i = 0; i < argc; ++i) {
+        utf8_args.push_back(argv[i] ? stuttometer::utf16_to_utf8(argv[i]) : std::string{});
+        utf8_argv.push_back(utf8_args.back().c_str());
+    }
+    return run_stuttometer_cli(argc, utf8_argv.data());
+}
+#else
+int main(int argc, char** argv) {
+    return run_stuttometer_cli(argc, argv);
+}
+#endif

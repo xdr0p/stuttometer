@@ -26,18 +26,28 @@ static void test_kernel_opcodes_and_payloads() {
     std::cout << "[TEST] Validating Windows ETW Kernel Flags, Opcodes & MOF Payload Schemas...\n";
 
     // 1. Classic Kernel Event Flags in evntrace.h
+    static_assert(EVENT_TRACE_FLAG_THREAD == 0x00000002, "EVENT_TRACE_FLAG_THREAD must be 0x02");
     static_assert(EVENT_TRACE_FLAG_CSWITCH == 0x00000010, "EVENT_TRACE_FLAG_CSWITCH must be 0x10");
     static_assert(EVENT_TRACE_FLAG_DPC == 0x00000020, "EVENT_TRACE_FLAG_DPC must be 0x20");
     static_assert(EVENT_TRACE_FLAG_INTERRUPT == 0x00000040, "EVENT_TRACE_FLAG_INTERRUPT must be 0x40");
     static_assert(EVENT_TRACE_FLAG_DISK_IO == 0x00000100, "EVENT_TRACE_FLAG_DISK_IO must be 0x100");
     static_assert(EVENT_TRACE_FLAG_DISK_IO_INIT == 0x00000400, "EVENT_TRACE_FLAG_DISK_IO_INIT must be 0x400");
 
+    STUTTO_ASSERT(EVENT_TRACE_FLAG_THREAD == 0x00000002);
     STUTTO_ASSERT(EVENT_TRACE_FLAG_DPC == 0x00000020);
     STUTTO_ASSERT(EVENT_TRACE_FLAG_INTERRUPT == 0x00000040);
     STUTTO_ASSERT(EVENT_TRACE_FLAG_CSWITCH == 0x00000010);
 
-    // 2. Kernel MOF Opcodes: DPC_Classic=66 (0x42), ISR=67 (0x43), DPC=68 (0x44), Timer=69 (0x45)
+    // 2. Kernel MOF Opcodes: Thread Start/End/DCStart/DCEnd (1..4), DPC_Classic=66 (0x42), ISR=67 (0x43), DPC=68 (0x44), Timer=69 (0x45)
+    static_assert(stuttometer::KERNEL_OPCODE_THREAD_START == 1, "KERNEL_OPCODE_THREAD_START must be 1");
+    static_assert(stuttometer::KERNEL_OPCODE_THREAD_END == 2, "KERNEL_OPCODE_THREAD_END must be 2");
+    static_assert(stuttometer::KERNEL_OPCODE_THREAD_DCSTART == 3, "KERNEL_OPCODE_THREAD_DCSTART must be 3");
+    static_assert(stuttometer::KERNEL_OPCODE_THREAD_DCEND == 4, "KERNEL_OPCODE_THREAD_DCEND must be 4");
     static_assert(stuttometer::KERNEL_OPCODE_ISR_CLASSIC == 67, "KERNEL_OPCODE_ISR_CLASSIC must be 67");
+    STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_START == 1);
+    STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_END == 2);
+    STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_DCSTART == 3);
+    STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_DCEND == 4);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_DPC_CLASSIC == 66);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_ISR_CLASSIC == 67);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_DPC == 68);

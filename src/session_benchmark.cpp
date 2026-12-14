@@ -4,6 +4,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <cmath>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -182,7 +183,7 @@ std::string BenchmarkSummary::to_json() const {
     }
     j["tag_stats"] = tag_arr;
 
-    return j.dump(2);
+    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 SessionBenchmark::SessionBenchmark(uint64_t qpc_freq)
@@ -194,7 +195,7 @@ SessionBenchmark::SessionBenchmark(uint64_t qpc_freq)
 }
 
 void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t timestamp_qpc) noexcept {
-    if (duration_ms <= 0.0) {
+    if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
         return;
     }
     // D-1: Checking duration_ms directly is necessary and sufficient: the ETW subsystem
@@ -265,7 +266,7 @@ void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
     if (!report.diagnoses.empty()) {
         const auto& d = report.diagnoses[0];
         hyp = d.hypothesis;
-        conf = d.confidence;
+        conf = std::isfinite(d.confidence) ? d.confidence : 0.0;
         for (const auto& ev : d.evidence) {
             if (!ev.driver_module.empty()) {
                 driver_mod = ev.driver_module;
@@ -278,7 +279,8 @@ void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
         ? report.hardware_vblank_ms
         : report.present_threshold_ms;
     const MetricSeverity sev = classify_severity(report.trigger, vblank_ref);
-    const double stall_ms = report.trigger.duration_ms;
+    const double raw_stall_ms = report.trigger.duration_ms;
+    const double stall_ms = (std::isfinite(raw_stall_ms) && raw_stall_ms > 0.0) ? raw_stall_ms : 0.0;
     const bool is_judder =
         (report.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
          report.trigger.reason == TriggerReason::CADENCE_JUDDER);
@@ -287,7 +289,7 @@ void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
         minor_stutters_.fetch_add(1, std::memory_order_relaxed);
         if (!is_judder) {
             minor_stall_us_.fetch_add(
-                static_cast<uint64_t>(stall_ms * 1000.0),
+                saturating_double_to_u64(stall_ms * 1000.0),
                 std::memory_order_relaxed);
         }
     } else {
@@ -314,6 +316,7 @@ void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
     h_rec.total_confidence += conf;
     if (!is_judder) {
         h_rec.total_stall_ms += stall_ms;
+        attributed_stall_ms_ += stall_ms;
         if (!driver_mod.empty()) {
             h_rec.driver_counts[driver_mod]++;
         }
@@ -332,7 +335,7 @@ void SessionBenchmark::ingest_filtered_event(double duration_ms) noexcept {
 }
 
 void SessionBenchmark::ingest_filtered_event(uint32_t pid, double duration_ms, TriggerReason reason) noexcept {
-    if (duration_ms <= 0.0) {
+    if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
         return;
     }
     const uint64_t cur_state = target_state_.load(std::memory_order_acquire);
@@ -342,7 +345,7 @@ void SessionBenchmark::ingest_filtered_event(uint32_t pid, double duration_ms, T
     }
     minor_stutters_.fetch_add(1, std::memory_order_relaxed);
     if (reason != TriggerReason::CADENCE_JUDDER) {
-        minor_stall_us_.fetch_add(static_cast<uint64_t>(duration_ms * 1000.0), std::memory_order_relaxed);
+        minor_stall_us_.fetch_add(saturating_double_to_u64(duration_ms * 1000.0), std::memory_order_relaxed);
     }
 }
 
@@ -407,7 +410,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         std::atomic_thread_fence(std::memory_order_acquire);
         uint64_t seq_after = slot.sequence.load(std::memory_order_acquire);
 
-        if (seq_before == seq_after && ep == snap_epoch && dur > 0.0) {
+        if (seq_before == seq_after && ep == snap_epoch && std::isfinite(dur) && dur > 0.0) {
             scratch_buffer_[valid_count++] = dur;
             sum_dur_ms += dur;
         }
@@ -573,7 +576,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
             stat.count = rec.count;
             stat.total_stall_ms = rec.total_stall_ms;
             stat.avg_confidence_pct = (rec.count > 0) ? (rec.total_confidence / rec.count * 100.0) : 0.0;
-            stat.stall_pct = (net_stall_ms_ > 0.0) ? (rec.total_stall_ms / net_stall_ms_ * 100.0) : 0.0;
+            stat.stall_pct = (attributed_stall_ms_ > 0.0) ? (rec.total_stall_ms / attributed_stall_ms_ * 100.0) : 0.0;
 
             // Find top driver
             std::string top_drv;
@@ -623,7 +626,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
             other.count = other_count;
             other.total_stall_ms = other_stall;
             other.avg_confidence_pct = (other_count > 0) ? (other_conf_sum / other_count) : 0.0;
-            other.stall_pct = (net_stall_ms_ > 0.0) ? (other_stall / net_stall_ms_ * 100.0) : 0.0;
+            other.stall_pct = (attributed_stall_ms_ > 0.0) ? (other_stall / attributed_stall_ms_ * 100.0) : 0.0;
             summary.culprits.push_back(std::move(other));
         }
 
@@ -632,7 +635,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
             ts.tag = tag;
             ts.count = tstat.count;
             ts.total_stall_ms = tstat.total_stall_ms;
-            ts.stall_pct = (net_stall_ms_ > 0.0) ? (tstat.total_stall_ms / net_stall_ms_ * 100.0) : 0.0;
+            ts.stall_pct = (attributed_stall_ms_ > 0.0) ? (tstat.total_stall_ms / attributed_stall_ms_ * 100.0) : 0.0;
             summary.tag_stats.push_back(ts);
         }
 
@@ -656,6 +659,7 @@ void SessionBenchmark::clear_attribution_locked() {
     minor_stutters_.store(0, std::memory_order_relaxed);
     minor_stall_us_.store(0, std::memory_order_relaxed);
     net_stall_ms_ = 0.0;
+    attributed_stall_ms_ = 0.0;
     worst_stutter_ms_ = 0.0;
     worst_stutter_hypothesis_.clear();
     judder_episodes_ = 0;

@@ -791,6 +791,59 @@ inline FramePacingResult evaluate_frame_pacing(
             const uint64_t ts = timestamp_qpc;
 
             if (cadence.is_alternating) {
+                if (stats.judder_episode_active) {
+                    const uint64_t gap_qpc = (ts >= stats.judder_episode_last_alt_qpc)
+                        ? (ts - stats.judder_episode_last_alt_qpc) : 0;
+                    const double gap_ms = qpc_delta_to_ms(gap_qpc, qpc_freq);
+
+                    if (gap_ms >= judder_thresholds::JUDDER_EPISODE_GAP_CLOSE_MS) {
+                        if (stats.judder_episode_alternations >= judder_min_alternations) {
+                            const uint64_t old_last_alt_qpc = stats.judder_episode_last_alt_qpc;
+                            const uint64_t old_ep_dur_qpc =
+                                (old_last_alt_qpc >= stats.judder_episode_start_qpc)
+                                    ? (old_last_alt_qpc - stats.judder_episode_start_qpc) : 0;
+                            const double old_ep_dur_ms = qpc_delta_to_ms(old_ep_dur_qpc, qpc_freq);
+
+                            res.is_stutter = true;
+                            res.reason = TriggerReason::CADENCE_JUDDER;
+                            res.judder_alternations = stats.judder_episode_alternations;
+                            res.judder_max_swing_q100 = stats.judder_episode_max_swing_q100;
+                            res.duration_ms = old_ep_dur_ms;
+                            res.trigger_timestamp_qpc = (old_last_alt_qpc > 0) ? old_last_alt_qpc : ts;
+                            res.baseline_avg_ms = calculate_mean_ms(stats);
+                            res.baseline_fps = (res.baseline_avg_ms > 0.0)
+                                ? 1000.0 / res.baseline_avg_ms : 0.0;
+                            res.spike_ratio = 1.0;
+
+                            uint16_t curr_swing_q100 = 0;
+                            if (stats.sum_dur_us > 0 && stats.sample_count > 0) {
+                                const double mean_us = static_cast<double>(stats.sum_dur_us) / stats.sample_count;
+                                const double swing_ratio =
+                                    std::abs(static_cast<double>(cadence.delta_us)) / mean_us;
+                                const uint32_t swing_q100 = static_cast<uint32_t>(
+                                    std::min(99999.0, swing_ratio * 100.0));
+                                curr_swing_q100 =
+                                    static_cast<uint16_t>(std::min<uint32_t>(65535u, swing_q100));
+                            }
+
+                            stats.judder_episode_active = 1;
+                            stats.judder_episode_alternations = 1;
+                            stats.judder_episode_start_qpc = ts;
+                            stats.judder_episode_last_alt_qpc = ts;
+                            stats.judder_episode_max_swing_q100 = curr_swing_q100;
+
+                            push_clamped_clean_frame(stats, dur_ms, timestamp_qpc, judder_swing_ratio, DEFENSIVE_DURATION_CLAMP_US);
+                            res.effective_mean_ms = res.baseline_avg_ms;
+                            return res;
+                        } else {
+                            stats.judder_episode_active = 0;
+                            stats.judder_episode_alternations = 0;
+                            stats.judder_episode_max_swing_q100 = 0;
+                            stats.judder_episode_start_qpc = 0;
+                            stats.judder_episode_last_alt_qpc = 0;
+                        }
+                    }
+                }
                 if (stats.judder_episode_alternations < 0xFFFF) {
                     ++stats.judder_episode_alternations;
                 }

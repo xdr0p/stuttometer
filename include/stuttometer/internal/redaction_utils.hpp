@@ -80,9 +80,31 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                 }
             }
 
+            auto is_embedded_apostrophe = [&](size_t pos, size_t start) -> bool {
+                return text[pos] == '\'' &&
+                       pos > start &&
+                       std::isalnum(static_cast<unsigned char>(text[pos - 1])) &&
+                       pos + 1 < text.size() &&
+                       (std::isalnum(static_cast<unsigned char>(text[pos + 1])) ||
+                        text[pos + 1] == '\\' ||
+                        text[pos + 1] == '/');
+            };
+
             size_t close_quote_pos = std::string_view::npos;
             if (quote_char != 0) {
-                close_quote_pos = text.find(quote_char, i);
+                size_t search_pos = i;
+                while (search_pos < text.size()) {
+                    size_t candidate = text.find(quote_char, search_pos);
+                    if (candidate == std::string_view::npos) {
+                        break;
+                    }
+                    if (quote_char == '\'' && is_embedded_apostrophe(candidate, i)) {
+                        search_pos = candidate + 1;
+                        continue;
+                    }
+                    close_quote_pos = candidate;
+                    break;
+                }
                 if (close_quote_pos != std::string_view::npos) {
                     if (text.substr(i, close_quote_pos - i).find_first_of("\r\n") != std::string_view::npos) {
                         close_quote_pos = std::string_view::npos;
@@ -110,7 +132,11 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
             int paren_depth = 0;
             while (end < text.size()) {
                 char c = text[end];
-                if (c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\'' || c == '`' ||
+                if (c == '\'') {
+                    if (!is_embedded_apostrophe(end, i)) {
+                        break;
+                    }
+                } else if (c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '`' ||
                     c == ',' || c == ';' || c == ']' || c == '}' || c == '>' || c == '<') {
                     break;
                 }

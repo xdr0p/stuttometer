@@ -89,6 +89,10 @@ public:
 
     void refresh(bool force = false) const;
     std::string resolve_driver_name(uint64_t routine_address) const;
+    static std::string resolve_driver_name_in_table(
+        uint64_t routine_address,
+        const std::vector<DriverEntry>& descending_drivers
+    );
 
 private:
     mutable std::mutex refresh_mutex_;

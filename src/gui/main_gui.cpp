@@ -325,7 +325,8 @@ static void insert_record_into_listview(const StutterRecord& rec, int item_index
     ListView_InsertItem(g_h_list_stutters, &lvi);
 
     std::wstring w_time = utf8_to_wstring(rec.timestamp);
-    std::wstring w_proc = utf8_to_wstring(rec.process_name);
+    const bool effective_redact = g_settings_config.redact || (rec.report && rec.report->redacted);
+    std::wstring w_proc = effective_redact ? L"[REDACTED]" : utf8_to_wstring(rec.process_name);
     std::wstring w_trig = utf8_to_wstring(rec.trigger_reason);
 
     std::wstring w_dur;
@@ -568,15 +569,24 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
 
     if (same_identities && !browsed_changed) {
         int cur_sel = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCURSEL, 0, 0));
+        int count = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCOUNT, 0, 0));
         for (size_t i = 0; i < procs->size(); ++i) {
             const auto& p = (*procs)[i];
             if (p.window_title != g_cached_processes[i].window_title) {
                 g_cached_processes[i].window_title = p.window_title;
                 std::wstring item_str = p.name + (p.window_title.empty() ? L"" : L" (" + p.window_title.substr(0, 24) + L")");
-                int item_idx = static_cast<int>(i + 1);
-                SendMessageW(g_h_combo_process, CB_DELETESTRING, item_idx, 0);
-                SendMessageW(g_h_combo_process, CB_INSERTSTRING, item_idx, reinterpret_cast<LPARAM>(item_str.c_str()));
-                SendMessageW(g_h_combo_process, CB_SETITEMDATA, item_idx, static_cast<LPARAM>(i));
+                int item_idx = CB_ERR;
+                for (int row = 0; row < count; ++row) {
+                    if (SendMessageW(g_h_combo_process, CB_GETITEMDATA, row, 0) == static_cast<LRESULT>(i)) {
+                        item_idx = row;
+                        break;
+                    }
+                }
+                if (item_idx != CB_ERR) {
+                    SendMessageW(g_h_combo_process, CB_DELETESTRING, item_idx, 0);
+                    SendMessageW(g_h_combo_process, CB_INSERTSTRING, item_idx, reinterpret_cast<LPARAM>(item_str.c_str()));
+                    SendMessageW(g_h_combo_process, CB_SETITEMDATA, item_idx, static_cast<LPARAM>(i));
+                }
             }
         }
         if (cur_sel != CB_ERR) {
@@ -1454,6 +1464,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     if (g_h_sev_tooltip) {
                         SendMessageW(g_h_sev_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
                     }
+                    refresh_stutter_listview();
                     update_inspector(g_selected_stutter_index);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     break;
@@ -1520,7 +1531,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                                 PWSTR pszPath = nullptr;
                                 if (SUCCEEDED(pItem->GetDisplayName(SIGDN_FILESYSPATH, &pszPath))) {
                                     std::filesystem::path p(pszPath);
-                                    g_browsed_target_process_name = p.filename().string();
+                                    g_browsed_target_process_name = utf16_to_utf8(p.filename().wstring());
                                     CoTaskMemFree(pszPath);
 
                                     // Persist immediately on explicit browse action so the armed target survives
@@ -1968,6 +1979,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             UnregisterHotKey(hwnd, ID_HOTKEY_TOGGLE_CAPTURE);
 
             g_osd_toast.destroy();
+            stop_capture_sound();
 
             if (g_controller) {
                 g_controller->shutdown();
@@ -2051,7 +2063,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     if (!RegisterClassExW(&wc)) {
         MessageBoxW(NULL, L"Failed to register window class.", L"Error", MB_OK | MB_ICONERROR);
-        stuttometer::gui::CardRenderer::shutdown();
+        stuttometer::gui::stop_capture_sound();
+    stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
         return 1;
     }
@@ -2108,7 +2121,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     if (!hwnd) {
         MessageBoxW(NULL, L"Failed to create main application window.", L"Error", MB_OK | MB_ICONERROR);
-        stuttometer::gui::CardRenderer::shutdown();
+        stuttometer::gui::stop_capture_sound();
+    stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
         return 1;
     }
@@ -2131,6 +2145,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     if (hIconBig) DestroyIcon(hIconBig);
     if (hIconSmall && hIconSmall != hIconBig) DestroyIcon(hIconSmall);
 
+    stuttometer::gui::stop_capture_sound();
     stuttometer::gui::CardRenderer::shutdown();
     if (SUCCEEDED(hr_com)) CoUninitialize();
 

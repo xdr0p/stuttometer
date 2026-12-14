@@ -11,6 +11,7 @@
 #include <array>
 #include <iostream>
 #include <atomic>
+#include <unordered_map>
 
 namespace stuttometer {
 
@@ -203,10 +204,12 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
 
     // Hardware vblank interval reference: pinned to physical display timing.
     // Note: hardware_vblank_ms is currently a session-start snapshot from the primary monitor.
-    const double vblank_ref = (vblank_interval_ms > 0.0) ? vblank_interval_ms : DEFAULT_60HZ_VBLANK_MS;
+    const double vblank_ref = (std::isfinite(vblank_interval_ms) && vblank_interval_ms > 0.0)
+        ? vblank_interval_ms : DEFAULT_60HZ_VBLANK_MS;
 
     if (trigger.reason == TriggerReason::CADENCE_JUDDER || trigger.source == TriggerSource::FRAME_PACING_JUDDER) {
-        if (trigger.baseline_avg_ms <= 0.0 || trigger.judder_alternations < 1) {
+        if (!std::isfinite(trigger.baseline_avg_ms) || trigger.baseline_avg_ms <= 0.0 ||
+            trigger.judder_alternations < 1) {
             return MetricSeverity::NORMAL;
         }
 
@@ -215,7 +218,7 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
         const double clamped_swing_ratio = std::min<uint16_t>(trigger.judder_max_swing_q100, 1000) / 100.0;
         const double swing_pp_ms = clamped_swing_ratio * trigger.baseline_avg_ms;
 
-        if (swing_pp_ms < 1.0 * vblank_ref) {
+        if (!std::isfinite(swing_pp_ms) || swing_pp_ms < 1.0 * vblank_ref) {
             return MetricSeverity::NORMAL;
         }
         if (swing_pp_ms < 2.0 * vblank_ref) {
@@ -223,18 +226,25 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
         }
 
         using namespace judder_thresholds;
+        const bool duration_persistent =
+            std::isfinite(trigger.duration_ms) && (trigger.duration_ms >= JUDDER_DANGER_MIN_DUR_MS);
         const bool persistent = (trigger.judder_alternations >= JUDDER_DANGER_MIN_ALT ||
-                                 trigger.duration_ms >= JUDDER_DANGER_MIN_DUR_MS);
+                                 duration_persistent);
         return persistent ? MetricSeverity::DANGER : MetricSeverity::WARNING;
     }
 
-    // Baseline availability predicate: baseline is available iff both spike_ratio and baseline_avg_ms are positive.
-    const bool has_baseline = (trigger.spike_ratio > 0.0 && trigger.baseline_avg_ms > 0.0);
+    // Baseline availability predicate: baseline is available iff both spike_ratio and baseline_avg_ms are finite and positive.
+    const bool has_baseline =
+        std::isfinite(trigger.spike_ratio) && trigger.spike_ratio > 0.0 &&
+        std::isfinite(trigger.baseline_avg_ms) && trigger.baseline_avg_ms > 0.0;
 
     if (has_baseline) {
         const MetricSeverity rel = (trigger.spike_ratio >= 3.0) ? MetricSeverity::DANGER
                                  : (trigger.spike_ratio >= 2.0) ? MetricSeverity::WARNING
                                                                 : MetricSeverity::NORMAL;
+        if (!std::isfinite(trigger.duration_ms)) {
+            return MetricSeverity::NORMAL;
+        }
         // Absolute disturbance unmeasurable in incomplete test fixtures -> cap cannot be applied.
         // Defensive branch only; production baseline-bearing triggers always carry duration_ms.
         if (trigger.duration_ms <= 0.0) {
@@ -248,6 +258,9 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
     }
 
     // Fallback: only reached when baseline is pending or unavailable
+    if (!std::isfinite(trigger.duration_ms)) {
+        return MetricSeverity::NORMAL;
+    }
     return compute_duration_severity_fallback(trigger.duration_ms, vblank_ref);
 }
 
@@ -285,7 +298,8 @@ AttributionResult compute_attribution(const DiagnosticReport& report, uint32_t c
                 // Initiation-only record: ev0->pid is the incoming preemptor, ev0->secondary_pid is the outgoing victim.
                 pid = ev_pid;
             } else {
-                pid = (ev0 && ev0->secondary_pid) ? ev0->secondary_pid : ev_pid;
+                // Resumption record: ev0->secondary_pid is the preemptor (never fall back to victim ev_pid).
+                pid = ev0 ? ev0->secondary_pid : 0;
             }
             process = pid ? get_process_name_by_pid(pid) : "Unknown (preempting thread PID unresolved)";
             if (process.empty()) process = "Unknown (preempting thread PID unresolved)";
@@ -439,6 +453,8 @@ DiagnosticReport CorrelationEngine::correlate(
 
     std::array<uint64_t, 256> core_cswitch_preempt_us{};
     uint64_t target_thread_preempt_us = 0;
+    // Track latest observed resumption QPC per TID across all CSWITCH records in snapshot (C2-6)
+    std::unordered_map<uint32_t, uint64_t> max_resumption_qpc;
 
     for (const auto& rec : snapshot) {
         const double offset_ms = (rec.qpc_timestamp >= trigger.trigger_timestamp_qpc)
@@ -492,8 +508,12 @@ DiagnosticReport CorrelationEngine::correlate(
                 detail::try_emplace_candidate(disk_candidates, rec, offset_ms,
                     detail::exceeds_duration_us(rec.duration_us, thresholds_.disk_threshold_ms));
                 break;
-            case EventCategory::CSWITCH:
+            case EventCategory::CSWITCH: {
                 ++report.event_counts.cswitch;
+                auto& max_ts = max_resumption_qpc[rec.tid];
+                if (rec.qpc_timestamp > max_ts) {
+                    max_ts = rec.qpc_timestamp;
+                }
                 if (!(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
                     core_cswitch_preempt_us[rec.cpu_index] += rec.duration_us;
                 }
@@ -531,6 +551,7 @@ DiagnosticReport CorrelationEngine::correlate(
                     }
                 }
                 break;
+            }
             case EventCategory::PROFILE:
                 ++report.event_counts.profile;
                 break;
@@ -672,9 +693,27 @@ DiagnosticReport CorrelationEngine::correlate(
     }
 
     // 4. Evaluate Context Switch Preemption Hypothesis
+    // Prune initiation candidates whose victim thread resumed later in the snapshot (C2-6)
+    if (!cswitch_candidates.empty()) {
+        cswitch_candidates.erase(
+            std::remove_if(cswitch_candidates.begin(), cswitch_candidates.end(),
+                [&](const CSwitchCandidate& cand) {
+                    if (cand.is_resumption) {
+                        return false;
+                    }
+                    const uint32_t victim_tid = cand.record.payload.cswitch.prev_tid;
+                    const auto it = max_resumption_qpc.find(victim_tid);
+                    return (it != max_resumption_qpc.end() && it->second > cand.record.qpc_timestamp);
+                }),
+            cswitch_candidates.end());
+    }
+
     if (!cswitch_candidates.empty()) {
         std::sort(cswitch_candidates.begin(), cswitch_candidates.end(), [](const CSwitchCandidate& a, const CSwitchCandidate& b) {
-            return a.record.duration_us > b.record.duration_us;
+            if (a.record.duration_us != b.record.duration_us) {
+                return a.record.duration_us > b.record.duration_us;
+            }
+            return std::abs(a.offset_ms) < std::abs(b.offset_ms);
         });
 
         const auto& worst = cswitch_candidates.front();
@@ -763,12 +802,15 @@ DiagnosticReport CorrelationEngine::correlate(
         return bytes >= static_cast<uint64_t>(k * thresh_mb) * 1024ULL * 1024ULL;
     };
 
-    const uint32_t dpc_isr_dom_thresh = std::min(thresholds_.dpc_threshold_us,
-                                                 thresholds_.isr_threshold_us);
-
     const bool any_dominant =
         std::any_of(dpc_candidates.begin(), dpc_candidates.end(),
-            [&](const DpcCandidate& c){ return dur_dominant_us(c.record.duration_us, dpc_isr_dom_thresh); })
+            [&](const DpcCandidate& c) {
+                const uint32_t thresh_us =
+                    (c.record.category == static_cast<uint16_t>(EventCategory::ISR))
+                        ? thresholds_.isr_threshold_us
+                        : thresholds_.dpc_threshold_us;
+                return dur_dominant_us(c.record.duration_us, thresh_us);
+            })
         || std::any_of(mem_physical_candidates.begin(), mem_physical_candidates.end(),
             [&](const MemPhysicalAllocCandidate& c){ return dur_dominant_us(c.record.duration_us, thresholds_.mem_physical_latency_us); })
         || std::any_of(disk_candidates.begin(), disk_candidates.end(),
@@ -1663,12 +1705,14 @@ EventContextInfo CorrelationEngine::classify_event_context(
                 }
             }
         } else if (diag.hypothesis == "dpc_isr_spike") {
-            const uint32_t dpc_thresh = std::min(thresholds_.dpc_threshold_us, thresholds_.isr_threshold_us);
             for (const auto& ev : diag.evidence) {
                 const bool in_gap = (ev.offset_from_trigger_ms >= gap_start_ms && ev.offset_from_trigger_ms <= gap_end_ms);
                 const bool core_affine = (ev.cpu_core == report.trigger.cpu_index);
+                const uint32_t thresh_us = (ev.event_type == "ISR")
+                    ? thresholds_.isr_threshold_us
+                    : thresholds_.dpc_threshold_us;
                 if (in_gap && core_affine &&
-                    ev.duration_us >= static_cast<uint32_t>(k * dpc_thresh)) {
+                    ev.duration_us >= static_cast<uint32_t>(k * thresh_us)) {
                     info.stutter_evidence_dominant = true;
                     break;
                 }

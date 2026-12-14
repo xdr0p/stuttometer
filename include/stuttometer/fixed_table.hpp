@@ -28,6 +28,23 @@ inline void cpu_pause() noexcept {
 // odd/even sequence numbers and explicit acquire/release fences. While non-atomic struct reads
 // under a seqlock are formally flagged by ThreadSanitizer (TSan) under the C++ memory model, the
 // fence discipline + post-read sequence validation guarantees torn-read rejection on x64/ARM64.
+//
+// STANDING CONCURRENCY INVARIANT (Single-Inserter + Tombstone-Only Evictor):
+// - FixedInFlightTable is NOT multi-writer safe. Each instance MUST have strictly ONE inserting
+//   thread (calling insert/update/upsert/find_and_erase), with evict_stale() on the flush worker
+//   as the only other concurrent mutator (tombstone-only eviction). Concurrent readers (lookup)
+//   are safe under this model.
+// - Owning inserter thread per production instance:
+//     * EtwSessionManager::in_flight_disk_                       -> kernel consumer thread
+//     * EtwSessionManager::{in_flight_present_, in_flight_scans_,
+//       antimalware_paths_, in_flight_pso_table_,
+//       in_flight_ws_trims_, last_present_table_,
+//       last_flip_table_}                                        -> user consumer thread
+//     * TriggerEngine::{pacing_table_, dxgi_pid_timestamps_}     -> user consumer thread
+// - WARNING: Moving an ETW provider between kernel and user sessions or introducing a second
+//   concurrent inserting thread for any table instance reintroduces a duplicate-key insertion
+//   race across open-addressing probe chains and requires seq_cst CAS + post-claim re-scan
+//   hardening before doing so.
 template <typename Value, size_t Capacity = 2048>
 class FixedInFlightTable {
     static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of 2");

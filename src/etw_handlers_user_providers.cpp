@@ -259,10 +259,19 @@ void EtwSessionManager::handle_antimalware_event(PEVENT_RECORD p_event, EtwEvent
     emit_ndjson_only(rec);
 }
 
-// Microsoft-Windows-Kernel-Process ProcessStart (Event ID 1) payload:
-// - ProcessID:       win:UInt32        (offset 0, 4 bytes)
-// - ParentProcessID: win:UInt32        (offset 4, 4 bytes)
-// - ImageName:       win:UnicodeString (offset 8, null-terminated wchar_t)
+// Microsoft-Windows-Kernel-Process ProcessStart (Event ID 1) payload layouts
+// Verified via TdhGetManifestEventInformation against live manifest on Windows 11 Build 26300
+// (v0..v4 present; v5+ not defined):
+// - v0: ProcessID(4)@0, CreateTime(8)@4, ParentProcessID(4)@12, SessionID(4)@16,
+//       ImageName(UnicodeString)@20
+// - v1/v2: + Flags(4)@20 -> ImageName(UnicodeString)@24
+// - v3/v4: ProcessID(4)@0, ProcessSequenceNumber(8)@4, CreateTime(8)@12, ParentProcessID(4)@20,
+//          ParentProcessSequenceNumber(8)@24, SessionID(4)@32, Flags(4)@36,
+//          ProcessTokenElevationType(4)@40, ProcessTokenIsElevated(4)@44,
+//          MandatoryLabel(SID: Revision@48, SubAuthorityCount@49, 8 + 4*SubAuthorityCount B)@48,
+//          ImageName(UnicodeString)@(48 + 8 + 4 * SubAuthorityCount)
+// WARNING: Validated against Windows 10/11 (through Build 26300) manifests. Subject to Windows
+// kernel manifest shifts; layout drift is latched and reported via drain_hotpath_warnings().
 void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::PROCESS);
 
@@ -272,32 +281,80 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
         if (target_pid != 0) {
             rec.pid = target_pid;
 
-            // Hoist pure pointer-arithmetic UTF-16 scan/extraction so dwm.exe restarts are
-            // tracked immediately without Win32 calls even while attached or in monitor-all mode.
-            if (p_event->UserDataLength >= 12) {
-                const auto* raw_bytes = static_cast<const uint8_t*>(p_event->UserData) + 8;
-                const auto* p_ws = reinterpret_cast<const wchar_t*>(raw_bytes);
-                const size_t max_wchars = (p_event->UserDataLength - 8) / sizeof(wchar_t);
+            const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
+            const size_t data_len = p_event->UserDataLength;
+            const uint8_t ver = p_event->EventHeader.EventDescriptor.Version;
+
+            size_t image_name_offset = SIZE_MAX;
+            bool layout_drift = false;
+            if (ver == 0) {
+                if (data_len >= 20 + sizeof(wchar_t)) {
+                    image_name_offset = 20;
+                }
+            } else if (ver == 1 || ver == 2) {
+                if (data_len >= 24 + sizeof(wchar_t)) {
+                    image_name_offset = 24;
+                }
+            } else {
+                // v3/v4+ (MandatoryLabel SID starts at offset 48; minimum SID header is 8 bytes -> 56)
+                if (data_len >= 56) {
+                    const uint8_t revision = raw[48];
+                    const uint8_t sub_auth_count = raw[49];
+                    if (revision == 1 && sub_auth_count <= 15) {
+                        const size_t off = 48 + 8 + static_cast<size_t>(sub_auth_count) * 4;
+                        if (off + sizeof(wchar_t) <= data_len) {
+                            image_name_offset = off;
+                        } else {
+                            layout_drift = true;
+                        }
+                    } else {
+                        layout_drift = true;
+                    }
+                }
+            }
+
+            if (image_name_offset != SIZE_MAX) {
+                // Alignment-safe, zero-alloc UTF-16 scan (up to 4096 wchars) so long
+                // \Device\HarddiskVolumeX\... paths resolve dwm.exe and target auto-attach reliably.
+                const size_t max_wchars = (data_len - image_name_offset) / sizeof(wchar_t);
+                constexpr size_t kMaxScanWchars = 4096;
+                const size_t scan_limit = (max_wchars < kMaxScanWchars) ? max_wchars : kMaxScanWchars;
+
                 size_t wlen = 0;
+                size_t basename_start = 0;
                 bool null_terminated = false;
                 bool valid_chars = true;
-                // Direct pointer arithmetic (p_ws[wlen]) relies on x64 unaligned 2-byte read
-                // guarantees. If this project is ever ported to ARM64, this loop must be
-                // refactored to per-character std::memcpy reads (ARM64 faults on unaligned
-                // multi-byte loads).
-                while (wlen < max_wchars && wlen < MAX_PATH) {
-                    wchar_t wc = p_ws[wlen];
-                    if (wc == L'\0') { null_terminated = true; break; }
-                    if ((wc < 0x20 && wc != L'\t') || wc == 0x7F) { valid_chars = false; break; }
+                while (wlen < scan_limit) {
+                    wchar_t wc = 0;
+                    std::memcpy(&wc, raw + image_name_offset + wlen * sizeof(wchar_t), sizeof(wchar_t));
+                    if (wc == L'\0') {
+                        null_terminated = true;
+                        break;
+                    }
+                    if ((wc < 0x20 && wc != L'\t') || wc == 0x7F) {
+                        valid_chars = false;
+                        break;
+                    }
+                    if (wc == L'\\' || wc == L'/') {
+                        basename_start = wlen + 1;
+                    }
                     ++wlen;
                 }
-                if (null_terminated && valid_chars && wlen > 0) {
-                    std::wstring_view full_path_w(p_ws, wlen);
-                    const size_t slash = full_path_w.find_last_of(L"\\/");
-                    std::wstring_view exe_name_w = full_path_w;
-                    if (slash != std::wstring_view::npos) {
-                        exe_name_w.remove_prefix(slash + 1);
-                    }
+
+                const size_t basename_len = (null_terminated && valid_chars && wlen >= basename_start)
+                    ? (wlen - basename_start) : 0;
+
+                if (!null_terminated || !valid_chars || basename_len == 0) {
+                    layout_drift = true;
+                } else if (basename_len < MAX_PATH) {
+                    wchar_t exe_buf[MAX_PATH]{};
+                    std::memcpy(
+                        exe_buf,
+                        raw + image_name_offset + basename_start * sizeof(wchar_t),
+                        basename_len * sizeof(wchar_t)
+                    );
+                    exe_buf[basename_len] = L'\0';
+                    const std::wstring_view exe_name_w(exe_buf, basename_len);
 
                     // Zero-Win32 case-insensitive UTF-16 check for L"dwm.exe" (7 chars)
                     if (exe_name_w.size() == 7) {
@@ -333,6 +390,16 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
                             trigger_engine_.on_process_launched(target_pid, exe_name_utf8);
                         }
                     }
+                }
+                // Explicit overflow policy: if basename_len >= MAX_PATH, skip matching
+                // (never match a truncated filename against dwm.exe or target process name).
+            }
+
+            if (layout_drift) {
+                if (!process_start_layout_drift_latched_.exchange(true, std::memory_order_relaxed)) {
+                    process_start_layout_drift_version_.store(ver, std::memory_order_relaxed);
+                    process_start_layout_drift_len_.store(p_event->UserDataLength, std::memory_order_relaxed);
+                    process_start_layout_drift_pending_.store(true, std::memory_order_release);
                 }
             }
         }

@@ -220,6 +220,7 @@ private:
     std::atomic<uint64_t> minor_stutters_{0};
     std::atomic<uint64_t> minor_stall_us_{0};
     double net_stall_ms_{0.0};
+    double attributed_stall_ms_{0.0};
     double worst_stutter_ms_{0.0};
     std::string worst_stutter_hypothesis_;
     uint64_t judder_episodes_{0};

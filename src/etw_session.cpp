@@ -32,8 +32,37 @@ constexpr uint64_t ETW_KEYWORD_D3D12_DEFAULT            = 0x0000000000000C80ULL;
 constexpr uint64_t ETW_KEYWORD_KERNEL_MEMORY_DEFAULT    = 0x0000000000000280ULL; // WS_SWAP (0x80) | PHYSICAL_ALLOC (0x200)
 constexpr uint64_t ETW_KEYWORD_KERNEL_PROCESS_DEFAULT   = 0x0000000000000010ULL; // WINEVENT_KEYWORD_PROCESS (0x10)
 
-void EtwSessionManager::set_ndjson_writer(NdjsonWriter* writer) noexcept {
-    ndjson_writer_.store(writer, std::memory_order_release);
+namespace {
+// Load-bearing assumption: real-time ETW ProcessTrace() invokes EventRecordCallback
+// synchronously on the thread that called ProcessTrace(). Binding the active consumer's
+// (manager, watermark) pair in thread_local storage routes per-session watermark updates
+// in on_event_record() with zero std::thread::get_id() race or atomic indirection.
+thread_local const EtwSessionManager* tl_consumer_mgr = nullptr;
+thread_local std::atomic<uint64_t>* tl_consumer_watermark = nullptr;
+
+struct ConsumerWatermarkScope {
+    const EtwSessionManager* prev_mgr;
+    std::atomic<uint64_t>* prev_watermark;
+
+    ConsumerWatermarkScope(const EtwSessionManager* mgr, std::atomic<uint64_t>* watermark) noexcept
+        : prev_mgr(tl_consumer_mgr), prev_watermark(tl_consumer_watermark) {
+        tl_consumer_mgr = mgr;
+        tl_consumer_watermark = watermark;
+    }
+    ~ConsumerWatermarkScope() noexcept {
+        tl_consumer_mgr = prev_mgr;
+        tl_consumer_watermark = prev_watermark;
+    }
+    ConsumerWatermarkScope(const ConsumerWatermarkScope&) = delete;
+    ConsumerWatermarkScope& operator=(const ConsumerWatermarkScope&) = delete;
+};
+} // namespace
+
+void EtwSessionManager::set_ndjson_writer(NdjsonWriter* writer) {
+    NdjsonWriter* prev = ndjson_writer_.exchange(writer, std::memory_order_acq_rel);
+    if (prev && prev != writer) {
+        prev->set_meta_source(nullptr);
+    }
     if (writer) {
         writer->set_meta_source([this]() -> NdjsonMetaSnapshot {
             NdjsonMetaSnapshot snap;
@@ -83,6 +112,9 @@ EtwSessionManager::EtwSessionManager(
 
 EtwSessionManager::~EtwSessionManager() {
     stop();
+    try {
+        set_ndjson_writer(nullptr);
+    } catch (...) {}
 }
 
 SessionStartResult EtwSessionManager::start() {
@@ -94,13 +126,19 @@ SessionStartResult EtwSessionManager::start() {
         std::cerr << "[ETW] Warning: Windows build is older than 19041 or unrecognized. Kernel MOF parsing may be degraded.\n";
     }
 
+    user_last_processed_qpc_.store(0, std::memory_order_release);
+    kernel_last_processed_qpc_.store(0, std::memory_order_release);
+    test_last_processed_qpc_.store(0, std::memory_order_release);
+
     FILETIME ft{};
     GetSystemTimePreciseAsFileTime(&ft);
     ULARGE_INTEGER uli{};
     uli.LowPart = ft.dwLowDateTime;
     uli.HighPart = ft.dwHighDateTime;
-    sync_time_utc_.store(uli.QuadPart, std::memory_order_relaxed);
-    sync_time_qpc_.store(get_current_qpc(), std::memory_order_relaxed);
+    update_sync_time(uli.QuadPart, get_current_qpc());
+    if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
+        w->notify_resync();
+    }
     cached_dwm_pid_.store(resolve_process_name_to_pid("dwm.exe"), std::memory_order_relaxed);
 
     const size_t prop_size = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
@@ -109,11 +147,12 @@ SessionStartResult EtwSessionManager::start() {
     ProviderStatus local_status{};
     const std::wstring user_session_name = get_user_session_name();
 
-    // 1. Configure User-Mode Trace Session (DXGI, Audio, DxgKrnl, DWM-Core, Power, Antimalware)
+    // 1. Configure User-Mode Trace Session (DXGI, Audio, DxgKrnl, DWM-Core, Power, Antimalware, D3D12, Kernel-Memory, Kernel-Process)
     const bool user_requested = config_.enable_dxgi || config_.enable_audio || 
                                 config_.enable_dxgkrnl || config_.enable_dwm_core ||
                                 config_.enable_processor_power || config_.enable_antimalware ||
-                                config_.enable_d3d12 || config_.enable_kernel_memory;
+                                config_.enable_d3d12 || config_.enable_kernel_memory ||
+                                config_.enable_kernel_process_events;
     if (user_requested) {
         std::vector<uint8_t> user_props_buf(prop_size, 0);
         auto p_user_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(user_props_buf.data());
@@ -279,7 +318,7 @@ SessionStartResult EtwSessionManager::start() {
             flags |= (EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_IO_INIT);
         }
         if (config_.enable_kernel_cswitch) {
-            flags |= EVENT_TRACE_FLAG_CSWITCH;
+            flags |= (EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_THREAD);
         }
         if (config_.enable_kernel_profile) {
             flags |= EVENT_TRACE_FLAG_PROFILE;
@@ -456,7 +495,7 @@ void EtwSessionManager::drain_hotpath_warnings() {
         const uint16_t len = dxgi_short_payload_len_.load(std::memory_order_relaxed);
         std::cerr << "[ETW] Warning: DXGI event " << ev_id
                   << " UserDataLength=" << len
-                  << " (< 16). Using sentinel for sync_interval/present_flags.\n";
+                  << " (< 12/16). Using sentinel for sync_interval/present_flags.\n";
     }
     if (dxgkrnl_offset_drift_pending_.exchange(false, std::memory_order_acq_rel)) {
         const uint32_t vidpn = dxgkrnl_offset_drift_vidpn_.load(std::memory_order_relaxed);
@@ -465,6 +504,13 @@ void EtwSessionManager::drain_hotpath_warnings() {
     }
     if (filetime_fallback_pending_.exchange(false, std::memory_order_acq_rel)) {
         std::cerr << "[ETW] Warning: EventHeader.TimeStamp arrived in FILETIME domain despite RAW_TIMESTAMP; normalizing to QPC at ingestion.\n";
+    }
+    if (process_start_layout_drift_pending_.exchange(false, std::memory_order_acq_rel)) {
+        const uint8_t ver = process_start_layout_drift_version_.load(std::memory_order_relaxed);
+        const uint16_t len = process_start_layout_drift_len_.load(std::memory_order_relaxed);
+        std::cerr << "[ETW] Warning: Kernel-Process ProcessStart (Event 1, v"
+                  << static_cast<uint32_t>(ver) << ", UserDataLength=" << len
+                  << ") ImageName failed layout sanity checks. Suspected Windows manifest drift.\n";
     }
 }
 
@@ -566,11 +612,7 @@ void EtwSessionManager::active_flush_worker_loop() {
             const uint64_t new_utc = uli.QuadPart;
             const uint64_t new_qpc = get_current_qpc();
 
-            const uint64_t s = sync_time_seq_.load(std::memory_order_relaxed);
-            sync_time_seq_.store(s + 1, std::memory_order_release); // odd = write in progress
-            sync_time_utc_.store(new_utc, std::memory_order_relaxed);
-            sync_time_qpc_.store(new_qpc, std::memory_order_relaxed);
-            sync_time_seq_.store(s + 2, std::memory_order_release); // even = published
+            update_sync_time(new_utc, new_qpc);
             last_resync_qpc = current_qpc;
             if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
                 w->notify_resync();
@@ -613,6 +655,7 @@ void EtwSessionManager::user_trace_consumer_loop() {
         return;
     }
 
+    ConsumerWatermarkScope watermark_scope(this, &user_last_processed_qpc_);
     ULONG status = ProcessTrace(&h, 1, nullptr, nullptr);
     if (status != ERROR_SUCCESS && running_.load(std::memory_order_relaxed)) {
         std::cerr << "[ETW] Error: ProcessTrace for User Session failed with code " << status << "\n";
@@ -647,6 +690,7 @@ void EtwSessionManager::kernel_trace_consumer_loop() {
         return;
     }
 
+    ConsumerWatermarkScope watermark_scope(this, &kernel_last_processed_qpc_);
     ULONG status = ProcessTrace(&h, 1, nullptr, nullptr);
     if (status != ERROR_SUCCESS && running_.load(std::memory_order_relaxed)) {
         std::cerr << "[ETW] Error: ProcessTrace for Kernel Session failed with code " << status << "\n";
@@ -741,7 +785,10 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
         const bool is_disk      = IsEqualGUID(prov_guid, DISK_IO_GUID) || IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID);
         const bool is_pagefault = IsEqualGUID(prov_guid, PAGE_FAULT_GUID) || IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID);
 
-        if (is_perfinfo && (opcode == KERNEL_OPCODE_DPC_CLASSIC || event_id == KERNEL_OPCODE_DPC_CLASSIC || 
+        if (IsEqualGUID(prov_guid, THREAD_GUID) &&
+            opcode >= KERNEL_OPCODE_THREAD_START && opcode <= KERNEL_OPCODE_THREAD_DCEND) {
+            mgr->handle_nt_thread_event(p_event, ctx);
+        } else if (is_perfinfo && (opcode == KERNEL_OPCODE_DPC_CLASSIC || event_id == KERNEL_OPCODE_DPC_CLASSIC || 
                             opcode == KERNEL_OPCODE_DPC || event_id == KERNEL_OPCODE_DPC || 
                             opcode == KERNEL_OPCODE_TIMER || event_id == KERNEL_OPCODE_TIMER || 
                             (p_event->EventHeader.EventDescriptor.Task == 1 && opcode == 2) ||
@@ -760,11 +807,15 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
         // Do NOT emit UNKNOWN into NDJSON (high-frequency kernel noise)
     }
 
-    // Monotonically advance highest processed QPC timestamp for deterministic post-trigger draining
-    // Published at the very end of on_event_record to guarantee all delivered events with timestamp <= to_qpc are published
-    uint64_t cur_qpc = mgr->last_processed_qpc_.load(std::memory_order_relaxed);
+    // Monotonically advance per-consumer processed QPC watermark for deterministic post-trigger draining.
+    // Published at the very end of on_event_record to guarantee all delivered events with timestamp <= to_qpc are published.
+    std::atomic<uint64_t>& watermark =
+        (tl_consumer_mgr == mgr && tl_consumer_watermark != nullptr)
+            ? *tl_consumer_watermark
+            : mgr->test_last_processed_qpc_;
+    uint64_t cur_qpc = watermark.load(std::memory_order_relaxed);
     while (timestamp > cur_qpc &&
-           !mgr->last_processed_qpc_.compare_exchange_weak(
+           !watermark.compare_exchange_weak(
                cur_qpc, timestamp, std::memory_order_release, std::memory_order_relaxed)) {}
 }
 

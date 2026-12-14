@@ -917,6 +917,96 @@ static void test_cswitch_initiation_attribution_names_preemptor() {
     std::cout << "  -> test_cswitch_initiation_attribution_names_preemptor PASSED.\n";
 }
 
+static void test_cswitch_resumption_unresolved_preemptor_does_not_blame_victim() {
+    std::cout << "[TEST] Verifying CSwitch resumption with secondary_pid == 0 does not blame victim (C2-7)...\n";
+    stuttometer::DiagnosticReport rep{};
+    rep.target_process = "GameVictim.exe";
+    rep.trigger.target_pid = 4242;
+
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "context_switch_interference";
+    diag.confidence = 0.75;
+    stuttometer::EvidenceItem ev{};
+    ev.event_type = "CSWITCH";
+    ev.pid = 4242;
+    ev.secondary_pid = 0;
+    ev.is_initiation = false;
+    diag.evidence.push_back(ev);
+    rep.diagnoses.push_back(diag);
+
+    const auto attr = stuttometer::compute_attribution(rep, 0);
+    STUTTO_ASSERT(attr.tag == stuttometer::AttributionTag::EXTERNAL_CONTENTION);
+    STUTTO_ASSERT(attr.pid == 0);
+    STUTTO_ASSERT(attr.process == "Unknown (preempting thread PID unresolved)");
+    std::cout << "  -> CSwitch resumption unresolved preemptor (C2-7) PASSED.\n";
+}
+
+static void test_classify_severity_non_finite_guards() {
+    std::cout << "[TEST] Verifying classify_severity non-finite guards (C2-12)...\n";
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -std::numeric_limits<double>::infinity();
+
+    // 1. Non-finite vblank_interval_ms falls back cleanly to 60 Hz reference
+    {
+        stuttometer::TriggerInfo t{};
+        t.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        t.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+        t.duration_ms = 60.0;
+        t.baseline_avg_ms = 16.67;
+        t.spike_ratio = 3.6;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, qnan) == stuttometer::MetricSeverity::DANGER);
+        STUTTO_ASSERT(stuttometer::classify_severity(t, pinf) == stuttometer::MetricSeverity::DANGER);
+        STUTTO_ASSERT(stuttometer::classify_severity(t, ninf) == stuttometer::MetricSeverity::DANGER);
+    }
+
+    // 2. Judder: non-finite baseline_avg_ms -> NORMAL; non-finite duration_ms with swing >= 2x vblank & alt < 10 -> WARNING (not DANGER)
+    {
+        stuttometer::TriggerInfo t{};
+        t.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        t.reason = stuttometer::TriggerReason::CADENCE_JUDDER;
+        t.judder_alternations = 6;
+        t.judder_max_swing_q100 = 250; // 2.5x baseline -> >= 2.0 * vblank_ref so line 229 duration_persistent is reached
+        t.baseline_avg_ms = qnan;
+        t.duration_ms = 100.0;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, 16.666) == stuttometer::MetricSeverity::NORMAL);
+
+        t.baseline_avg_ms = 16.666;
+        t.duration_ms = qnan;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, 16.666) == stuttometer::MetricSeverity::WARNING);
+    }
+
+    // 3. Baseline-bearing non-judder: non-finite duration_ms -> NORMAL; non-finite spike_ratio -> fallback
+    {
+        stuttometer::TriggerInfo t{};
+        t.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        t.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+        t.baseline_avg_ms = 16.666;
+        t.duration_ms = qnan;
+        t.spike_ratio = 4.0;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, 16.666) == stuttometer::MetricSeverity::NORMAL);
+
+        t.duration_ms = pinf;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, 16.666) == stuttometer::MetricSeverity::NORMAL);
+
+        t.duration_ms = 60.0;
+        t.spike_ratio = qnan;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, 16.666) == stuttometer::MetricSeverity::DANGER);
+    }
+
+    // 4. Fallback (no baseline): non-finite duration_ms -> NORMAL
+    {
+        stuttometer::TriggerInfo t{};
+        t.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        t.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+        t.baseline_avg_ms = 0.0;
+        t.duration_ms = qnan;
+        STUTTO_ASSERT(stuttometer::classify_severity(t, 16.666) == stuttometer::MetricSeverity::NORMAL);
+    }
+
+    std::cout << "  -> classify_severity non-finite guards (C2-12) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Attribution Unit Tests ===\n";
     try {
@@ -928,6 +1018,8 @@ int main() {
         test_classify_severity();
         test_vram_attribution_flag_filtering();
         test_cswitch_initiation_attribution_names_preemptor();
+        test_cswitch_resumption_unresolved_preemptor_does_not_blame_victim();
+        test_classify_severity_non_finite_guards();
         std::cout << ">>> All Attribution tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

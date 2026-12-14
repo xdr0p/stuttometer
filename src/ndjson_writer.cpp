@@ -11,6 +11,7 @@
 #include <string>
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 namespace stuttometer {
 
@@ -23,11 +24,16 @@ NdjsonWriter::NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::pat
     , max_bytes_(max_bytes)
     , max_files_(std::max<size_t>(1, max_files))
 {
-    ring_ = std::make_unique<Cell[]>(ring_capacity_);
-    for (size_t i = 0; i < ring_capacity_; ++i) {
-        ring_[i].sequence.store(i, std::memory_order_relaxed);
+    try {
+        ring_ = std::make_unique<Cell[]>(ring_capacity_);
+        for (size_t i = 0; i < ring_capacity_; ++i) {
+            ring_[i].sequence.store(i, std::memory_order_relaxed);
+        }
+        worker_thread_ = std::thread(&NdjsonWriter::worker_loop, this);
+    } catch (...) {
+        file_ = nullptr;
+        throw;
     }
-    worker_thread_ = std::thread(&NdjsonWriter::worker_loop, this);
 }
 
 std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
@@ -46,8 +52,12 @@ std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
     std::FILE* f = std::fopen(base_path.string().c_str(), "wb");
 #endif
     if (!f) return nullptr;
-    (void)std::setvbuf(f, nullptr, _IOFBF, 256 * 1024);
-    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(f, true, base_path, max_bytes_per_file, max_files, ring_capacity));
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_guard(f, &std::fclose);
+    (void)std::setvbuf(file_guard.get(), nullptr, _IOFBF, 256 * 1024);
+    auto writer = std::unique_ptr<NdjsonWriter>(
+        new NdjsonWriter(file_guard.get(), true, base_path, max_bytes_per_file, max_files, ring_capacity));
+    file_guard.release();
+    return writer;
 }
 
 std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_stream(std::FILE* stream, size_t ring_capacity) {
@@ -62,8 +72,12 @@ NdjsonWriter::~NdjsonWriter() {
 void NdjsonWriter::stop() noexcept {
     bool expected_stopped = false;
     if (stopped_.compare_exchange_strong(expected_stopped, true, std::memory_order_release)) {
-        running_.store(false, std::memory_order_release);
-        resume_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(pause_mutex_);
+            running_.store(false, std::memory_order_release);
+            resume_cv_.notify_all();
+            pause_cv_.notify_all();
+        }
         if (worker_thread_.joinable()) {
             worker_thread_.join();
         }
@@ -89,8 +103,9 @@ void NdjsonWriter::set_meta_source(std::function<NdjsonMetaSnapshot()> source) {
         has_source = static_cast<bool>(meta_source_);
     }
     if (has_source) {
+        std::lock_guard<std::mutex> pause_lock(pause_mutex_);
         meta_resync_pending_.store(true, std::memory_order_release);
-        resume_cv_.notify_one();
+        resume_cv_.notify_all();
     }
 }
 
@@ -113,7 +128,9 @@ bool NdjsonWriter::write_checked(const char* data, size_t len) noexcept {
 }
 
 void NdjsonWriter::notify_resync() noexcept {
+    std::lock_guard<std::mutex> lock(pause_mutex_);
     meta_resync_pending_.store(true, std::memory_order_release);
+    resume_cv_.notify_all();
 }
 
 void NdjsonWriter::emit_meta_line() {
@@ -142,13 +159,17 @@ void NdjsonWriter::emit_meta_line() {
 }
 
 void NdjsonWriter::pause_worker_for_test() noexcept {
+    std::unique_lock<std::mutex> lock(pause_mutex_);
     test_paused_.store(true, std::memory_order_release);
     resume_cv_.notify_all();
-    std::unique_lock<std::mutex> lock(pause_mutex_);
-    pause_cv_.wait(lock, [this]() { return worker_is_paused_.load(std::memory_order_acquire); });
+    pause_cv_.wait(lock, [this]() {
+        return worker_is_paused_.load(std::memory_order_acquire) ||
+               !running_.load(std::memory_order_acquire);
+    });
 }
 
 void NdjsonWriter::resume_worker_for_test() noexcept {
+    std::lock_guard<std::mutex> lock(pause_mutex_);
     test_paused_.store(false, std::memory_order_release);
     resume_cv_.notify_all();
 }
@@ -205,6 +226,7 @@ void NdjsonWriter::rotate_files() {
     };
 
     try {
+        bool base_rename_failed = false;
         std::error_code ec;
         if (max_files_ == 1) {
             // Truncate active file - will be reopened below
@@ -222,9 +244,46 @@ void NdjsonWriter::rotate_files() {
             }
 
             // Rename base -> base.1
-            if (std::filesystem::exists(base_path_, ec)) {
+            ec.clear();
+            if (std::filesystem::exists(base_path_, ec) && !ec) {
                 std::filesystem::rename(base_path_, make_rotated_path(1), ec);
+                if (ec) {
+                    base_rename_failed = true;
+                    record_io_error("rename");
+                }
             }
+        }
+
+        if (base_rename_failed) {
+            std::error_code sz_ec;
+            const auto actual_size = std::filesystem::file_size(base_path_, sz_ec);
+            const uint64_t size_cap = (max_bytes_ <= (std::numeric_limits<uint64_t>::max)() / 2)
+                ? static_cast<uint64_t>(max_bytes_) * 2ULL
+                : (std::numeric_limits<uint64_t>::max)();
+            if (!sz_ec && actual_size < size_cap) {
+#if defined(_WIN32)
+                file_ = _wfopen(base_path_.c_str(), L"ab");
+#else
+                file_ = std::fopen(base_path_.string().c_str(), "ab");
+#endif
+                if (!file_) {
+                    io_errors_.fetch_add(1, std::memory_order_relaxed);
+                    if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                        std::cerr << "[NDJSON] Error: Failed to reopen file in append mode after rotation failure: "
+                                  << format_base_path_utf8() << "\n";
+                    }
+                } else {
+                    (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
+                }
+                current_file_bytes_ = 0;
+            } else {
+                if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                    std::cerr << "[NDJSON] Error: Rotation rename persistently failed for " << format_base_path_utf8()
+                              << "; leaving file closed to prevent unbounded growth.\n";
+                }
+                current_file_bytes_ = 0;
+            }
+            return;
         }
 
         // Reopen base_path_
@@ -234,6 +293,7 @@ void NdjsonWriter::rotate_files() {
         file_ = std::fopen(base_path_.string().c_str(), "wb");
 #endif
         if (!file_) {
+            io_errors_.fetch_add(1, std::memory_order_relaxed);
             if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
                 std::cerr << "[NDJSON] Error: Failed to reopen file after rotation: " << format_base_path_utf8() << "\n";
             }
@@ -257,7 +317,9 @@ void NdjsonWriter::rotate_files() {
 #else
             file_ = std::fopen(base_path_.string().c_str(), "wb");
 #endif
-            if (file_) {
+            if (!file_) {
+                io_errors_.fetch_add(1, std::memory_order_relaxed);
+            } else {
                 (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
                 current_file_bytes_ = 0;
                 try {
@@ -270,14 +332,17 @@ void NdjsonWriter::rotate_files() {
 
 void NdjsonWriter::worker_loop() {
     size_t idle_spins = 0;
-    while (running_.load(std::memory_order_relaxed) || enqueue_pos_.load(std::memory_order_relaxed) != dequeue_pos_.load(std::memory_order_relaxed)) {
+    while (running_.load(std::memory_order_acquire) ||
+           enqueue_pos_.load(std::memory_order_relaxed) != dequeue_pos_.load(std::memory_order_relaxed) ||
+           meta_resync_pending_.load(std::memory_order_acquire)) {
         if (test_paused_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lock(pause_mutex_);
             worker_is_paused_.store(true, std::memory_order_release);
             pause_cv_.notify_all();
 
             resume_cv_.wait(lock, [this]() {
-                return !test_paused_.load(std::memory_order_acquire) || !running_.load(std::memory_order_relaxed);
+                return !test_paused_.load(std::memory_order_acquire) ||
+                       !running_.load(std::memory_order_acquire);
             });
             worker_is_paused_.store(false, std::memory_order_release);
         }
@@ -336,7 +401,9 @@ void NdjsonWriter::worker_loop() {
                 }
             }
         } else if (dif < 0) {
-            if (!running_.load(std::memory_order_relaxed) && enqueue_pos_.load(std::memory_order_relaxed) == dequeue_pos_.load(std::memory_order_relaxed)) {
+            if (!running_.load(std::memory_order_acquire) &&
+                enqueue_pos_.load(std::memory_order_relaxed) == dequeue_pos_.load(std::memory_order_relaxed) &&
+                !meta_resync_pending_.load(std::memory_order_acquire)) {
                 break;
             }
             if (idle_spins < 64) {
@@ -348,7 +415,9 @@ void NdjsonWriter::worker_loop() {
             } else {
                 std::unique_lock<std::mutex> lock(pause_mutex_);
                 resume_cv_.wait_for(lock, std::chrono::milliseconds(2), [this]() {
-                    return test_paused_.load(std::memory_order_acquire) || !running_.load(std::memory_order_relaxed);
+                    return test_paused_.load(std::memory_order_acquire) ||
+                           !running_.load(std::memory_order_acquire) ||
+                           meta_resync_pending_.load(std::memory_order_acquire);
                 });
             }
         }

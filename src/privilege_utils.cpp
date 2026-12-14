@@ -204,28 +204,42 @@ void DriverSymbolResolver::refresh(bool force) const {
     last_refresh_qpc_.store(now_qpc, std::memory_order_relaxed);
 }
 
+std::string DriverSymbolResolver::resolve_driver_name_in_table(
+    uint64_t routine_address,
+    const std::vector<DriverEntry>& descending_drivers)
+{
+    if (routine_address == 0 || descending_drivers.empty()) {
+        return {};
+    }
+    auto it = std::lower_bound(
+        descending_drivers.begin(), descending_drivers.end(), routine_address,
+        [](const DriverEntry& entry, uint64_t addr) {
+            return entry.base_address > addr;
+        }
+    );
+    if (it != descending_drivers.end()) {
+        const size_t index = std::distance(descending_drivers.begin(), it);
+        constexpr uint64_t MAX_DRIVER_SPAN = privilege_tuning::MAX_DRIVER_SPAN_BYTES; // 128 MB max driver text span
+        const uint64_t span_cap = (it->base_address <= UINT64_MAX - MAX_DRIVER_SPAN)
+            ? (it->base_address + MAX_DRIVER_SPAN)
+            : UINT64_MAX;
+        const uint64_t upper_bound = (index > 0)
+            ? std::min(descending_drivers[index - 1].base_address, span_cap)
+            : span_cap;
+        if (routine_address >= it->base_address && routine_address < upper_bound) {
+            return it->name;
+        }
+    }
+    return {};
+}
+
 std::string DriverSymbolResolver::resolve_driver_name(uint64_t routine_address) const {
     if (routine_address == 0) {
         return "unknown_module";
     }
 
     auto lookup_in_current = [routine_address](const std::vector<DriverEntry>& drivers) -> std::string {
-        if (drivers.empty()) return {};
-        auto it = std::lower_bound(
-            drivers.begin(), drivers.end(), routine_address,
-            [](const DriverEntry& entry, uint64_t addr) {
-                return entry.base_address > addr;
-            }
-        );
-        if (it != drivers.end()) {
-            const size_t index = std::distance(drivers.begin(), it);
-            constexpr uint64_t MAX_DRIVER_SPAN = privilege_tuning::MAX_DRIVER_SPAN_BYTES; // 128 MB max driver text span
-            const uint64_t upper_bound = (index > 0) ? drivers[index - 1].base_address : (it->base_address + MAX_DRIVER_SPAN);
-            if (routine_address >= it->base_address && routine_address < upper_bound) {
-                return it->name;
-            }
-        }
-        return {};
+        return resolve_driver_name_in_table(routine_address, drivers);
     };
 
     auto current_drivers = drivers_.load(std::memory_order_acquire);
@@ -263,6 +277,26 @@ std::string DriverSymbolResolver::resolve_driver_name(uint64_t routine_address) 
     return "unknown_kernel_address";
 }
 
+static bool query_process_image_path_w(HANDLE h_proc, std::wstring& out_path) {
+    if (!h_proc) return false;
+    DWORD cap = MAX_PATH;
+    constexpr DWORD MAX_WIN32_PATH_CAP = 32768;
+    std::wstring buf(cap, L'\0');
+    while (true) {
+        DWORD size = cap;
+        if (QueryFullProcessImageNameW(h_proc, 0, buf.data(), &size)) {
+            buf.resize(size);
+            out_path = std::move(buf);
+            return true;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || cap >= MAX_WIN32_PATH_CAP) {
+            return false;
+        }
+        cap = (cap <= MAX_WIN32_PATH_CAP / 2) ? (cap * 2) : MAX_WIN32_PATH_CAP;
+        buf.resize(cap);
+    }
+}
+
 struct CachedProcessName {
     std::string name;
     std::chrono::steady_clock::time_point cached_at;
@@ -290,10 +324,8 @@ std::string get_process_name_by_pid(uint32_t pid) {
     std::string name = "PID_" + std::to_string(pid);
     HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h_proc) {
-        wchar_t full_path[MAX_PATH];
-        DWORD size = MAX_PATH;
-        if (QueryFullProcessImageNameW(h_proc, 0, full_path, &size)) {
-            std::wstring full_str(full_path);
+        std::wstring full_str;
+        if (query_process_image_path_w(h_proc, full_str)) {
             const size_t slash_pos = full_str.find_last_of(L"\\/");
             std::wstring exe_wstr = (slash_pos != std::wstring::npos) ? full_str.substr(slash_pos + 1) : full_str;
             name = utf16_to_utf8(exe_wstr);
@@ -350,8 +382,16 @@ struct SnapshotGuard {
     ~SnapshotGuard() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
 };
 
+enum class ResolveMatchTier : uint8_t {
+    NONE = 0,
+    EXACT = 1,
+    PREFIX = 2,
+    SUBSTRING = 3
+};
+
 struct ProcessResolveCacheEntry {
     uint32_t pid{0};
+    ResolveMatchTier tier{ResolveMatchTier::NONE};
     std::chrono::steady_clock::time_point cached_at;
 };
 
@@ -367,6 +407,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
 
     const auto now = std::chrono::steady_clock::now();
     const std::wstring target_wname = utf8_to_utf16(clean_name);
+    const bool has_exe_ext = (clean_name.length() >= 4 && _stricmp(clean_name.c_str() + clean_name.length() - 4, ".exe") == 0);
 
     std::string cache_key = clean_name;
     std::transform(cache_key.begin(), cache_key.end(), cache_key.begin(), [](unsigned char c) {
@@ -382,13 +423,28 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                 if (h_proc) {
                     DWORD exit_code = 0;
                     if (GetExitCodeProcess(h_proc, &exit_code) && exit_code == STILL_ACTIVE) {
-                        wchar_t full_path[MAX_PATH];
-                        DWORD size = MAX_PATH;
-                        if (QueryFullProcessImageNameW(h_proc, 0, full_path, &size)) {
-                            std::wstring path_str(full_path);
+                        std::wstring path_str;
+                        if (query_process_image_path_w(h_proc, path_str)) {
                             size_t slash = path_str.find_last_of(L"\\/");
                             std::wstring exe_name = (slash != std::wstring::npos) ? path_str.substr(slash + 1) : path_str;
-                            if (matches_process_name(utf16_to_utf8(exe_name), clean_name)) {
+                            bool tier_matched = false;
+                            switch (it->second.tier) {
+                                case ResolveMatchTier::EXACT:
+                                    tier_matched = matches_process_name(utf16_to_utf8(exe_name), clean_name);
+                                    break;
+                                case ResolveMatchTier::PREFIX:
+                                    tier_matched = !has_exe_ext && !target_wname.empty() &&
+                                        _wcsnicmp(exe_name.c_str(), target_wname.c_str(), target_wname.length()) == 0;
+                                    break;
+                                case ResolveMatchTier::SUBSTRING:
+                                    tier_matched = !target_wname.empty() &&
+                                        contains_case_insensitive_w(exe_name, target_wname);
+                                    break;
+                                case ResolveMatchTier::NONE:
+                                default:
+                                    break;
+                            }
+                            if (tier_matched) {
                                 it->second.cached_at = now;
                                 CloseHandle(h_proc);
                                 return it->second.pid;
@@ -426,6 +482,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
     std::vector<ProcessCandidate> candidates;
 
     uint32_t resolved_pid = 0;
+    ResolveMatchTier resolved_tier = ResolveMatchTier::NONE;
 
     // Pass 1: Iterate snapshot and test exact/normalized match immediately
     do {
@@ -433,13 +490,12 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
 
         if (matches_process_name(utf16_to_utf8(pe.szExeFile), clean_name)) {
             resolved_pid = pe.th32ProcessID;
+            resolved_tier = ResolveMatchTier::EXACT;
             break;
         }
 
         candidates.push_back({ pe.th32ProcessID, pe.szExeFile });
     } while (Process32NextW(raw_snapshot, &pe));
-
-    const bool has_exe_ext = (clean_name.length() >= 4 && _stricmp(clean_name.c_str() + clean_name.length() - 4, ".exe") == 0);
 
     if (resolved_pid == 0 && !has_exe_ext) {
         // Pass 2: Prefix match ranking fallback on in-memory candidates (only when .exe was not explicitly specified)
@@ -457,6 +513,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                 return a.pid < b.pid; // Deterministic total ordering: lowest PID
             });
             resolved_pid = prefix_matches.front().pid;
+            resolved_tier = ResolveMatchTier::PREFIX;
         }
     }
 
@@ -476,6 +533,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                 return a.pid < b.pid;
             });
             resolved_pid = substr_matches.front().pid;
+            resolved_tier = ResolveMatchTier::SUBSTRING;
         }
     }
 
@@ -503,7 +561,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                 }
             }
         }
-        s_resolve_cache[cache_key] = { resolved_pid, now };
+        s_resolve_cache[cache_key] = { resolved_pid, resolved_tier, now };
     }
 
     return resolved_pid;

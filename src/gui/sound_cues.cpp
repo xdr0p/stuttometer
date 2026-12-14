@@ -113,4 +113,8 @@ void play_capture_sound(bool starting) {
     }
 }
 
+void stop_capture_sound() noexcept {
+    PlaySoundW(nullptr, nullptr, 0);
+}
+
 } // namespace stuttometer::gui

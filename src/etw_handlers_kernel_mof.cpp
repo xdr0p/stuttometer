@@ -115,6 +115,34 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
     }
 }
 
+void EtwSessionManager::handle_nt_thread_event(PEVENT_RECORD p_event, const EventContext& ctx) noexcept {
+    // NT Kernel Logger Thread_V2_TypeGroup1 / Thread_TypeGroup1 (opcodes 1..4):
+    //   @0 ProcessId (uint32_t)
+    //   @4 TThreadId (uint32_t)
+    // Unfiltered tid->pid map maintenance only; intentionally skips emit_event and emit_ndjson_only.
+    if (p_event->UserDataLength < 8 || !p_event->UserData) {
+        return;
+    }
+    const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
+    uint32_t pid = 0;
+    uint32_t tid = 0;
+    std::memcpy(&pid, raw + 0, sizeof(uint32_t));
+    std::memcpy(&tid, raw + 4, sizeof(uint32_t));
+
+    if (ctx.opcode == KERNEL_OPCODE_THREAD_START || ctx.opcode == KERNEL_OPCODE_THREAD_DCSTART) {
+        if (tid != 0 && pid != 0 && pid != 0xFFFFFFFFU) {
+            tid_to_pid_.insert(tid, { ctx.timestamp, pid });
+        }
+    } else if (ctx.opcode == KERNEL_OPCODE_THREAD_END) {
+        if (tid != 0) {
+            TidPidEntry discarded_tp{};
+            tid_to_pid_.find_and_erase(tid, discarded_tp);
+            ThreadSwitchOut discarded_so{};
+            in_flight_threads_.find_and_erase(tid, discarded_so);
+        }
+    }
+}
+
 void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::CSWITCH);
 
@@ -129,20 +157,32 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
         std::memcpy(&old_state, raw + 14, sizeof(uint8_t));
 
         uint32_t old_pid = 0;
-        TidPidEntry entry{};
-        if (tid_to_pid_.lookup(old_tid, entry)) {
-            old_pid = entry.pid;
+        TidPidEntry old_entry{};
+        if (tid_to_pid_.lookup(old_tid, old_entry)) {
+            old_pid = old_entry.pid;
+        }
+
+        uint32_t new_pid = 0;
+        TidPidEntry new_entry{};
+        const bool found_in_table = tid_to_pid_.lookup(new_tid, new_entry);
+        if (found_in_table) {
+            new_pid = new_entry.pid;
+        } else if (ctx.pid != 0 && ctx.pid != 0xFFFFFFFFU) {
+            new_pid = ctx.pid;
+        }
+
+        // Populate tid_to_pid_ on header-fallback learning before target-PID filtering
+        if (!found_in_table && new_pid != 0) {
+            tid_to_pid_.insert(new_tid, { ctx.timestamp, new_pid });
         }
 
         // Target PID short-circuit: drop unrelated context switches during CSwitch storms.
         // Trade-off: Correlator's core_cswitch_preempt_us only counts target-involved switches
         // when target_pid_ is non-zero.
         const uint32_t target_pid = target_pid_.load(std::memory_order_relaxed);
-        if (target_pid != 0 && ctx.pid != target_pid && old_pid != target_pid) {
+        if (target_pid != 0 && new_pid != target_pid && old_pid != target_pid) {
             return;
         }
-
-        tid_to_pid_.insert(new_tid, { ctx.timestamp, ctx.pid });
 
         if (old_tid != 0) {
             in_flight_threads_.insert(old_tid, { ctx.timestamp, old_pid, old_state });
@@ -150,7 +190,7 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
 
         ThreadSwitchOut so{};
         if (in_flight_threads_.find_and_erase(new_tid, so)) {
-            if (so.pid == 0 || so.pid == ctx.pid) {
+            if (so.pid == 0 || so.pid == new_pid) {
                 if (ctx.timestamp >= so.qpc) {
                     const uint64_t dur_us = static_cast<uint64_t>(qpc_delta_to_us(ctx.timestamp - so.qpc, qpc_freq_));
                     // CSwitch intentionally saturates at 10s. A >10s CSwitch is a catastrophic stall.
@@ -168,6 +208,7 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
             rec.flags |= EventFlags::CSWITCH_OUT_VOLUNTARY;
         }
 
+        rec.pid = new_pid;
         rec.tid = new_tid;
         rec.payload.cswitch.prev_tid = old_tid;
         rec.payload.cswitch.prev_pid = old_pid;
@@ -256,48 +297,52 @@ void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRec
             rec.payload.file_key = file_object;
             rec.auxiliary_data = byte_count;
 
-            const uint64_t initial_time_ft = static_cast<uint64_t>(initial_time);
-            const bool ctx_is_ft = (ctx.timestamp >= MIN_VALID_FILETIME);
-            const bool init_is_ft = (initial_time_ft >= MIN_VALID_FILETIME);
-
-            if (ctx_is_ft && init_is_ft) {
-                // Domain 1: Both timestamps are in FILETIME (100ns units since 1601 UTC).
-                // Standard MOF PageFault_HardFault schema where InitialTime is wmi:DateTime.
-                if (ctx.timestamp >= initial_time_ft) {
-                    const uint64_t dur_100ns = ctx.timestamp - initial_time_ft;
-                    const uint64_t dur_us = dur_100ns / 10;
-                    rec.duration_us = static_cast<uint32_t>(std::min(dur_us, KERNEL_SINGLE_EVENT_CAP_US));
-                } else {
-                    rec.duration_us = 0;
-                }
-            } else if (ctx_is_ft && !init_is_ft) {
-                // Domain 2: Header timestamp is FILETIME, but InitialTime is in QPC ticks
-                // (analogous to DPC/ISR MOF payload behavior on certain kernel builds).
-                // Translate ctx.timestamp into QPC domain via the periodic sync pair.
-                uint64_t sync_utc = 0, sync_qpc = 0;
-                read_sync_time(sync_utc, sync_qpc);
-                const uint64_t event_qpc = filetime_to_qpc(ctx.timestamp, sync_utc, sync_qpc, qpc_freq_);
-                if (event_qpc > 0) {
-                    rec.duration_us = clamped_qpc_delta_us(
-                        event_qpc, initial_time_ft, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
-                } else {
-                    rec.duration_us = 0;
-                }
-            } else if (!ctx_is_ft && init_is_ft) {
-                // Domain 4 (Production RAW_TIMESTAMP path): Header timestamp is QPC, while
-                // PageFault_HardFault.InitialTime is wmi:DateTime (FILETIME). Convert payload
-                // FILETIME into QPC via the precise sync pair before subtracting.
-                uint64_t sync_utc = 0, sync_qpc = 0;
-                read_sync_time(sync_utc, sync_qpc);
-                const uint64_t init_qpc = filetime_to_qpc(initial_time_ft, sync_utc, sync_qpc, qpc_freq_);
-                rec.duration_us = (init_qpc > 0)
-                    ? clamped_qpc_delta_us(ctx.timestamp, init_qpc, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US)
-                    : 0;
+            if (initial_time <= 0) {
+                rec.duration_us = 0;
             } else {
-                // Domain 3: Both timestamps are in QPC domain (synthetic unit test traces,
-                // ClientContext=1 user providers, or custom mock feeds).
-                rec.duration_us = clamped_qpc_delta_us(
-                    ctx.timestamp, initial_time_ft, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
+                const uint64_t initial_time_ft = static_cast<uint64_t>(initial_time);
+                const bool ctx_is_ft = (ctx.timestamp >= MIN_VALID_FILETIME);
+                const bool init_is_ft = (initial_time_ft >= MIN_VALID_FILETIME);
+
+                if (ctx_is_ft && init_is_ft) {
+                    // Domain 1: Both timestamps are in FILETIME (100ns units since 1601 UTC).
+                    // Standard MOF PageFault_HardFault schema where InitialTime is wmi:DateTime.
+                    if (ctx.timestamp >= initial_time_ft) {
+                        const uint64_t dur_100ns = ctx.timestamp - initial_time_ft;
+                        const uint64_t dur_us = dur_100ns / 10;
+                        rec.duration_us = static_cast<uint32_t>(std::min(dur_us, KERNEL_SINGLE_EVENT_CAP_US));
+                    } else {
+                        rec.duration_us = 0;
+                    }
+                } else if (ctx_is_ft && !init_is_ft) {
+                    // Domain 2: Header timestamp is FILETIME, but InitialTime is in QPC ticks
+                    // (analogous to DPC/ISR MOF payload behavior on certain kernel builds).
+                    // Translate ctx.timestamp into QPC domain via the periodic sync pair.
+                    uint64_t sync_utc = 0, sync_qpc = 0;
+                    read_sync_time(sync_utc, sync_qpc);
+                    const uint64_t event_qpc = filetime_to_qpc(ctx.timestamp, sync_utc, sync_qpc, qpc_freq_);
+                    if (event_qpc > 0) {
+                        rec.duration_us = clamped_qpc_delta_us(
+                            event_qpc, initial_time_ft, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
+                    } else {
+                        rec.duration_us = 0;
+                    }
+                } else if (!ctx_is_ft && init_is_ft) {
+                    // Domain 4 (Production RAW_TIMESTAMP path): Header timestamp is QPC, while
+                    // PageFault_HardFault.InitialTime is wmi:DateTime (FILETIME). Convert payload
+                    // FILETIME into QPC via the precise sync pair before subtracting.
+                    uint64_t sync_utc = 0, sync_qpc = 0;
+                    read_sync_time(sync_utc, sync_qpc);
+                    const uint64_t init_qpc = filetime_to_qpc(initial_time_ft, sync_utc, sync_qpc, qpc_freq_);
+                    rec.duration_us = (init_qpc > 0)
+                        ? clamped_qpc_delta_us(ctx.timestamp, init_qpc, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US)
+                        : 0;
+                } else {
+                    // Domain 3: Both timestamps are in QPC domain (synthetic unit test traces,
+                    // ClientContext=1 user providers, or custom mock feeds).
+                    rec.duration_us = clamped_qpc_delta_us(
+                        ctx.timestamp, initial_time_ft, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
+                }
             }
             data_ok = true;
         }

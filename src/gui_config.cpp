@@ -317,7 +317,8 @@ void deserialize_gui_settings_from_json(
             double v = j["judder_swing_ratio"].get<double>();
             if (v >= 0.1 && v <= 1.0) out_config.judder_swing_ratio = v;
         }
-        if (j.contains("judder_min_alternations") && j["judder_min_alternations"].is_number_integer()) {
+        const bool has_judder_alt = j.contains("judder_min_alternations") && j["judder_min_alternations"].is_number_integer();
+        if (has_judder_alt) {
             int64_t v = j["judder_min_alternations"].get<int64_t>();
             if (v >= 1 && v <= 50) out_config.judder_min_alternations = static_cast<uint8_t>(v);
         }
@@ -353,7 +354,7 @@ void deserialize_gui_settings_from_json(
             const bool preset_intact =
                 (out_config.pacing_profile == expected_gc.pacing_profile) &&
                 (std::abs(out_config.judder_swing_ratio - expected_gc.judder_swing_ratio) < 1e-9) &&
-                (out_config.judder_min_alternations == expected_gc.judder_min_alternations) &&
+                (!has_judder_alt || out_config.judder_min_alternations == expected_gc.judder_min_alternations) &&
                 (!has_min_report_sev || out_config.min_report_severity == expected_gc.min_report_severity) &&
                 (!has_dwm_vblanks || out_config.dwm_min_missed_vblanks == expected_gc.dwm_min_missed_vblanks) &&
                 (!has_kernel_vblanks || out_config.kernel_frame_stall_min_missed_vblanks == expected_gc.kernel_frame_stall_min_missed_vblanks);

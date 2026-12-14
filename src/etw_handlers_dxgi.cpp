@@ -14,25 +14,34 @@ void EtwSessionManager::handle_dxgi_event(
 
     if (ctx.event_id == 42 || ctx.event_id == 55) { // Present Start / PresentMultiplaneOverlay Start
         // Verified against Microsoft-Windows-DXGI manifest & PresentMon (PresentStartArgs /
-        // PresentMultiplaneOverlayStartArgs, x64):
-        //   @0  pIDXGISwapChain (8B)
-        //   @8  Flags           (4B, uint32_t)
-        //   @12 SyncInterval    (4B, uint32_t)
+        // PresentMultiplaneOverlayStartArgs):
+        //   @0             pIDXGISwapChain (pointer: 8B on x64 / 4B on WOW64 32-bit)
+        //   @ptr_size      Flags           (4B, uint32_t)
+        //   @ptr_size + 4  SyncInterval    (4B, uint32_t)
         // Known limitation: NDJSON line schema v1 does not carry sync_interval / present_flags.
+        const bool is_32bit = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
+        const size_t ptr_size = is_32bit ? 4U : 8U;
+
         uint64_t swapchain_ptr = 0;
-        if (p_event->UserDataLength >= 8 && p_event->UserData) {
-            std::memcpy(&swapchain_ptr, p_event->UserData, sizeof(uint64_t));
+        if (p_event->UserDataLength >= ptr_size && p_event->UserData) {
+            if (is_32bit) {
+                uint32_t ptr32 = 0;
+                std::memcpy(&ptr32, p_event->UserData, sizeof(uint32_t));
+                swapchain_ptr = ptr32;
+            } else {
+                std::memcpy(&swapchain_ptr, p_event->UserData, sizeof(uint64_t));
+            }
         }
 
         constexpr uint32_t DXGI_SENTINEL = 0xFFFFFFFFU;
         uint32_t sync_interval = DXGI_SENTINEL;
         uint32_t present_flags = DXGI_SENTINEL;
-        if (p_event->UserDataLength >= 16 && p_event->UserData) {
+        if (p_event->UserDataLength >= ptr_size + 8 && p_event->UserData) {
             const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
             uint32_t raw_flags = 0;
             uint32_t raw_sync = 0;
-            std::memcpy(&raw_flags, raw + 8, sizeof(uint32_t));
-            std::memcpy(&raw_sync, raw + 12, sizeof(uint32_t));
+            std::memcpy(&raw_flags, raw + ptr_size, sizeof(uint32_t));
+            std::memcpy(&raw_sync, raw + ptr_size + 4, sizeof(uint32_t));
             if (raw_sync <= 4U) {
                 sync_interval = raw_sync;
                 present_flags = raw_flags;
@@ -89,13 +98,13 @@ void EtwSessionManager::handle_dxgi_event(
 
             // Tag duplicate present path artifacts before pushing so the flight recorder and NDJSON
             // stream carry the flag for data fidelity and the correlator can filter them from the
-            // exported frame timeline. The canonical swapchain boundary is preserved in
-            // last_present_table_ regardless (unconditional insert below).
+            // exported frame timeline. Preserve the canonical swapchain boundary in
+            // last_present_table_ by skipping insertion on duplicate Stop events.
             if (delta_res.is_duplicate_present_path) {
                 rec.flags |= EventFlags::DXGI_DUPLICATE_PRESENT_PATH;
+            } else {
+                last_present_table_.insert(swapchain_key, { ctx.timestamp, ctx.pid, ctx.tid, ctx.event_id });
             }
-
-            last_present_table_.insert(swapchain_key, { ctx.timestamp, ctx.pid, ctx.tid, ctx.event_id });
 
             // Emit cap: inter-frame semantics are bounded by the pause ceiling. A Stop
             // whose effective duration exceeds the pause ceiling is either a baseline

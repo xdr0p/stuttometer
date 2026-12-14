@@ -985,6 +985,149 @@ static void test_freeze_duration_and_reset() {
     std::cout << "[TEST 25] PASSED\n";
 }
 
+static void test_stall_pct_denominator_includes_normal_reports() {
+    std::cout << "[TEST 26] stall_pct denominator includes NORMAL reports (C3-3)...\n";
+
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    auto make_rep = [](double dur_ms, const std::string& hyp, stuttometer::AttributionTag tag) {
+        stuttometer::DiagnosticReport r{};
+        r.trigger.target_pid = 1234;
+        r.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        r.trigger.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+        r.trigger.duration_ms = dur_ms;
+        r.trigger.baseline_avg_ms = 16.67;
+        r.trigger.spike_ratio = dur_ms / 16.67;
+        r.hardware_vblank_ms = 16.67;
+        r.attribution = tag;
+        stuttometer::Diagnosis d{};
+        d.hypothesis = hyp;
+        d.confidence = 0.80;
+        r.diagnoses.push_back(d);
+        return r;
+    };
+
+    // 1. NORMAL-only session (18ms and 12ms < 1.5x vblank = 25ms -> both NORMAL)
+    benchmark.ingest_report(make_rep(18.0, "dpc_isr_spike", stuttometer::AttributionTag::EXTERNAL_CONTENTION));
+    benchmark.ingest_report(make_rep(12.0, "disk_io_stall", stuttometer::AttributionTag::DWM_COMPOSITION));
+    auto s1 = benchmark.get_summary();
+    STUTTO_ASSERT(s1.net_stall_ms == 0.0);
+    STUTTO_ASSERT(s1.stutters_detected == 0);
+    STUTTO_ASSERT(s1.minor_stutters == 2);
+    STUTTO_ASSERT(s1.culprits.size() == 2);
+    STUTTO_ASSERT(std::abs(s1.culprits[0].stall_pct - 60.0) < 0.2);
+    STUTTO_ASSERT(std::abs(s1.culprits[1].stall_pct - 40.0) < 0.2);
+    double tag_sum1 = 0.0;
+    for (const auto& ts : s1.tag_stats) tag_sum1 += ts.stall_pct;
+    STUTTO_ASSERT(std::abs(tag_sum1 - 100.0) < 0.2);
+
+    // 2. Mixed WARNING (60ms) + 6 distinct NORMAL (10ms each) -> triggers Other bucket, sums to 100%
+    benchmark.reset();
+    benchmark.ingest_report(make_rep(60.0, "hyp_warn", stuttometer::AttributionTag::EXTERNAL_CONTENTION));
+    for (int i = 0; i < 6; ++i) {
+        benchmark.ingest_report(make_rep(10.0, "hyp_norm_" + std::to_string(i), stuttometer::AttributionTag::GAME_ENGINE));
+    }
+    auto s2 = benchmark.get_summary();
+    STUTTO_ASSERT(std::abs(s2.net_stall_ms - 60.0) < 0.01);
+    double culprit_sum = 0.0;
+    bool saw_other = false;
+    for (const auto& c : s2.culprits) {
+        STUTTO_ASSERT(c.stall_pct <= 100.0);
+        culprit_sum += c.stall_pct;
+        if (c.hypothesis == "Other") saw_other = true;
+    }
+    STUTTO_ASSERT(saw_other);
+    STUTTO_ASSERT(std::abs(culprit_sum - 100.0) < 0.5);
+    double tag_sum2 = 0.0;
+    for (const auto& ts : s2.tag_stats) {
+        STUTTO_ASSERT(ts.stall_pct <= 100.0);
+        tag_sum2 += ts.stall_pct;
+    }
+    STUTTO_ASSERT(std::abs(tag_sum2 - 100.0) < 0.5);
+
+    // 3. Reset clears attributed_stall_ms_
+    benchmark.reset();
+    benchmark.ingest_report(make_rep(15.0, "dpc_isr_spike", stuttometer::AttributionTag::EXTERNAL_CONTENTION));
+    auto s3 = benchmark.get_summary();
+    STUTTO_ASSERT(s3.culprits.size() == 1);
+    STUTTO_ASSERT(std::abs(s3.culprits[0].stall_pct - 100.0) < 0.2);
+
+    std::cout << "[TEST 26] PASSED\n";
+}
+
+static void test_benchmark_summary_invalid_utf8_to_json() {
+    std::cout << "[TEST 27] BenchmarkSummary::to_json invalid UTF-8 replacement (C3-6)...\n";
+    stuttometer::BenchmarkSummary summary{};
+    summary.target_process = "Bad\xFF\xFE.exe";
+    const std::string dumped = summary.to_json();
+    const auto parsed = nlohmann::json::parse(dumped);
+    STUTTO_ASSERT(parsed["target_process"].get<std::string>().find(".exe") != std::string::npos);
+    std::cout << "[TEST 27] PASSED\n";
+}
+
+static void test_non_finite_and_overflow_guards() {
+    std::cout << "[TEST 28] SessionBenchmark non-finite & saturation guards (C3-10)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -std::numeric_limits<double>::infinity();
+
+    uint64_t qpc = 10000000ULL;
+    for (int i = 0; i < 5; ++i) {
+        qpc += 166700ULL;
+        benchmark.ingest_frame(1234, 16.67, qpc);
+    }
+    benchmark.ingest_frame(1234, qnan, qpc + 1000);
+    benchmark.ingest_frame(1234, pinf, qpc + 2000);
+    benchmark.ingest_frame(1234, ninf, qpc + 3000);
+
+    benchmark.ingest_filtered_event(1234, qnan, stuttometer::TriggerReason::RELATIVE_SPIKE);
+    benchmark.ingest_filtered_event(1234, pinf, stuttometer::TriggerReason::RELATIVE_SPIKE);
+    benchmark.ingest_filtered_event(1234, ninf, stuttometer::TriggerReason::RELATIVE_SPIKE);
+    benchmark.ingest_filtered_event(1234, -5.0, stuttometer::TriggerReason::RELATIVE_SPIKE);
+
+    auto s_mid = benchmark.get_summary();
+    STUTTO_ASSERT(s_mid.total_frames == 5);
+    STUTTO_ASSERT(s_mid.minor_stutters == 0);
+    STUTTO_ASSERT(s_mid.minor_stall_ms == 0.0);
+    STUTTO_ASSERT(std::isfinite(s_mid.frametimes.avg_fps));
+    STUTTO_ASSERT(std::isfinite(s_mid.frametimes.p99_frametime_ms));
+
+    // Non-finite durations & confidence in ingest_report
+    for (double bad_dur : {qnan, pinf, -10.0}) {
+        stuttometer::DiagnosticReport rep{};
+        rep.trigger.target_pid = 1234;
+        rep.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        rep.trigger.duration_ms = bad_dur;
+        stuttometer::Diagnosis d{};
+        d.hypothesis = "dpc_isr_spike";
+        d.confidence = qnan;
+        rep.diagnoses.push_back(d);
+        benchmark.ingest_report(rep);
+    }
+    auto s_rep = benchmark.get_summary();
+    STUTTO_ASSERT(std::isfinite(s_rep.net_stall_ms) && s_rep.net_stall_ms >= 0.0);
+    STUTTO_ASSERT(std::isfinite(s_rep.minor_stall_ms) && s_rep.minor_stall_ms >= 0.0);
+    STUTTO_ASSERT(std::isfinite(s_rep.worst_stutter_ms) && s_rep.worst_stutter_ms >= 0.0);
+    for (const auto& c : s_rep.culprits) {
+        STUTTO_ASSERT(std::isfinite(c.avg_confidence_pct) && c.avg_confidence_pct >= 0.0);
+    }
+
+    // Huge finite duration saturates cleanly in minor_stall_us_
+    benchmark.reset();
+    benchmark.ingest_filtered_event(1234, 1e18, stuttometer::TriggerReason::RELATIVE_SPIKE);
+    auto s_sat = benchmark.get_summary();
+    STUTTO_ASSERT(s_sat.minor_stutters == 1);
+    STUTTO_ASSERT(std::isfinite(s_sat.minor_stall_ms) && s_sat.minor_stall_ms > 0.0);
+
+    std::cout << "[TEST 28] PASSED\n";
+}
+
 int main() {
     try {
         test_glass_smooth();
@@ -1012,8 +1155,11 @@ int main() {
         test_judder_filtered_event_stall_exclusion();
         test_suppressed_transitions_accounting();
         test_freeze_duration_and_reset();
+        test_stall_pct_denominator_includes_normal_reports();
+        test_benchmark_summary_invalid_utf8_to_json();
+        test_non_finite_and_overflow_guards();
 
-        std::cout << "\nAll 25 Session Benchmark tests PASSED successfully!\n";
+        std::cout << "\nAll 28 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

@@ -5,6 +5,7 @@
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/version.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -180,7 +181,7 @@ bool SessionBundleWriter::open(
             {"redacted", redact},
             {"config_snapshot", sanitize_config_snapshot(config_snapshot, redact)}
         };
-        file_ << header.dump() << '\n';
+        file_ << header.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
         file_.flush();
         if (!file_.good()) {
             close();
@@ -219,7 +220,7 @@ bool SessionBundleWriter::write_report(const DiagnosticReport& report, bool reda
         {"type", "report"},
         {"report", reporter.to_json(report, effective_redact, effective_redact ? &remapper_ : nullptr)}
     };
-    file_ << line.dump() << '\n';
+    file_ << line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     file_.flush();
     return file_.good();
 }
@@ -238,7 +239,7 @@ bool SessionBundleWriter::write_summary(const BenchmarkSummary& summary) {
         {"type", "summary"},
         {"summary", std::move(summary_json)}
     };
-    file_ << line.dump() << '\n';
+    file_ << line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     file_.flush();
     return file_.good();
 }
@@ -253,7 +254,7 @@ bool SessionBundleWriter::write_cli_summary(uint64_t reports_total, double durat
         {"reports_total", reports_total},
         {"duration_ms", duration_ms}
     };
-    file_ << line.dump() << '\n';
+    file_ << line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     file_.flush();
     return file_.good();
 }
@@ -329,6 +330,7 @@ nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
 nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, IdRemapper* remapper, bool redact_addresses) {
     uint32_t pid = rec.pid;
     uint32_t tid = rec.tid;
+    uint64_t aux = rec.auxiliary_data;
     uint64_t payload_u64 = 0;
     std::memcpy(&payload_u64, &rec.payload, sizeof(payload_u64));
 
@@ -343,10 +345,18 @@ nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, I
         }
     }
 
-    if (redact_addresses &&
-        (rec.category == static_cast<uint16_t>(EventCategory::DPC) ||
-         rec.category == static_cast<uint16_t>(EventCategory::ISR))) {
-        payload_u64 = 0;
+    if (redact_addresses) {
+        const auto cat = static_cast<EventCategory>(rec.category);
+        if (cat == EventCategory::DPC ||
+            cat == EventCategory::ISR ||
+            cat == EventCategory::PROFILE) {
+            payload_u64 = 0;
+            aux = 0;
+        } else if (cat == EventCategory::MEM_VIRTUAL_ALLOC ||
+                   cat == EventCategory::DISK ||
+                   cat == EventCategory::PAGE_FAULT) {
+            payload_u64 = 0;
+        }
     }
 
     const std::string_view cat_sv = category_to_string(static_cast<EventCategory>(rec.category));
@@ -360,7 +370,7 @@ nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, I
         {"tid", tid},
         {"cpu", rec.cpu_index},
         {"dur_us", rec.duration_us},
-        {"aux", rec.auxiliary_data},
+        {"aux", aux},
         {"flags", rec.flags},
         {"p", payload_u64}
     };
@@ -397,10 +407,10 @@ bool SessionBundleExporter::export_session_to_stream(
 
     out << "{\n"
         << "  \"session_schema\": \"" << (is_v1_1 ? "1.1" : "1.0") << "\",\n"
-        << "  \"tool_version\": " << nlohmann::json(std::string(TOOL_VERSION)).dump() << ",\n"
-        << "  \"exported_utc\": " << nlohmann::json(format_utc_iso8601()).dump() << ",\n";
+        << "  \"tool_version\": " << nlohmann::json(std::string(TOOL_VERSION)).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ",\n"
+        << "  \"exported_utc\": " << nlohmann::json(format_utc_iso8601()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ",\n";
     if (is_v1_1) {
-        out << "  \"os_build\": " << nlohmann::json(get_os_build_string()).dump() << ",\n";
+        out << "  \"os_build\": " << nlohmann::json(get_os_build_string()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ",\n";
     }
     out << "  \"redacted\": " << (redact ? "true" : "false") << ",\n";
     if (annotation != nullptr) {
@@ -409,9 +419,9 @@ bool SessionBundleExporter::export_session_to_stream(
             << ",\n";
     }
     if (config_snapshot != nullptr) {
-        out << "  \"config_snapshot\": " << sanitize_config_snapshot(*config_snapshot, redact).dump() << ",\n";
+        out << "  \"config_snapshot\": " << sanitize_config_snapshot(*config_snapshot, redact).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ",\n";
     }
-    out << "  \"benchmark_summary\": " << summary_json.dump() << ",\n"
+    out << "  \"benchmark_summary\": " << summary_json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << ",\n"
         << "  \"reports\": [";
 
     JsonReporter reporter(redact_addresses);
@@ -432,7 +442,7 @@ bool SessionBundleExporter::export_session_to_stream(
                 rep_json["raw_coverage"] = "none";
             }
         }
-        out << "\n    " << rep_json.dump();
+        out << "\n    " << rep_json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
 
     if (!reports.empty()) {
@@ -498,12 +508,43 @@ bool SessionBundleExporter::export_session(
         }
     }
 
-    std::ofstream out(file_path, std::ios::out | std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
+    static std::atomic<uint64_t> tmp_seq{0};
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::filesystem::path tmp_path = file_path;
+#ifdef _WIN32
+    tmp_path.concat(L".tmp." + std::to_wstring(pid) + L"." + std::to_wstring(seq));
+#else
+    tmp_path.concat(".tmp." + std::to_string(pid) + "." + std::to_string(seq));
+#endif
+
+    {
+        std::ofstream out(tmp_path, std::ios::out | std::ios::trunc);
+        if (!out.is_open()) {
+            return false;
+        }
+        const bool ok = export_session_to_stream(out, reports, summary, redact, annotation, config_snapshot, raw_windows, redact_addresses);
+        out.flush();
+        const bool good_after_flush = out.good();
+        out.close();
+        if (!ok || !good_after_flush || !out.good()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            return false;
+        }
     }
 
-    return export_session_to_stream(out, reports, summary, redact, annotation, config_snapshot, raw_windows, redact_addresses);
+    std::filesystem::rename(tmp_path, file_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return false;
+    }
+    return true;
 }
 
 } // namespace stuttometer

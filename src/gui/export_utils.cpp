@@ -113,7 +113,7 @@ void copy_selected_report_json(HWND hwnd) {
         for (const DiagnosticReport* report : selected_reports) {
             arr.push_back(reporter.to_json(*report, redact, redact ? &remapper : nullptr));
         }
-        json = arr.dump(2);
+        json = arr.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     }
     copy_utf8_to_clipboard(hwnd, json);
 }
@@ -192,11 +192,12 @@ void export_selected_report_card(HWND hwnd) {
     if (!item.report) {
         return;
     }
+    const DiagnosticReport report_copy = *item.report;
     wchar_t filename_buf[MAX_PATH] = L"stutto_card.png";
     if (prompt_save_file(hwnd, L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0", L"png", filename_buf)) {
         CardRenderOptions opts;
         opts.redact = g_settings_config.redact;
-        bool ok = CardRenderer::save_card_to_png(*item.report, std::filesystem::path(filename_buf), opts);
+        bool ok = CardRenderer::save_card_to_png(report_copy, std::filesystem::path(filename_buf), opts);
         show_button_feedback(hwnd, g_h_btn_export_card, ok ? L"Exported \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
     }
 }

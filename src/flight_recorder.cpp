@@ -1,4 +1,5 @@
 #include "stuttometer/flight_recorder.hpp"
+#include "stuttometer/constants.hpp"
 #include "stuttometer/fixed_table.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <cstring>
@@ -120,15 +121,20 @@ void FlightRecorder::snapshot(
     constexpr size_t GLOBAL_SNAPSHOT_RETRY_BUDGET = 256;
     size_t global_retries = 0;
 
-    // Cushion constraints
+    // Cushion constraints.
+    // Residual limitation: under --tier full CSwitch storms, a 1 s passive kernel batch can still
+    // exceed MAX_OUT_OF_WINDOW_SLOTS (2048) consecutive out-of-window slots and terminate the
+    // backward scan early. Keeping MAX_OUT_OF_WINDOW_SLOTS at 2048 bounds worst-case scan latency.
     constexpr size_t MIN_OUT_OF_WINDOW_SLOTS = 64;
     constexpr size_t MAX_OUT_OF_WINDOW_SLOTS = 2048;
 
-    // Cross-session skew threshold: default 150.0 ms (1.5x active flush interval of 100 ms).
-    // Note: While ETW_FLUSH_TIMER_SEC is 1s, active tracing issues ControlTraceW flushes every 100 ms,
-    // and trigger processing synchronously calls session_mgr.flush_buffers() and waits for the drain
-    // before snapshot() is invoked. Residual skew is bounded purely by cross-session buffer reordering.
-    const uint64_t max_skew_qpc = (qpc_freq_ > 0) ? ms_to_qpc_delta(150.0, qpc_freq_) : 0;
+    // Cross-session skew threshold: 1500.0 ms (1.5 * ETW_FLUSH_TIMER_SEC).
+    // The user session actively flushes every 100 ms, whereas the kernel session batches passively
+    // until full or ETW_FLUSH_TIMER_SEC (1 s) and is flushed on-demand on triggers. Consequently,
+    // cross-session arrival skew in the shared ring can reach ~1 s; max_skew_qpc governs only the
+    // backward-scan early-exit threshold (returned records remain strictly bounded by [from_qpc, to_qpc]).
+    const uint64_t max_skew_qpc =
+        (qpc_freq_ > 0) ? ms_to_qpc_delta(1.5 * static_cast<double>(ETW_FLUSH_TIMER_SEC) * 1000.0, qpc_freq_) : 0;
 
     while (seq > start_seq) {
         --seq;

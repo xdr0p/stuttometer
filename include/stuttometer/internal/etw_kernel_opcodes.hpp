@@ -3,6 +3,10 @@
 
 namespace stuttometer {
 
+inline constexpr uint8_t KERNEL_OPCODE_THREAD_START      = 1;
+inline constexpr uint8_t KERNEL_OPCODE_THREAD_END        = 2;
+inline constexpr uint8_t KERNEL_OPCODE_THREAD_DCSTART    = 3;
+inline constexpr uint8_t KERNEL_OPCODE_THREAD_DCEND      = 4;
 inline constexpr uint8_t KERNEL_OPCODE_DPC_CLASSIC       = 66;
 inline constexpr uint8_t KERNEL_OPCODE_ISR_CLASSIC       = 67;
 inline constexpr uint8_t KERNEL_OPCODE_DPC               = 68;

@@ -933,9 +933,84 @@ static void test_custom_preset_preserves_severity_and_vblanks() {
     std::cout << "  -> PASSED\n";
 }
 
+// 17. v2 non-Balanced presets preserve without judder_min_alternations (C5-12)
+static void test_v2_non_balanced_presets_preserve_without_judder_alt() {
+    std::cout << "[TEST] 17. v2 non-Balanced presets preserve without judder_min_alternations (C5-12)...\n";
+
+    auto deser = [](const nlohmann::json& j) {
+        GuiConfig out{};
+        uint32_t vk = 0, mods = 0;
+        bool snd = false, adv = false;
+        std::string proc, browsed;
+        deserialize_gui_settings_from_json(j, out, vk, mods, snd, adv, proc, browsed);
+        return out;
+    };
+
+    // 1. v2 COMPETITIVE (absent judder_min_alternations) -> preserved with expected preset defaults
+    {
+        nlohmann::json j = {
+            {"settings_version", 2},
+            {"detection_preset", "competitive"},
+            {"pacing_profile", "auto_adaptive"},
+            {"judder_swing_ratio", 0.35}
+        };
+        const GuiConfig out = deser(j);
+        STUTTO_ASSERT(out.detection_preset == DetectionPreset::COMPETITIVE);
+        STUTTO_ASSERT(out.judder_min_alternations == 3);
+        STUTTO_ASSERT(out.dwm_min_missed_vblanks == 1);
+        STUTTO_ASSERT(out.kernel_frame_stall_min_missed_vblanks == 1);
+    }
+
+    // 2. v2 CONSERVATIVE (absent judder_min_alternations) -> preserved with expected preset defaults
+    {
+        nlohmann::json j = {
+            {"settings_version", 2},
+            {"detection_preset", "conservative"},
+            {"pacing_profile", "conservative"},
+            {"judder_swing_ratio", 0.60}
+        };
+        const GuiConfig out = deser(j);
+        STUTTO_ASSERT(out.detection_preset == DetectionPreset::CONSERVATIVE);
+        STUTTO_ASSERT(out.judder_min_alternations == 8);
+        STUTTO_ASSERT(out.min_report_severity == ReportSeverity::DANGER);
+        STUTTO_ASSERT(out.dwm_min_missed_vblanks == 3);
+        STUTTO_ASSERT(out.kernel_frame_stall_min_missed_vblanks == 3);
+    }
+
+    // 3. v2 FORENSIC (absent judder_min_alternations) -> preserved with expected preset defaults
+    {
+        nlohmann::json j = {
+            {"settings_version", 2},
+            {"detection_preset", "forensic"},
+            {"pacing_profile", "auto_adaptive"},
+            {"judder_swing_ratio", 0.35}
+        };
+        const GuiConfig out = deser(j);
+        STUTTO_ASSERT(out.detection_preset == DetectionPreset::FORENSIC);
+        STUTTO_ASSERT(out.judder_min_alternations == 3);
+        STUTTO_ASSERT(out.min_report_severity == ReportSeverity::ALL);
+    }
+
+    // 4. Counter-case: explicit judder_min_alternations mismatch still demotes to CUSTOM
+    {
+        nlohmann::json j = {
+            {"settings_version", 2},
+            {"detection_preset", "competitive"},
+            {"pacing_profile", "auto_adaptive"},
+            {"judder_swing_ratio", 0.35},
+            {"judder_min_alternations", 5}
+        };
+        const GuiConfig out = deser(j);
+        STUTTO_ASSERT(out.detection_preset == DetectionPreset::CUSTOM);
+        STUTTO_ASSERT(out.judder_min_alternations == 5);
+    }
+
+    std::cout << "  -> PASSED\n";
+}
+
 int main() {
     std::cout << "========================================\n";
-    std::cout << "Running test_gui_settings (16 scenarios)\n";
+    std::cout << "Running test_gui_settings (17 scenarios)\n";
     std::cout << "========================================\n";
 
     try {
@@ -955,11 +1030,12 @@ int main() {
         test_schema_4_settings();
         test_ui_scale_roundtrip_and_snapping();
         test_custom_preset_preserves_severity_and_vblanks();
+        test_v2_non_balanced_presets_preserve_without_judder_alt();
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << "\n";
         return 1;
     }
 
-    std::cout << "All 16 GUI settings test scenarios PASSED!\n";
+    std::cout << "All 17 GUI settings test scenarios PASSED!\n";
     return 0;
 }

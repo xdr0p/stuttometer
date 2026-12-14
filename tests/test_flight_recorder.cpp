@@ -601,27 +601,49 @@ static void test_flight_recorder_hybrid_cushion_early_break() {
     std::cout << "[TEST] Running FlightRecorder hybrid cushion early-break test...\n";
 
     // 1. Time-skew break at MIN_OUT_OF_WINDOW_SLOTS (64)
-    // qpc_freq = 1000 Hz -> 150 ms = 150 ticks. Window [2000, 3000].
+    // qpc_freq = 1000 Hz -> 1500 ms (1.5 * ETW_FLUSH_TIMER_SEC) = 1500 ticks. Window [3500, 4500].
     {
         stuttometer::FlightRecorder recorder(1024, 1000);
         for (uint64_t i = 0; i < 500; ++i) {
             stuttometer::EtwEventRecord rec{};
-            rec.qpc_timestamp = 1000 + i; // All <= 1499, delta to 2000 is >= 501 ticks (> 150 skew)
+            rec.qpc_timestamp = 1000 + i; // All <= 1499, delta to 3500 is >= 2001 ticks (> 1500 skew)
             recorder.push(rec);
         }
 
         std::vector<stuttometer::EtwEventRecord> buffer;
         uint64_t drops = 0;
-        recorder.snapshot(2000, 3000, buffer, &drops);
+        recorder.snapshot(3500, 4500, buffer, &drops);
         STUTTO_ASSERT(buffer.empty());
         STUTTO_ASSERT(drops == 0);
         // Traversal terminates exactly after MIN_OUT_OF_WINDOW_SLOTS (64) slots
         STUTTO_ASSERT(recorder.last_snapshot_scanned_count_for_test() == 64);
     }
 
+    // 1b. Cross-session skew within 1500 ms (e.g., 1000 ms passive kernel batch arriving after
+    //     in-window user events) must NOT abort the backward scan prematurely.
+    {
+        stuttometer::FlightRecorder recorder(1024, 1000);
+        stuttometer::EtwEventRecord in_win{};
+        in_win.qpc_timestamp = 2500;
+        in_win.pid = 4242;
+        recorder.push(in_win);
+        for (uint64_t i = 0; i < 100; ++i) {
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = 1000; // delta to 2000 is 1000 ticks (<= 1500 skew)
+            recorder.push(rec);
+        }
+
+        std::vector<stuttometer::EtwEventRecord> buffer;
+        uint64_t drops = 0;
+        recorder.snapshot(2000, 3000, buffer, &drops);
+        STUTTO_ASSERT(buffer.size() == 1);
+        STUTTO_ASSERT(buffer[0].pid == 4242);
+        STUTTO_ASSERT(drops == 0);
+    }
+
     // 2. Fallback break at MAX_OUT_OF_WINDOW_SLOTS (2048) — the time-based skew
     //    threshold cannot fire because the synthetic ts delta (1000 ticks) is far
-    //    below ms_to_qpc_delta(150.0, get_qpc_frequency()) on real hardware.
+    //    below ms_to_qpc_delta(1500.0, get_qpc_frequency()) on real hardware.
     {
         stuttometer::FlightRecorder recorder_fallback(4096, 0);
         for (uint64_t i = 0; i < 3000; ++i) {
@@ -712,6 +734,36 @@ static void test_flight_recorder_lapped_slot_drop_count() {
               << total_drops_observed << " drops, accessor verified).\n";
 }
 
+static void test_driver_symbol_resolver_span_cap_and_overflow() {
+    std::cout << "[TEST] Validating DriverSymbolResolver 128MB KASLR span cap & UINT64_MAX overflow guard (C4-9)...\n";
+    using Entry = stuttometer::DriverSymbolResolver::DriverEntry;
+    constexpr uint64_t SPAN = stuttometer::privilege_tuning::MAX_DRIVER_SPAN_BYTES;
+
+    // Descending by base_address (matching DriverSymbolResolver::refresh sort order)
+    const std::vector<Entry> drivers = {
+        {0xFFFFFFFFFFFF0000ULL, "high.sys"},   // index 0: within 128MB of UINT64_MAX (tests overflow guard)
+        {0xFFFFF80040000000ULL, "upper.sys"},  // index 1
+        {0xFFFFF80000000000ULL, "lower.sys"}   // index 2: 1 GB gap below upper.sys (index > 0)
+    };
+
+    // Valid hits inside lower.sys (< 128 MB span)
+    STUTTO_ASSERT(stuttometer::DriverSymbolResolver::resolve_driver_name_in_table(0xFFFFF80000001000ULL, drivers) == "lower.sys");
+    STUTTO_ASSERT(stuttometer::DriverSymbolResolver::resolve_driver_name_in_table(0xFFFFF80000000000ULL + SPAN - 1, drivers) == "lower.sys");
+
+    // Address in KASLR gap beyond 128 MB span of lower.sys (still below upper.sys): must NOT misattribute to lower.sys
+    STUTTO_ASSERT(stuttometer::DriverSymbolResolver::resolve_driver_name_in_table(0xFFFFF80000000000ULL + SPAN, drivers).empty());
+
+    // Valid hit inside high.sys near UINT64_MAX (must not wrap upper_bound)
+    STUTTO_ASSERT(stuttometer::DriverSymbolResolver::resolve_driver_name_in_table(0xFFFFFFFFFFFF0100ULL, drivers) == "high.sys");
+
+    // Zero address returns empty from table helper and "unknown_module" from resolver
+    STUTTO_ASSERT(stuttometer::DriverSymbolResolver::resolve_driver_name_in_table(0, drivers).empty());
+    stuttometer::DriverSymbolResolver resolver;
+    STUTTO_ASSERT(resolver.resolve_driver_name(0) == "unknown_module");
+
+    std::cout << "  -> DriverSymbolResolver 128MB span cap & overflow guard (C4-9) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Flight Recorder & Concurrency Tests ===\n";
     try {
@@ -732,6 +784,7 @@ int main() {
         test_flight_recorder_lapped_slot_drop_count();
         test_multithreaded_flight_recorder();
         test_driver_symbol_resolver_thread_safety();
+        test_driver_symbol_resolver_span_cap_and_overflow();
         std::cout << ">>> All Flight Recorder tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

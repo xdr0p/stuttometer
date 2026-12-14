@@ -200,7 +200,7 @@ void save_user_settings() {
 
         std::ofstream f(g_settings_file_path);
         if (f.is_open()) {
-            f << j.dump(2);
+            f << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
         }
     } catch (...) {
         // Non-fatal

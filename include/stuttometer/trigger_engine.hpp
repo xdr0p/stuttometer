@@ -140,12 +140,19 @@ public:
 
     // Dynamically update the active target PID from the background watcher (indivisible 64-bit state)
     void update_target_pid(uint32_t pid, bool waiting_for_process = false) noexcept {
+        while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
+            cpu_pause();
+        }
         const uint64_t val = (static_cast<uint64_t>(pid) << 32) | (waiting_for_process ? 1ULL : 0ULL);
         target_state_.store(val, std::memory_order_release);
+        if (!waiting_for_process) {
+            last_detached_pid_.store(0, std::memory_order_release);
+        }
         on_target_changed(pid);
+        target_transition_lock_.clear(std::memory_order_release);
     }
 
-    // Dynamic atomic CAS target state transitions (thread-safe, lock-free)
+    // Synchronized target state transitions (bounded leaf spinlock; readers remain lock-free)
     bool try_attach_pid(uint32_t pid) noexcept;
     bool try_detach_pid(uint32_t pid) noexcept;
     bool on_process_launched(uint32_t pid, std::string_view process_name) noexcept;
@@ -211,6 +218,9 @@ public:
                 return s.judder_episode_start_qpc;
             }
             return s.last_frame_timestamp_qpc;
+        });
+        dxgi_pid_timestamps_.evict_stale(current_qpc, max_age_qpc, [](const uint64_t& ts) {
+            return ts;
         });
     }
 
@@ -383,6 +393,13 @@ private:
     // Idempotent detach token: stores the PID that transitioned to waiting; only meaningful while target_state_ is in waiting state.
     std::atomic<uint32_t> last_detached_pid_{0};
 
+    // Bounded leaf spinlock serializing target_state_, last_detached_pid_, and on_target_changed()
+    // across try_attach_pid(), try_detach_pid(), and update_target_pid().
+    // Load-bearing invariant: NEVER hold across user/GUI callbacks, SessionBenchmark mutexes,
+    // or blocking Win32 calls. Hot-path readers (should_trigger_on_process, resolve_non_game_target_pid)
+    // remain strictly lock-free.
+    std::atomic_flag target_transition_lock_{};
+
     // Indivisible 64-bit atomic target state: High 32-bits = target_pid, Low 32-bits = waiting_for_process flag
     std::atomic<uint64_t> target_state_{0};
     std::atomic<TriggerState> state_{TriggerState::ARMED};
@@ -425,6 +442,9 @@ private:
 
     // Stream-level lock-free rolling statistics table
     FixedInFlightTable<RollingFrameStats, 256> pacing_table_;
+    // Per-PID last DXGI presentation QPC for Monitor-All mode staleness & benchmark gating.
+    // Populated in on_dxgi_present (pid != 0), evicted in evict_stale_pacing_entries(), never clear()ed live.
+    FixedInFlightTable<uint64_t, 256> dxgi_pid_timestamps_;
 
     std::atomic<ReportSeverity> min_report_severity_{ReportSeverity::ALL};
     std::atomic<double> vblank_override_ms_{0.0};

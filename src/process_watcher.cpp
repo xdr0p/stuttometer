@@ -204,6 +204,23 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
     // ETW handles both transitions in the engine, but the GUI never sees the transient process.
     while (!stop_flag_.load(std::memory_order_relaxed)) {
         poll_count_for_test_.fetch_add(1, std::memory_order_relaxed);
+
+        // Reconcile local attached_pid_ against TriggerEngine's live active PID on every poll,
+        // preserving ETW-won attach/detach/fast-restart notifications.
+        if (callbacks.get_active_pid) {
+            const uint32_t engine_pid = callbacks.get_active_pid(callbacks.user_data);
+            const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
+            if (engine_pid != current_attached) {
+                attached_pid_.store(engine_pid, std::memory_order_release);
+                if (current_attached != 0 && callbacks.on_detach_success) {
+                    callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                }
+                if (engine_pid != 0 && callbacks.on_attach_success) {
+                    callbacks.on_attach_success(engine_pid, name_view, callbacks.user_data);
+                }
+            }
+        }
+
         const std::optional<uint32_t> opt_pid = try_find_target_pid_snapshot();
 
         if (opt_pid.has_value()) {
@@ -217,6 +234,18 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                         attached_pid_.store(0, std::memory_order_release);
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                        }
+                    } else if (callbacks.get_active_pid) {
+                        // ETW may have already detached or switched PID concurrently; reconcile without stalling.
+                        const uint32_t live_pid = callbacks.get_active_pid(callbacks.user_data);
+                        if (live_pid != current_attached) {
+                            attached_pid_.store(live_pid, std::memory_order_release);
+                            if (callbacks.on_detach_success) {
+                                callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                            }
+                            if (live_pid != 0 && callbacks.on_attach_success) {
+                                callbacks.on_attach_success(live_pid, name_view, callbacks.user_data);
+                            }
                         }
                     }
                 }
@@ -238,6 +267,14 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                         attached_pid_.store(0, std::memory_order_release);
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                        }
+                    } else if (callbacks.get_active_pid) {
+                        const uint32_t live_pid = callbacks.get_active_pid(callbacks.user_data);
+                        if (live_pid == 0) {
+                            attached_pid_.store(0, std::memory_order_release);
+                            if (callbacks.on_detach_success) {
+                                callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                            }
                         }
                     }
                 }

@@ -13,6 +13,7 @@
 #include "test_common.hpp"
 #include "card_renderer.hpp"
 #include "theme.hpp"
+#include "osd_toast.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/version.hpp"
 
@@ -1434,11 +1435,38 @@ static void test_palette_and_theme() {
     std::cout << "  -> Centralized Palette & Theme (v1.0) PASSED.\n";
 }
 
+static void test_osd_toast_layered_clickthrough_styles() {
+    std::cout << "[TEST] Validating OsdToast WS_EX_LAYERED | WS_EX_TRANSPARENT click-through styles (C5-6)...\n";
+
+    stuttometer::gui::OsdToast toast;
+    STUTTO_ASSERT(toast.create(GetModuleHandleW(nullptr)));
+    STUTTO_ASSERT(toast.hwnd() != nullptr);
+    STUTTO_ASSERT(!toast.is_visible());
+
+    const LONG_PTR ex = GetWindowLongPtrW(toast.hwnd(), GWL_EXSTYLE);
+    STUTTO_ASSERT((ex & WS_EX_LAYERED) != 0);
+    STUTTO_ASSERT((ex & WS_EX_TRANSPARENT) != 0);
+    STUTTO_ASSERT((ex & WS_EX_TOPMOST) != 0);
+    STUTTO_ASSERT((ex & WS_EX_NOACTIVATE) != 0);
+    STUTTO_ASSERT((ex & WS_EX_TOOLWINDOW) != 0);
+
+    BYTE alpha = 0;
+    DWORD flags = 0;
+    STUTTO_ASSERT(GetLayeredWindowAttributes(toast.hwnd(), nullptr, &alpha, &flags) != FALSE);
+    STUTTO_ASSERT(alpha == 255);
+    STUTTO_ASSERT((flags & LWA_ALPHA) != 0);
+
+    toast.destroy();
+    STUTTO_ASSERT(toast.hwnd() == nullptr);
+    std::cout << "  -> OsdToast layered click-through styles (C5-6) PASSED.\n";
+}
+
 int main() {
     _wsetlocale(LC_ALL, L"C");  // Pin C locale to match std::wstringstream behavior
     try {
         test_initialization();
         test_palette_and_theme();
+        test_osd_toast_layered_clickthrough_styles();
         test_png_encoding_and_sampling();
         test_clipboard_roundtrip();
         test_attribution_tags();

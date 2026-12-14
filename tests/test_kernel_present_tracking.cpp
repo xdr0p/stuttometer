@@ -1264,16 +1264,31 @@ static void test_missed_vblank_floors() {
     bool dwm2 = engine.on_dwm_glitch(888, 999, 2, 33.34, base_qpc + 100000, 0);
     STUTTO_ASSERT(dwm2);
 
-    // Drain engine to ARMED
+    // Drain engine through cooldown back to ARMED
     stuttometer::TriggerInfo info{};
     uint64_t from_qpc = 0, to_qpc = 0;
     const uint64_t poll_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(50.0, qpc_freq);
     STUTTO_ASSERT(engine.poll_state(poll_qpc, info, from_qpc, to_qpc));
     engine.on_report_completed(poll_qpc);
+    const uint64_t armed_qpc = poll_qpc + stuttometer::ms_to_qpc_delta(1100.0, qpc_freq);
+    engine.poll_state(armed_qpc, info, from_qpc, to_qpc);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
 
-    // 3. Kernel frame stall with duration = 16.67 ms (missed = round(16.67 / 16.666) = 1 < 2)
+    // 3a. Warm up kernel stream with 8 normal 8.33 ms frames (120 FPS on 60 Hz):
+    // None may trigger and none may emit FilterKind::VBLANK_FLOOR (C2-1)
+    uint64_t k_ts = base_qpc + 10000000ULL;
+    for (int i = 0; i < 8; ++i) {
+        k_ts += stuttometer::ms_to_qpc_delta(8.33, qpc_freq);
+        bool k_norm = engine.on_kernel_frame_stall(5555, 6666, 8.33, k_ts, 0x1234, 0);
+        STUTTO_ASSERT(!k_norm);
+    }
+    STUTTO_ASSERT(engine.filtered_reports() == 1);
+
+    // 3b. Kernel stutter candidate (20.0 ms relative spike over 8.33 ms baseline,
+    // missed = round(20.0 / 16.666) = 1 < 2 minimum floor)
     // Must be rejected by floor and recorded with FilterKind::VBLANK_FLOOR
-    bool k1 = engine.on_kernel_frame_stall(5555, 6666, 16.67, base_qpc + 10000000ULL, 0x1234, 0);
+    k_ts += stuttometer::ms_to_qpc_delta(20.0, qpc_freq);
+    bool k1 = engine.on_kernel_frame_stall(5555, 6666, 20.0, k_ts, 0x1234, 0);
     STUTTO_ASSERT(!k1);
     STUTTO_ASSERT(engine.filtered_reports() == 2);
 
@@ -1437,6 +1452,465 @@ static void test_adaptive_probe_window_coupling() {
     std::cout << "  -> Adaptive probe window coupling (D5) PASSED.\n";
 }
 
+static void test_dxgi_duplicate_mpo_stop_preserves_canonical_boundary_high_fps() {
+    std::cout << "[TEST] Validating duplicate MPO Stop (56) preserves canonical 43-Stop boundary at 333 FPS (C1-3)...\n";
+
+    const uint64_t qpc_freq = 10000000ULL; // 10 MHz synthetic
+    stuttometer::FlightRecorder recorder(1024);
+    stuttometer::TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    trig_cfg.vblank_interval_ms = 5.0; // 200 Hz -> dup_max_us = 2500 us
+    trig_cfg.present_threshold_ms = 5.0;
+    trig_cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+    trig_cfg.pacing_profile = stuttometer::PacingProfile::AUTO_ADAPTIVE;
+    trig_cfg.cooldown_ms = 100.0;
+    stuttometer::TriggerEngine engine(trig_cfg, qpc_freq);
+
+    stuttometer::EtwSessionConfig cfg{};
+    cfg.enable_dxgi = true;
+    stuttometer::EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    const uint32_t pid = 1234;
+    const uint32_t tid_std = 100;
+    const uint32_t tid_mpo = 200;
+    const uint64_t swapchain = 0x00007FF7DEAD0001ULL;
+
+    // 333 FPS = 3.0 ms per frame = 30,000 ticks at 10 MHz.
+    // Standard 43-Stop at T + 0.5 ms; duplicate MPO 56-Stop at T + 1.5 ms (+1.0 ms < 2.5 ms dup_max_us).
+    // Next frame's 43-Stop arrives at T + 3.5 ms (3.0 ms after prior 43-Stop, but only 2.0 ms after prior 56-Stop!).
+    const uint64_t frame_ticks = 30000;
+    const uint64_t start_qpc = 10000000ULL;
+    uint64_t t = start_qpc;
+    constexpr int FRAMES = 20;
+
+    for (int i = 0; i < FRAMES; ++i) {
+        push_present_start(mgr, 42, pid, tid_std, t, swapchain);
+        push_present_stop (mgr, 43, pid, tid_std, t + 5000);
+
+        push_present_start(mgr, 55, pid, tid_mpo, t + 10000, swapchain);
+        push_present_stop (mgr, 56, pid, tid_mpo, t + 15000);
+
+        t += frame_ticks;
+    }
+
+    uint64_t drops = 0;
+    auto snap = recorder.snapshot(start_qpc, t + frame_ticks, &drops);
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(snap.size() == FRAMES * 2);
+
+    int std_count = 0;
+    int mpo_count = 0;
+    for (const auto& rec : snap) {
+        const bool is_dup = (rec.flags & stuttometer::EventFlags::DXGI_DUPLICATE_PRESENT_PATH) != 0;
+        if (rec.tid == tid_mpo) {
+            STUTTO_ASSERT(is_dup);
+            ++mpo_count;
+        } else {
+            STUTTO_ASSERT(rec.tid == tid_std);
+            STUTTO_ASSERT(!is_dup);
+            if (std_count >= 1) {
+                // Frame 0 has has_prev == false (api_dur_us = 500); frames 1..19 must measure ~3000 us (not 2000 us)
+                STUTTO_ASSERT(rec.duration_us >= 2998 && rec.duration_us <= 3002);
+            }
+            ++std_count;
+        }
+    }
+    STUTTO_ASSERT(std_count == FRAMES);
+    STUTTO_ASSERT(mpo_count == FRAMES);
+
+    const uint64_t sc_key = stuttometer::make_swapchain_key(pid, swapchain);
+    const double baseline_ms = engine.current_stream_baseline_ms_for_test(sc_key, pid, 0);
+    STUTTO_ASSERT(baseline_ms >= 2.8 && baseline_ms <= 3.2);
+
+    mgr.set_running_for_test(false);
+    std::cout << "  -> High-FPS duplicate MPO boundary preservation (baseline=" << baseline_ms << " ms) PASSED.\n";
+}
+
+static void test_kernel_frame_stall_benchmark_suppression_and_non_finite() {
+    std::cout << "[TEST] Validating on_kernel_frame_stall benchmark ingest, COOLDOWN suppression & non-finite guard (C2-1)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 5555;
+    cfg.vblank_interval_ms = 16.666;
+    cfg.kernel_frame_stall_min_missed_vblanks = 2;
+    cfg.present_threshold_ms = 16.67;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+    cfg.spike_multiplier = 2.0;
+    cfg.min_spike_delta_ms = 4.0;
+    cfg.window_post_ms = 30.0;
+    cfg.cooldown_ms = 1000.0;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(5555);
+    engine.set_benchmark_sink(&benchmark);
+
+    // Advance past 1s attach grace AFTER TriggerEngine construction
+    uint64_t k_ts = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(1500.0, qpc_freq);
+    const uint64_t flip_key = stuttometer::make_flip_key(0, 0, 5555);
+
+    // 10 normal 8.33ms frames: must ingest into benchmark and emit zero VBLANK_FLOOR filters
+    for (int i = 0; i < 10; ++i) {
+        k_ts += stuttometer::ms_to_qpc_delta(8.33, qpc_freq);
+        STUTTO_ASSERT(!engine.on_kernel_frame_stall(5555, 6666, 8.33, k_ts, flip_key, 0));
+    }
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    auto s1 = benchmark.get_summary();
+    STUTTO_ASSERT(s1.total_frames == 10);
+    STUTTO_ASSERT(s1.minor_stutters == 0);
+
+    // Trigger valid 40ms stall -> COLLECTING_POST -> force COOLDOWN via on_report_completed
+    k_ts += stuttometer::ms_to_qpc_delta(40.0, qpc_freq);
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(5555, 6666, 40.0, k_ts, flip_key, 0));
+    engine.on_report_completed(k_ts);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COOLDOWN);
+
+    // While in COOLDOWN, send a below-floor stutter candidate (20ms > 2x 8.33ms, missed=1 < 2):
+    // must be suppressed (suppressed_trigger_count == 1) without recording VBLANK_FLOOR
+    k_ts += stuttometer::ms_to_qpc_delta(20.0, qpc_freq);
+    STUTTO_ASSERT(!engine.on_kernel_frame_stall(5555, 6666, 20.0, k_ts, flip_key, 0));
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    STUTTO_ASSERT(engine.suppressed_trigger_count() == 1);
+
+    // Expire cooldown back to ARMED
+    stuttometer::TriggerInfo tmp{};
+    uint64_t fq = 0, tq = 0;
+    k_ts += stuttometer::ms_to_qpc_delta(1500.0, qpc_freq);
+    STUTTO_ASSERT(!engine.poll_state(k_ts, tmp, fq, tq));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+
+    const uint64_t frames_before = benchmark.get_summary().total_frames;
+    const double bad_vals[5] = {
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        0.0,
+        -5.0
+    };
+    for (double v : bad_vals) {
+        k_ts += stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+        STUTTO_ASSERT(!engine.on_kernel_frame_stall(5555, 6666, v, k_ts, flip_key, 0));
+    }
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    STUTTO_ASSERT(benchmark.get_summary().total_frames == frames_before);
+
+    engine.set_benchmark_sink(nullptr);
+    std::cout << "  -> on_kernel_frame_stall benchmark ingest, COOLDOWN suppression & non-finite guard (C2-1) PASSED.\n";
+}
+
+static void test_kernel_gpu_upgrade_in_hybrid_and_dynamic_modes_unwarmed_flip_key() {
+    std::cout << "[TEST] Validating COLLECTING_POST GPU upgrade in HYBRID & DYNAMIC_ONLY with un-warmed flip_key (C2-3)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    const stuttometer::FrameTriggerMode modes[2] = {
+        stuttometer::FrameTriggerMode::HYBRID,
+        stuttometer::FrameTriggerMode::DYNAMIC_ONLY
+    };
+
+    for (auto mode : modes) {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_pid = 4242;
+        cfg.frame_trigger_mode = mode;
+        cfg.present_threshold_ms = 16.67;
+        cfg.vblank_interval_ms = 16.666;
+        cfg.kernel_frame_stall_min_missed_vblanks = 2;
+        cfg.spike_multiplier = 2.0;
+        cfg.min_spike_delta_ms = 4.0;
+        cfg.window_post_ms = 30.0;
+        cfg.cooldown_ms = 500.0;
+        cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+        uint64_t ts = stuttometer::get_current_qpc();
+        const uint64_t dxgi_key = 0xAA01ULL;
+        const uint64_t unwarmed_flip_key = 0xBB02ULL;
+
+        // Warm up DXGI stream (10 frames @ 8.0 ms)
+        for (int i = 0; i < 10; ++i) {
+            ts += stuttometer::ms_to_qpc_delta(8.0, qpc_freq);
+            STUTTO_ASSERT(!engine.on_dxgi_present(4242, 100, 8.0, ts, dxgi_key, 1));
+        }
+
+        // Fire DXGI relative spike (25.0 ms) -> COLLECTING_POST
+        ts += stuttometer::ms_to_qpc_delta(25.0, qpc_freq);
+        STUTTO_ASSERT(engine.on_dxgi_present(4242, 100, 25.0, ts, dxgi_key, 1));
+        STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
+
+        // Below-vblank-floor kernel event (20.0 ms, missed=1 < 2) on un-warmed flip_key: must NOT record VBLANK_FLOOR
+        STUTTO_ASSERT(!engine.on_kernel_frame_stall(4242, 700, 20.0, ts + 1000, unwarmed_flip_key, 4));
+        STUTTO_ASSERT(engine.filtered_reports() == 0);
+
+        // Eligible 45.0 ms kernel stall on un-warmed flip_key -> upgrades staged payload
+        STUTTO_ASSERT(engine.on_kernel_frame_stall(4242, 777, 45.0, ts + 2000, unwarmed_flip_key, 5));
+
+        // Smaller eligible 35.0 ms stall -> still returns true, preserves larger 45.0 ms staged payload
+        STUTTO_ASSERT(engine.on_kernel_frame_stall(4242, 888, 35.0, ts + 3000, unwarmed_flip_key, 6));
+
+        // Poll anchored after on_dxgi_present (> 350ms probe window, < 5000ms watchdog)
+        stuttometer::TriggerInfo trig{};
+        uint64_t fq = 0, tq = 0;
+        const uint64_t poll_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(400.0, qpc_freq);
+        STUTTO_ASSERT(engine.poll_state(poll_qpc, trig, fq, tq));
+        STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::KERNEL_FRAME_STALL);
+        STUTTO_ASSERT(std::abs(trig.duration_ms - 45.0) < 0.01);
+        STUTTO_ASSERT(trig.target_tid == 777);
+        STUTTO_ASSERT(trig.cpu_index == 5);
+        STUTTO_ASSERT(trig.spike_ratio > 5.0);
+        engine.on_report_completed(poll_qpc);
+    }
+
+    std::cout << "  -> COLLECTING_POST GPU upgrade in HYBRID & DYNAMIC_ONLY (C2-3) PASSED.\n";
+}
+
+static void test_staged_gpu_payload_isolation_across_cycles_and_non_dxgi_sources() {
+    std::cout << "[TEST] Validating staged_gpu_payload_ isolation across cycles & non-DXGI sources (C2-4)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+
+    // Subtest 1: Cross-cycle clear on on_report_completed
+    {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_pid = 4242;
+        cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+        cfg.present_threshold_ms = 5.0;
+        cfg.vblank_interval_ms = 16.666;
+        cfg.kernel_frame_stall_min_missed_vblanks = 1;
+        cfg.dwm_min_missed_vblanks = 1;
+        cfg.window_post_ms = 30.0;
+        cfg.cooldown_ms = 100.0;
+        cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+        uint64_t t = stuttometer::get_current_qpc();
+
+        auto stage_and_abort = [&]() {
+            STUTTO_ASSERT(engine.on_dxgi_present(4242, 100, 20.0, t, 0x1001ULL, 0));
+            STUTTO_ASSERT(engine.on_kernel_frame_stall(4242, 777, 45.0, t + 1000, 0x2002ULL, 3));
+            engine.on_report_completed(t + 2000);
+            t += stuttometer::ms_to_qpc_delta(200.0, qpc_freq);
+            stuttometer::TriggerInfo dummy{};
+            uint64_t fq = 0, tq = 0;
+            STUTTO_ASSERT(!engine.poll_state(t, dummy, fq, tq));
+            STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+        };
+
+        // 1a: AUDIO_GLITCH must not be corrupted into KERNEL_FRAME_STALL
+        stage_and_abort();
+        STUTTO_ASSERT(engine.on_audio_glitch(4242, 200, 2, t, 1));
+        {
+            stuttometer::TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+            STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::AUDIO_GLITCH);
+            STUTTO_ASSERT(trig.duration_ms == 0.0);
+            engine.on_report_completed(poll_t);
+            t = poll_t + stuttometer::ms_to_qpc_delta(200.0, qpc_freq);
+            STUTTO_ASSERT(!engine.poll_state(t, trig, fq, tq));
+        }
+
+        // 1b: DWM_GLITCH must not be corrupted into KERNEL_FRAME_STALL
+        stage_and_abort();
+        STUTTO_ASSERT(engine.on_dwm_glitch(4242, 300, 1, 16.67, t, 2));
+        {
+            stuttometer::TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+            STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::DWM_GLITCH);
+            STUTTO_ASSERT(std::abs(trig.duration_ms - 16.67) < 0.01);
+            engine.on_report_completed(poll_t);
+            t = poll_t + stuttometer::ms_to_qpc_delta(200.0, qpc_freq);
+            STUTTO_ASSERT(!engine.poll_state(t, trig, fq, tq));
+        }
+
+        // 1c: Subsequent smaller DXGI_PRESENT_STUTTER (10.0 ms) must NOT inherit stale 45.0 ms payload
+        stage_and_abort();
+        STUTTO_ASSERT(engine.on_dxgi_present(4242, 100, 10.0, t, 0x1001ULL, 0));
+        {
+            stuttometer::TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+            STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::DXGI_PRESENT_STUTTER);
+            STUTTO_ASSERT(std::abs(trig.duration_ms - 10.0) < 0.01);
+            engine.on_report_completed(poll_t);
+        }
+    }
+
+    // Subtest 2: Fresh TriggerEngine (no prior DXGI) rejects kernel stall during AUDIO_GLITCH & DWM_GLITCH COLLECTING_POST
+    {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_pid = 4242;
+        cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+        cfg.present_threshold_ms = 16.67;
+        cfg.vblank_interval_ms = 16.666;
+        cfg.kernel_frame_stall_min_missed_vblanks = 1;
+        cfg.dwm_min_missed_vblanks = 1;
+        cfg.window_post_ms = 30.0;
+        cfg.cooldown_ms = 100.0;
+        cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+        uint64_t t = stuttometer::get_current_qpc();
+
+        // During AUDIO_GLITCH COLLECTING_POST
+        STUTTO_ASSERT(engine.on_audio_glitch(4242, 200, 2, t, 1));
+        STUTTO_ASSERT(!engine.on_kernel_frame_stall(4242, 777, 45.0, t + 1000, 0x2002ULL, 3));
+        STUTTO_ASSERT(engine.suppressed_trigger_count() == 1);
+        {
+            stuttometer::TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+            STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::AUDIO_GLITCH);
+            engine.on_report_completed(poll_t);
+            t = poll_t + stuttometer::ms_to_qpc_delta(200.0, qpc_freq);
+            STUTTO_ASSERT(!engine.poll_state(t, trig, fq, tq));
+        }
+
+        // During DWM_GLITCH COLLECTING_POST
+        STUTTO_ASSERT(engine.on_dwm_glitch(4242, 300, 1, 16.67, t, 2));
+        STUTTO_ASSERT(!engine.on_kernel_frame_stall(4242, 777, 45.0, t + 1000, 0x2002ULL, 3));
+        STUTTO_ASSERT(engine.suppressed_trigger_count() == 2);
+        {
+            stuttometer::TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+            STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::DWM_GLITCH);
+            engine.on_report_completed(poll_t);
+        }
+    }
+
+    std::cout << "  -> staged_gpu_payload_ isolation across cycles & non-DXGI sources (C2-4) PASSED.\n";
+}
+
+static void test_dwm_glitch_symmetric_suppression_before_vblank_floor() {
+    std::cout << "[TEST] Validating on_dwm_glitch symmetric suppression before VBLANK_FLOOR (C2-10)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.dwm_min_missed_vblanks = 2;
+    cfg.vblank_interval_ms = 16.666;
+    cfg.window_post_ms = 30.0;
+    cfg.cooldown_ms = 1000.0;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    const uint64_t t0 = stuttometer::get_current_qpc();
+
+    // Fire valid DWM glitch -> COLLECTING_POST
+    STUTTO_ASSERT(engine.on_dwm_glitch(888, 999, 2, 33.34, t0, 0));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
+
+    // Below-count and below-duration DWM glitches during COLLECTING_POST: suppressed, NOT VBLANK_FLOOR
+    STUTTO_ASSERT(!engine.on_dwm_glitch(888, 999, 1, 16.67, t0 + stuttometer::ms_to_qpc_delta(1.0, qpc_freq), 0));
+    STUTTO_ASSERT(!engine.on_dwm_glitch(888, 999, 2, 5.0, t0 + stuttometer::ms_to_qpc_delta(2.0, qpc_freq), 0));
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    STUTTO_ASSERT(engine.suppressed_trigger_count() == 2);
+
+    // Transition to COOLDOWN
+    stuttometer::TriggerInfo trig{};
+    uint64_t fq = 0, tq = 0;
+    const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+    STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+    engine.on_report_completed(poll_t);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COOLDOWN);
+
+    // Below-count DWM glitch during COOLDOWN: suppressed, NOT VBLANK_FLOOR
+    STUTTO_ASSERT(!engine.on_dwm_glitch(888, 999, 1, 16.67, poll_t + stuttometer::ms_to_qpc_delta(5.0, qpc_freq), 0));
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    STUTTO_ASSERT(engine.suppressed_trigger_count() == 3);
+
+    std::cout << "  -> on_dwm_glitch symmetric suppression before VBLANK_FLOOR (C2-10) PASSED.\n";
+}
+
+static void test_monitor_all_per_pid_dxgi_isolation_and_eviction() {
+    std::cout << "[TEST] Validating Monitor-All per-PID DXGI isolation & stale eviction (C2-11)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 0;
+    cfg.target_process_name = "";
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+    cfg.present_threshold_ms = 16.67;
+    cfg.vblank_interval_ms = 16.666;
+    cfg.kernel_frame_stall_min_missed_vblanks = 1;
+    cfg.window_post_ms = 0.0;
+    cfg.cooldown_ms = 100.0;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    const uint64_t t0 = stuttometer::get_current_qpc();
+
+    // Background DXGI app PID 1001 presents normally
+    STUTTO_ASSERT(!engine.on_dxgi_present(1001, 1, 10.0, t0, 0x1001ULL, 0));
+
+    // PID 1001 kernel stall is suppressed by PID 1001's active DXGI
+    STUTTO_ASSERT(!engine.on_kernel_frame_stall(1001, 1, 40.0, t0 + stuttometer::ms_to_qpc_delta(10.0, qpc_freq), 0xA001ULL, 0));
+
+    // Non-DXGI app PID 2002 kernel stall MUST trigger (not suppressed by PID 1001)
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(2002, 2, 40.0, t0 + stuttometer::ms_to_qpc_delta(10.0, qpc_freq), 0xA002ULL, 0));
+
+    stuttometer::TriggerInfo trig{};
+    uint64_t fq = 0, tq = 0;
+    const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(400.0, qpc_freq);
+    STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+    STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::KERNEL_FRAME_STALL);
+    STUTTO_ASSERT(trig.target_pid == 2002);
+    engine.on_report_completed(poll_t);
+
+    // Expire cooldown -> ARMED
+    const uint64_t armed_t = poll_t + stuttometer::ms_to_qpc_delta(200.0, qpc_freq);
+    STUTTO_ASSERT(!engine.poll_state(armed_t, trig, fq, tq));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+
+    // Evict stale entries (> 30s) -> PID 1001 removed from dxgi_pid_timestamps_
+    engine.evict_stale_pacing_entries(
+        t0 + stuttometer::ms_to_qpc_delta(35000.0, qpc_freq),
+        stuttometer::ms_to_qpc_delta(30000.0, qpc_freq)
+    );
+
+    // Inject PID 1001 kernel stall at t0 + 100ms (strictly inside 2s staleness window):
+    // ONLY succeeds if PID 1001 was genuinely evicted from dxgi_pid_timestamps_
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(1001, 1, 40.0, t0 + stuttometer::ms_to_qpc_delta(100.0, qpc_freq), 0xA001ULL, 0));
+
+    std::cout << "  -> Monitor-All per-PID DXGI isolation & stale eviction (C2-11) PASSED.\n";
+}
+
+static void test_dwm_glitch_non_finite_duration_rejected() {
+    std::cout << "[TEST] Validating on_dwm_glitch non-finite & non-positive duration guard (C2-12)...\n";
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.dwm_min_missed_vblanks = 1;
+    cfg.vblank_interval_ms = 16.666;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    const uint64_t t0 = stuttometer::get_current_qpc();
+
+    const double bad_vals[5] = {
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        0.0,
+        -10.0
+    };
+    for (int i = 0; i < 5; ++i) {
+        STUTTO_ASSERT(!engine.on_dwm_glitch(888, 999, 2, bad_vals[i], t0 + static_cast<uint64_t>(i) * 1000ULL, 0));
+    }
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    STUTTO_ASSERT(engine.suppressed_trigger_count() == 0);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+
+    std::cout << "  -> on_dwm_glitch non-finite duration guard (C2-12) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Kernel Present & GPU Tracking Tests ===\n";
     try {
@@ -1460,6 +1934,13 @@ int main() {
         test_hybrid_static_floor_adaptive_high_refresh();
         test_missed_vblank_floors();
         test_adaptive_probe_window_coupling();
+        test_dxgi_duplicate_mpo_stop_preserves_canonical_boundary_high_fps();
+        test_kernel_frame_stall_benchmark_suppression_and_non_finite();
+        test_kernel_gpu_upgrade_in_hybrid_and_dynamic_modes_unwarmed_flip_key();
+        test_staged_gpu_payload_isolation_across_cycles_and_non_dxgi_sources();
+        test_dwm_glitch_symmetric_suppression_before_vblank_floor();
+        test_monitor_all_per_pid_dxgi_isolation_and_eviction();
+        test_dwm_glitch_non_finite_duration_rejected();
         std::cout << ">>> All Kernel Present & GPU Tracking tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
