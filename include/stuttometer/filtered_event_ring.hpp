@@ -4,7 +4,8 @@
 #include <atomic>
 #include <memory>
 #include <cstddef>
-#include "privilege_utils.hpp"
+#include <cstring>
+#include <type_traits>
 #include "fixed_table.hpp"
 
 namespace stuttometer {
@@ -33,29 +34,46 @@ static_assert(alignof(FilteredEvent) == 8, "FilteredEvent must be 8-byte aligned
 static_assert(offsetof(FilteredEvent, qpc_timestamp) == 0);
 static_assert(offsetof(FilteredEvent, severity) == 44);
 static_assert(offsetof(FilteredEvent, filter_kind) == 46);
+static_assert(std::is_trivially_copyable_v<FilteredEvent>,
+              "FilteredEvent must be trivially copyable for atomic-word seqlock transfer");
+static_assert(sizeof(FilteredEvent) % sizeof(uint64_t) == 0,
+              "FilteredEvent size must be a multiple of 8 bytes");
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "64-bit atomics must be lock-free on target architecture");
 
 class FilteredEventRing {
 public:
     static constexpr size_t CAPACITY = 256;
     static constexpr size_t MASK = CAPACITY - 1;
     static constexpr size_t MAX_READ_SPINS = 64;
+    static constexpr size_t MAX_POP_ATTEMPTS = CAPACITY * 2;
+    static constexpr size_t PAYLOAD_WORDS = sizeof(FilteredEvent) / sizeof(uint64_t);
+
+    static_assert((CAPACITY & (CAPACITY - 1)) == 0,
+                  "FilteredEventRing::CAPACITY must be a power of 2");
+    static_assert(PAYLOAD_WORDS == 7,
+                  "FilteredEvent must occupy exactly 7 64-bit words");
 
     void push(const FilteredEvent& ev) noexcept {
         const uint64_t w = write_pos_.fetch_add(1, std::memory_order_relaxed);
         Cell& cell = ring_[w & MASK];
 
-        // Fast-path drop if we've been lapped before we even started.
-        // Note: pop() visits every ticket 0..write_pos_-1 and increments dropped_filtered_
-        // when it observes seq1 > expected_ready, so push() must not also increment it.
-        const uint64_t cur_w = write_pos_.load(std::memory_order_acquire);
-        if (cur_w > w && (cur_w - w) >= CAPACITY) {
+        // Fast-path drop if a newer generation has already been issued for this slot
+        // (ticket w + CAPACITY exists iff write_pos_ >= w + CAPACITY + 1, i.e. cur_w - w > CAPACITY).
+        // pop() accounts for dropped tickets via seq1 > expected_ready or the (cur_w - r) > CAPACITY
+        // wraparound check inside seq1 < expected_writing, so push() must not also increment dropped_filtered_.
+        const uint64_t cur_w = write_pos_.load(std::memory_order_relaxed);
+        if (cur_w > w && (cur_w - w) > CAPACITY) {
             return;
         }
+
+        uint64_t words[PAYLOAD_WORDS];
+        std::memcpy(words, &ev, sizeof(FilteredEvent));
 
         const uint64_t writing_seq = (w * 2) + 1;
         const uint64_t ready_seq   = (w * 2) + 2;
 
-        uint64_t seq_val = cell.sequence.load(std::memory_order_acquire);
+        uint64_t seq_val = cell.sequence.load(std::memory_order_relaxed);
         constexpr size_t MAX_SPINS = 256;
         size_t spins = 0;
 
@@ -72,30 +90,40 @@ public:
                     // so a delayed older abandoner cannot regress a newer generation and pop() won't stall.
                     auto& ab_slot = abandoned_ticket_[w & MASK];
                     const uint64_t ab_val = w + 1;
-                    uint64_t prev = ab_slot.load(std::memory_order_acquire);
+                    uint64_t prev = ab_slot.load(std::memory_order_relaxed);
                     while (prev < ab_val &&
-                           !ab_slot.compare_exchange_weak(prev, ab_val, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                           !ab_slot.compare_exchange_weak(
+                               prev, ab_val, std::memory_order_release, std::memory_order_relaxed)) {
                     }
                     return;
                 }
                 cpu_pause();
-                seq_val = cell.sequence.load(std::memory_order_acquire);
+                seq_val = cell.sequence.load(std::memory_order_relaxed);
                 continue;
             }
-            if (cell.sequence.compare_exchange_weak(seq_val, writing_seq, std::memory_order_acq_rel)) {
-                // Claimed. Publish inside the success path.
-                cell.event = ev;
+            if (cell.sequence.compare_exchange_weak(
+                    seq_val, writing_seq, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                // Claimed. Fence before payload writes (Boehm C++20 seqlock) and publish inside success path.
+                std::atomic_thread_fence(std::memory_order_release);
+                for (size_t i = 0; i < PAYLOAD_WORDS; ++i) {
+                    cell.payload[i].store(words[i], std::memory_order_relaxed);
+                }
                 cell.sequence.store(ready_seq, std::memory_order_release);
                 return;
             }
-            // CAS failed; seq_val holds the current value. Loop re-evaluates.
+            // CAS failed (spurious or older writer changed seq_val); re-check lapped state to shrink zombie window.
+            const uint64_t retry_w = write_pos_.load(std::memory_order_relaxed);
+            if (retry_w > w && (retry_w - w) > CAPACITY) {
+                return;
+            }
+            cpu_pause();
         }
     }
 
     bool pop(FilteredEvent& out) noexcept {
-        for (;;) {
+        for (size_t attempts = 0; attempts < MAX_POP_ATTEMPTS; ++attempts) {
             const uint64_t r = read_pos_.load(std::memory_order_relaxed);
-            const uint64_t w = write_pos_.load(std::memory_order_acquire);
+            const uint64_t w = write_pos_.load(std::memory_order_relaxed);
             if (r >= w) return false;
 
             Cell& cell = ring_[r & MASK];
@@ -122,17 +150,17 @@ public:
                     s = cell.sequence.load(std::memory_order_acquire);
                 }
                 if (s < expected_writing) {
-                    const uint64_t cur_w = write_pos_.load(std::memory_order_acquire);
-                    if (cur_w > r && (cur_w - r) >= CAPACITY) {
-                        const uint64_t safe_r = cur_w - CAPACITY + 1;
-                        dropped_filtered_.fetch_add(safe_r - r, std::memory_order_relaxed);
+                    const uint64_t cur_w = write_pos_.load(std::memory_order_relaxed);
+                    if (cur_w > r && (cur_w - r) > CAPACITY) {
+                        const uint64_t safe_r = cur_w - CAPACITY;
+                        add_dropped(safe_r - r);
                         read_pos_.store(safe_r, std::memory_order_release);
                         continue;
                     }
                     // Exact-match abandoned ticket check (encoded as ticket + 1):
                     // only advance past r if its own producer explicitly abandoned it on spin-timeout.
                     if (abandoned_ticket_[r & MASK].load(std::memory_order_acquire) == (r + 1)) {
-                        dropped_filtered_.fetch_add(1, std::memory_order_relaxed);
+                        add_dropped(1);
                         read_pos_.store(r + 1, std::memory_order_release);
                         continue;
                     }
@@ -145,22 +173,28 @@ public:
                 continue;
             }
 
-            std::atomic_thread_fence(std::memory_order_acquire);
-            FilteredEvent tmp = cell.event;
+            uint64_t words[PAYLOAD_WORDS];
+            for (size_t i = 0; i < PAYLOAD_WORDS; ++i) {
+                words[i] = cell.payload[i].load(std::memory_order_relaxed);
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
 
+            // Keep acquire on seq2: on mismatch, it synchronizes-with the lapping producer's
+            // CAS(acq_rel) so advance_past_lapped()'s write_pos_.load(relaxed) observes cur_w > r + CAPACITY.
             const uint64_t seq2 = cell.sequence.load(std::memory_order_acquire);
             if (seq2 != seq1) {
                 advance_past_lapped(r);
                 continue;
             }
 
-            out = tmp;
+            std::memcpy(&out, words, sizeof(FilteredEvent));
             read_pos_.store(r + 1, std::memory_order_release);
             return true;
         }
+        return false;
     }
 
+    /// Returns consumer-observed drops accumulated during pop() (0 if no consumer drains the ring).
     uint64_t dropped_filtered() const noexcept {
         return dropped_filtered_.load(std::memory_order_relaxed);
     }
@@ -170,7 +204,12 @@ public:
         ring_[idx & MASK].sequence.store(seq, std::memory_order_release);
     }
     void set_cell_event_for_test(size_t idx, const FilteredEvent& ev) noexcept {
-        ring_[idx & MASK].event = ev;
+        uint64_t words[PAYLOAD_WORDS];
+        std::memcpy(words, &ev, sizeof(FilteredEvent));
+        Cell& cell = ring_[idx & MASK];
+        for (size_t i = 0; i < PAYLOAD_WORDS; ++i) {
+            cell.payload[i].store(words[i], std::memory_order_relaxed);
+        }
     }
     uint64_t get_cell_sequence_for_test(size_t idx) const noexcept {
         return ring_[idx & MASK].sequence.load(std::memory_order_acquire);
@@ -189,19 +228,26 @@ public:
     }
 
 private:
+    /// Single-consumer drop counter increment (avoids atomic RMW on x86-64).
+    void add_dropped(uint64_t delta) noexcept {
+        dropped_filtered_.store(
+            dropped_filtered_.load(std::memory_order_relaxed) + delta,
+            std::memory_order_relaxed);
+    }
+
     /// Advances read_pos_ past a lapped/torn slot, fast-forwarding to the oldest
-    /// un-lapped ticket when write_pos_ is at least CAPACITY ahead of r.
+    /// un-lapped ticket when write_pos_ is more than CAPACITY ahead of r.
     void advance_past_lapped(uint64_t r) noexcept {
-        const uint64_t cur_w = write_pos_.load(std::memory_order_acquire);
-        const uint64_t safe_r = (cur_w > r && (cur_w - r) >= CAPACITY)
-            ? (cur_w - CAPACITY + 1) : (r + 1);
-        dropped_filtered_.fetch_add(safe_r - r, std::memory_order_relaxed);
+        const uint64_t cur_w = write_pos_.load(std::memory_order_relaxed);
+        const uint64_t safe_r = (cur_w > r && (cur_w - r) > CAPACITY)
+            ? (cur_w - CAPACITY) : (r + 1);
+        add_dropped(safe_r - r);
         read_pos_.store(safe_r, std::memory_order_release);
     }
 
     struct alignas(64) Cell {
         std::atomic<uint64_t> sequence{0};
-        FilteredEvent event{};
+        std::atomic<uint64_t> payload[PAYLOAD_WORDS]{};
     };
     static_assert(sizeof(Cell) == 64, "Cell must be exactly one cache line");
 

@@ -301,13 +301,15 @@ def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
                 time.sleep(wait_s)
         last_call = time.monotonic()
 
-    rows = []
+    entries = []
+    pending = []
     for fpath, aname, _ in assets:
         if not os.path.exists(fpath):
             continue
         sha256 = compute_sha256(fpath)
         vt_url = f"https://www.virustotal.com/gui/file/{sha256}"
-        vt_label = "Check on VirusTotal"
+        entry = {"name": aname, "sha256": sha256, "url": vt_url, "label": "Check on VirusTotal", "analysis_id": None}
+        entries.append(entry)
 
         if use_vt:
             try:
@@ -317,43 +319,64 @@ def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
                     stats = data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
                     vt_label = _format_vt_stats(stats)
                     if vt_label != "Pending":
+                        entry["label"] = vt_label
                         print(f"  [VT] {aname}: existing report {vt_label} ({sha256[:12]}...)")
                     else:
-                        print(f"  [VT] {aname}: existing report pending, polling ({sha256[:12]}...)...")
-                        for attempt in range(1, 13):
-                            rate_limit_wait()
-                            p_status, p_data = _vt_request(
-                                f"https://www.virustotal.com/api/v3/files/{sha256}",
-                                vt_api_key,
-                            )
-                            if p_status == 200 and p_data:
-                                p_stats = p_data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
-                                p_label = _format_vt_stats(p_stats)
-                                if p_label != "Pending":
-                                    vt_label = p_label
-                                    print(f"  [VT] {aname}: scan complete -> {vt_label}")
-                                    break
-                            print(f"  [VT] {aname}: waiting for analysis ({attempt}/12)...")
+                        entry["label"] = "Pending"
+                        print(f"  [VT] {aname}: existing report pending ({sha256[:12]}...), queued for polling...")
+                        pending.append(entry)
                 else:
                     print(f"  [VT] Uploading {aname} ({os.path.getsize(fpath)} bytes)...")
                     rate_limit_wait()
-                    analysis_id = _vt_upload_file(fpath, aname, vt_api_key)
-                    for attempt in range(1, 13):
-                        rate_limit_wait()
-                        _, a_data = _vt_request(
-                            f"https://www.virustotal.com/api/v3/analyses/{analysis_id}",
-                            vt_api_key,
-                        )
-                        attrs = a_data.get("data", {}).get("attributes", {})
-                        if attrs.get("status") == "completed":
-                            vt_label = _format_vt_stats(attrs.get("stats", {}))
-                            print(f"  [VT] {aname}: scan complete -> {vt_label}")
-                            break
-                        print(f"  [VT] {aname}: waiting for analysis ({attempt}/12)...")
+                    entry["analysis_id"] = _vt_upload_file(fpath, aname, vt_api_key)
+                    entry["label"] = "Pending"
+                    pending.append(entry)
             except Exception as exc:
-                print(f"  [VT WARNING] {aname}: scan failed ({exc}); falling back to link.")
+                print(f"  [VT WARNING] {aname}: submit failed ({exc}); falling back to link.")
 
-        rows.append(f"| `{aname}` | `{sha256}` | [{vt_label}]({vt_url}) |")
+    # Round-robin poll all pending scans so VT processes them in parallel
+    max_polls = 36  # ~9.5 min worst case at 16 s/call
+    poll_num = 0
+    while pending and poll_num < max_polls:
+        still_pending = []
+        for entry in pending:
+            if poll_num >= max_polls:
+                still_pending.append(entry)
+                continue
+            poll_num += 1
+            aname = entry["name"]
+            sha256 = entry["sha256"]
+            try:
+                rate_limit_wait()
+                if entry["analysis_id"]:
+                    _, a_data = _vt_request(
+                        f"https://www.virustotal.com/api/v3/analyses/{entry['analysis_id']}",
+                        vt_api_key,
+                    )
+                    attrs = a_data.get("data", {}).get("attributes", {})
+                    if attrs.get("status") == "completed":
+                        entry["label"] = _format_vt_stats(attrs.get("stats", {}))
+                        print(f"  [VT] {aname}: scan complete -> {entry['label']}")
+                        continue
+                else:
+                    p_status, p_data = _vt_request(
+                        f"https://www.virustotal.com/api/v3/files/{sha256}",
+                        vt_api_key,
+                    )
+                    if p_status == 200 and p_data:
+                        p_stats = p_data.get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
+                        p_label = _format_vt_stats(p_stats)
+                        if p_label != "Pending":
+                            entry["label"] = p_label
+                            print(f"  [VT] {aname}: scan complete -> {p_label}")
+                            continue
+                print(f"  [VT] {aname}: waiting for analysis ({poll_num}/{max_polls})...")
+                still_pending.append(entry)
+            except Exception as exc:
+                print(f"  [VT WARNING] {aname}: poll failed ({exc}); falling back to link.")
+        pending = still_pending
+
+    rows = [f"| `{e['name']}` | `{e['sha256']}` | [{e['label']}]({e['url']}) |" for e in entries]
 
     if not rows:
         return ""

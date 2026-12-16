@@ -1,6 +1,9 @@
 #include "test_common.hpp"
 #include <limits>
 #include <cstdint>
+#include <new>
+#include <cstdlib>
+#include <chrono>
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/filtered_event_ring.hpp"
 #include "stuttometer/trigger_engine.hpp"
@@ -9,6 +12,43 @@
 #include <vector>
 #include <atomic>
 #include <iostream>
+
+static thread_local bool g_disallow_allocations = false;
+static thread_local bool g_allocation_detected = false;
+
+void* operator new(size_t size) {
+    if (g_disallow_allocations) {
+        g_allocation_detected = true;
+    }
+    void* p = std::malloc(size);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void operator delete(void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete(void* p, size_t) noexcept {
+    std::free(p);
+}
+
+void* operator new[](size_t size) {
+    if (g_disallow_allocations) {
+        g_allocation_detected = true;
+    }
+    void* p = std::malloc(size);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+
+void operator delete[](void* p) noexcept {
+    std::free(p);
+}
+
+void operator delete[](void* p, size_t) noexcept {
+    std::free(p);
+}
 
 using namespace stuttometer;
 
@@ -132,15 +172,20 @@ void test_abandoned_ticket_wraparound_recovery() {
     ring.set_cell_sequence_for_test(1, 4);
     ring.set_read_pos_for_test(0);
 
-    // 1. Before wraparound (cur_w - r < CAPACITY): reader must wait and not advance past r=0.
+    // 1. Before wraparound (cur_w - r <= CAPACITY): reader must wait and not advance past r=0.
     ring.set_write_pos_for_test(2);
     FilteredEvent out{};
     STUTTO_ASSERT(!ring.pop(out));
     STUTTO_ASSERT(ring.get_read_pos_for_test() == 0);
     STUTTO_ASSERT(ring.dropped_filtered() == 0);
 
-    // 2. After wraparound (cur_w - r >= CAPACITY): ticket 0 is definitively abandoned; drop and drain cell 1.
     ring.set_write_pos_for_test(FilteredEventRing::CAPACITY);
+    STUTTO_ASSERT(!ring.pop(out));
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == 0);
+    STUTTO_ASSERT(ring.dropped_filtered() == 0);
+
+    // 2. After wraparound (cur_w - r > CAPACITY): ticket 0 is definitively lapped; drop and drain cell 1.
+    ring.set_write_pos_for_test(FilteredEventRing::CAPACITY + 1);
     STUTTO_ASSERT(ring.pop(out));
     STUTTO_ASSERT(out.qpc_timestamp == 777);
     STUTTO_ASSERT(ring.get_read_pos_for_test() == 2);
@@ -159,18 +204,27 @@ void test_heavily_lapped_fast_forward() {
         ring.push(ev);
     }
 
-    // First pop must fast-forward directly to cur_w - CAPACITY + 1 (ticket OVERRUN + 1)
-    // in a single pass, accounting all skipped slots in dropped_filtered().
+    // First pop must fast-forward directly to cur_w - CAPACITY (ticket OVERRUN)
+    // in a single pass, preserving all CAPACITY newest events and accounting skipped slots.
     FilteredEvent out{};
     STUTTO_ASSERT(ring.pop(out));
-    constexpr uint64_t EXPECTED_FIRST_TICKET = OVERRUN + 1;
+    constexpr uint64_t EXPECTED_FIRST_TICKET = OVERRUN;
     STUTTO_ASSERT(out.qpc_timestamp == EXPECTED_FIRST_TICKET + 1);
     STUTTO_ASSERT(ring.get_read_pos_for_test() == EXPECTED_FIRST_TICKET + 1);
     STUTTO_ASSERT(ring.dropped_filtered() == EXPECTED_FIRST_TICKET);
 
+    // Drain remaining CAPACITY - 1 events (tickets 501..755).
+    for (uint64_t t = EXPECTED_FIRST_TICKET + 1; t < FilteredEventRing::CAPACITY + OVERRUN; ++t) {
+        STUTTO_ASSERT(ring.pop(out));
+        STUTTO_ASSERT(out.qpc_timestamp == t + 1);
+    }
+    STUTTO_ASSERT(!ring.pop(out));
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == FilteredEventRing::CAPACITY + OVERRUN);
+    STUTTO_ASSERT(ring.dropped_filtered() == EXPECTED_FIRST_TICKET);
+
     // Also verify seq1 < expected_writing fast-forward when unstarted slot is lapped by > CAPACITY.
     FilteredEventRing ring2;
-    constexpr uint64_t JUMP_TARGET = OVERRUN + 1;
+    constexpr uint64_t JUMP_TARGET = OVERRUN;
     FilteredEvent ev_target{};
     ev_target.qpc_timestamp = 9999;
     ring2.set_cell_event_for_test(JUMP_TARGET, ev_target);
@@ -448,6 +502,190 @@ void test_abandoned_ticket_spin_timeout_no_stall() {
     std::cout << "  -> Abandoned ticket spin-timeout recovery & exact-match guard PASSED.\n";
 }
 
+void test_exact_capacity_burst_zero_drops() {
+    std::cout << "[TEST] Running test_exact_capacity_burst_zero_drops...\n";
+    FilteredEventRing ring;
+
+    for (uint64_t i = 0; i < FilteredEventRing::CAPACITY; ++i) {
+        FilteredEvent ev{};
+        ev.qpc_timestamp = 1000 + i;
+        ev.target_pid = static_cast<uint32_t>(i);
+        ring.push(ev);
+    }
+
+    FilteredEvent out{};
+    for (uint64_t i = 0; i < FilteredEventRing::CAPACITY; ++i) {
+        STUTTO_ASSERT(ring.pop(out));
+        STUTTO_ASSERT(out.qpc_timestamp == 1000 + i);
+        STUTTO_ASSERT(out.target_pid == static_cast<uint32_t>(i));
+    }
+    STUTTO_ASSERT(!ring.pop(out));
+    STUTTO_ASSERT(ring.dropped_filtered() == 0);
+}
+
+void test_single_lap_preserves_oldest_valid_event() {
+    std::cout << "[TEST] Running test_single_lap_preserves_oldest_valid_event...\n";
+    FilteredEventRing ring;
+
+    for (uint64_t i = 0; i < FilteredEventRing::CAPACITY + 1; ++i) {
+        FilteredEvent ev{};
+        ev.qpc_timestamp = i + 1;
+        ring.push(ev);
+    }
+
+    FilteredEvent out{};
+    STUTTO_ASSERT(ring.pop(out));
+    STUTTO_ASSERT(out.qpc_timestamp == 2); // ticket 1 preserved; only ticket 0 dropped
+    STUTTO_ASSERT(ring.dropped_filtered() == 1);
+
+    for (uint64_t i = 2; i < FilteredEventRing::CAPACITY + 1; ++i) {
+        STUTTO_ASSERT(ring.pop(out));
+        STUTTO_ASSERT(out.qpc_timestamp == i + 1);
+    }
+    STUTTO_ASSERT(!ring.pop(out));
+    STUTTO_ASSERT(ring.dropped_filtered() == 1);
+}
+
+void test_full_ring_consecutive_lapped_cells_drains_cleanly() {
+    std::cout << "[TEST] Running test_full_ring_consecutive_lapped_cells_drains_cleanly...\n";
+    FilteredEventRing ring;
+
+    ring.set_read_pos_for_test(0);
+    ring.set_write_pos_for_test(FilteredEventRing::CAPACITY);
+
+    for (size_t i = 0; i < FilteredEventRing::CAPACITY - 1; ++i) {
+        ring.set_cell_sequence_for_test(i, 10000); // seq1 > expected_ready, cur_w - r <= CAPACITY
+    }
+    FilteredEvent ev_last{};
+    ev_last.qpc_timestamp = 424242;
+    ring.set_cell_event_for_test(FilteredEventRing::CAPACITY - 1, ev_last);
+    ring.set_cell_sequence_for_test(
+        FilteredEventRing::CAPACITY - 1,
+        (FilteredEventRing::CAPACITY - 1) * 2 + 2);
+
+    FilteredEvent out{};
+    STUTTO_ASSERT(ring.pop(out));
+    STUTTO_ASSERT(out.qpc_timestamp == 424242);
+    STUTTO_ASSERT(ring.get_read_pos_for_test() == FilteredEventRing::CAPACITY);
+    STUTTO_ASSERT(ring.dropped_filtered() == FilteredEventRing::CAPACITY - 1);
+}
+
+void test_mpsc_heavy_overrun_seqlock_integrity() {
+    std::cout << "[TEST] Running test_mpsc_heavy_overrun_seqlock_integrity...\n";
+    FilteredEventRing ring;
+    constexpr int NUM_PRODUCERS = 4;
+    constexpr uint64_t EVENTS_PER_PRODUCER = 25000;
+    constexpr uint64_t TOTAL_EVENTS = NUM_PRODUCERS * EVENTS_PER_PRODUCER;
+
+    std::atomic<bool> start{false};
+    std::atomic<int> done_producers{0};
+
+    std::vector<std::thread> producers;
+    producers.reserve(NUM_PRODUCERS);
+    for (int p = 0; p < NUM_PRODUCERS; ++p) {
+        producers.emplace_back([&, p]() {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (uint64_t i = 1; i <= EVENTS_PER_PRODUCER; ++i) {
+                FilteredEvent ev{};
+                ev.qpc_timestamp = i;
+                ev.duration_ms = static_cast<double>(i) * 0.25;
+                ev.baseline_avg_ms = static_cast<double>(p + 1) * 1.5;
+                ev.spike_ratio = static_cast<double>(i % 97) * 0.5;
+                ev.target_pid = static_cast<uint32_t>(1000 + p);
+                ev.target_tid = static_cast<uint32_t>(2000 + (i % 100));
+                ev.reason = static_cast<uint16_t>((p * 7 + i) & 0xFFFF);
+                ev.source = static_cast<uint16_t>((p + 3) & 0xFFFF);
+                ev.severity = static_cast<uint8_t>((i + p) & 0xFF);
+                ev.cpu_index = static_cast<uint8_t>(p);
+                ev.filter_kind = static_cast<uint8_t>(i & 1);
+                ring.push(ev);
+            }
+            done_producers.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    uint64_t popped = 0;
+    std::thread consumer([&]() {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        FilteredEvent out{};
+        while (done_producers.load(std::memory_order_acquire) < NUM_PRODUCERS) {
+            if (ring.pop(out)) {
+                ++popped;
+                const int p = static_cast<int>(out.cpu_index);
+                const uint64_t i = out.qpc_timestamp;
+                STUTTO_ASSERT(p >= 0 && p < NUM_PRODUCERS);
+                STUTTO_ASSERT(i >= 1 && i <= EVENTS_PER_PRODUCER);
+                STUTTO_ASSERT(out.target_pid == static_cast<uint32_t>(1000 + p));
+                STUTTO_ASSERT(out.target_tid == static_cast<uint32_t>(2000 + (i % 100)));
+                STUTTO_ASSERT(out.duration_ms == static_cast<double>(i) * 0.25);
+                STUTTO_ASSERT(out.baseline_avg_ms == static_cast<double>(p + 1) * 1.5);
+                STUTTO_ASSERT(out.spike_ratio == static_cast<double>(i % 97) * 0.5);
+                STUTTO_ASSERT(out.reason == static_cast<uint16_t>((p * 7 + i) & 0xFFFF));
+                STUTTO_ASSERT(out.source == static_cast<uint16_t>((p + 3) & 0xFFFF));
+                STUTTO_ASSERT(out.severity == static_cast<uint8_t>((i + p) & 0xFF));
+                STUTTO_ASSERT(out.filter_kind == static_cast<uint8_t>(i & 1));
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+            }
+        }
+        while (ring.pop(out)) {
+            ++popped;
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    for (auto& t : producers) t.join();
+    consumer.join();
+
+    STUTTO_ASSERT(popped + ring.dropped_filtered() == TOTAL_EVENTS);
+    STUTTO_ASSERT(ring.dropped_filtered() > 0);
+}
+
+void test_push_and_pop_zero_allocations() {
+    std::cout << "[TEST] Running test_push_and_pop_zero_allocations...\n";
+    FilteredEventRing ring;
+
+    // Verify allocation hook fires when enabled.
+    g_allocation_detected = false;
+    g_disallow_allocations = true;
+    void* volatile probe = ::operator new(32);
+    g_disallow_allocations = false;
+    ::operator delete(probe);
+    STUTTO_ASSERT(g_allocation_detected);
+
+    FilteredEvent ev{};
+    ev.qpc_timestamp = 12345;
+    FilteredEvent out{};
+
+    g_allocation_detected = false;
+    g_disallow_allocations = true;
+
+    // 1. Normal push & pop
+    ring.push(ev);
+    STUTTO_ASSERT(ring.pop(out));
+
+    // 2. Fast-path stale push drop & lapped pop fast-forward
+    for (size_t i = 0; i < FilteredEventRing::CAPACITY + 5; ++i) {
+        ring.push(ev);
+    }
+    STUTTO_ASSERT(ring.pop(out));
+
+    // 3. Spin-timeout abandonment in push & abandoned skip in pop
+    const uint64_t r_cur = ring.get_read_pos_for_test();
+    ring.set_write_pos_for_test(r_cur);
+    ring.set_cell_sequence_for_test(r_cur, (r_cur * 2) + 1); // odd in-flight
+    ring.push(ev); // spins 256x and abandons r_cur
+    ring.set_cell_sequence_for_test(r_cur, r_cur * 2); // unstarted (< expected_writing)
+    STUTTO_ASSERT(!ring.pop(out)); // skips abandoned r_cur
+
+    g_disallow_allocations = false;
+    STUTTO_ASSERT(!g_allocation_detected);
+}
+
 int main() {
     try {
         test_filtered_event_layout();
@@ -462,6 +700,11 @@ int main() {
         test_trigger_engine_judder_filtered_stall_exclusion();
         test_saturating_double_to_unsigned_conversions();
         test_abandoned_ticket_spin_timeout_no_stall();
+        test_exact_capacity_burst_zero_drops();
+        test_single_lap_preserves_oldest_valid_event();
+        test_full_ring_consecutive_lapped_cells_drains_cleanly();
+        test_mpsc_heavy_overrun_seqlock_integrity();
+        test_push_and_pop_zero_allocations();
         std::cout << "[PASS] All test_report_filtering tests passed successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
