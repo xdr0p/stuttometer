@@ -24,7 +24,7 @@ void EtwSessionManager::handle_audio_event(PEVENT_RECORD p_event, EtwEventRecord
         rec.payload.audio.error_code = error_code;
         rec.auxiliary_data = glitch_count;
 
-        emit_event(rec);
+        emit_event(rec, true, RingLane::USER);
 
         trigger_engine_.on_audio_glitch(ctx.pid, ctx.tid, glitch_count, ctx.timestamp, ctx.cpu);
     }
@@ -71,7 +71,7 @@ void EtwSessionManager::handle_dwm_event(PEVENT_RECORD p_event, EtwEventRecord& 
         recent_dwm_glitches_qpc_[slot].store(ctx.timestamp, std::memory_order_release);
     }
 
-    emit_event(rec);
+    emit_event(rec, true, RingLane::USER);
 
     if (!is_dedup && missed_vblanks >= 1) {
         trigger_engine_.on_dwm_glitch(ctx.pid, ctx.tid, missed_vblanks, dur_ms, ctx.timestamp, ctx.cpu);
@@ -95,7 +95,7 @@ void EtwSessionManager::handle_power_event(PEVENT_RECORD p_event, EtwEventRecord
                 data_ok = true;
             }
         }
-        emit_event(rec, data_ok);
+        emit_event(rec, data_ok, RingLane::USER);
         return;
     }
 }
@@ -252,7 +252,7 @@ void EtwSessionManager::handle_antimalware_event(PEVENT_RECORD p_event, EtwEvent
                 }
             }
         }
-        emit_event(rec, data_ok);
+        emit_event(rec, data_ok, RingLane::USER);
         return;
     }
 

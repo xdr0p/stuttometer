@@ -48,7 +48,7 @@ void EtwSessionManager::handle_kernel_memory_event(
             std::memcpy(&pages_processed, raw + 8, sizeof(uint64_t));
 
             rec.pid = target_proc;
-            rec.auxiliary_data = pages_processed * PAGE_SIZE_BYTES;
+            rec.auxiliary_data = pages_to_bytes_saturated(pages_processed);
             rec.flags = EventFlags::MEM_WS_TRIM_OUTSWAP;
 
             WorkingSetTrimInFlight start_entry{};
@@ -61,7 +61,7 @@ void EtwSessionManager::handle_kernel_memory_event(
             }
             data_ok = true;
         }
-        emit_event(rec, data_ok);
+        emit_event(rec, data_ok, RingLane::USER);
         return;
     }
     if (ctx.event_id == 10 || ctx.event_id == 11) { // Mdl / Cont Allocation
@@ -80,7 +80,7 @@ void EtwSessionManager::handle_kernel_memory_event(
             rec.flags = EventFlags::MEM_PHYSICAL_CONTIGUOUS;
             data_ok = true;
         }
-        emit_event(rec, data_ok);
+        emit_event(rec, data_ok, RingLane::USER);
         return;
     }
 }

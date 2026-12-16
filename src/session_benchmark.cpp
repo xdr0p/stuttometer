@@ -217,8 +217,10 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
     }
 
     // Latch session start tick on the first accepted frame of this epoch
-    uint64_t expected_tick = 0;
-    session_start_tick_ms_.compare_exchange_strong(expected_tick, GetTickCount64(), std::memory_order_release);
+    if (session_start_tick_ms_.load(std::memory_order_relaxed) == 0) {
+        uint64_t expected_tick = 0;
+        session_start_tick_ms_.compare_exchange_strong(expected_tick, GetTickCount64(), std::memory_order_release);
+    }
 
     const uint64_t ticket = head_.fetch_add(1, std::memory_order_relaxed);
     auto& slot = ring_[ticket % RING_CAPACITY];

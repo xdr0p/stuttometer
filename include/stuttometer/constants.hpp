@@ -5,6 +5,11 @@
 namespace stuttometer {
 
 inline constexpr uint64_t PAGE_SIZE_BYTES = 4096ULL;
+
+[[nodiscard]] constexpr uint64_t pages_to_bytes_saturated(uint64_t pages) noexcept {
+    constexpr uint64_t MAX_PAGES = UINT64_MAX / PAGE_SIZE_BYTES;
+    return (pages > MAX_PAGES) ? UINT64_MAX : (pages * PAGE_SIZE_BYTES);
+}
 inline constexpr uint64_t VIRTUAL_ALLOC_MIN_SEVERE_BYTES = 4ULL * 1024 * 1024;
 inline constexpr uint32_t MIN_BUFFER_SLOTS = 65536;
 inline constexpr uint32_t DEFAULT_BUFFER_SLOTS = 262144;

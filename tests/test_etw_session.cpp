@@ -1098,8 +1098,9 @@ static void test_etw_session_ndjson_streaming() {
     ev_dxgi_stop.BufferContext.ProcessorNumber = 2;
     // 166000 ticks at 10MHz = 16.6ms = 16600 us
     ev_dxgi_stop.EventHeader.TimeStamp.QuadPart = ev_dxgi_start.EventHeader.TimeStamp.QuadPart + 166000;
-    ev_dxgi_stop.UserData = &swapchain;
-    ev_dxgi_stop.UserDataLength = sizeof(swapchain);
+    int32_t present_result = 0; // S_OK
+    ev_dxgi_stop.UserData = &present_result;
+    ev_dxgi_stop.UserDataLength = sizeof(present_result);
 
     EtwSessionManager::on_event_record(&ev_dxgi_stop);
 
@@ -3608,6 +3609,338 @@ static void test_build_provider_context_respects_provider_status() {
     std::cout << "  -> build_provider_context ProviderStatus gating (C1-10) PASSED.\n";
 }
 
+static void test_dxgi_nested_and_interleaved_mpo_pairing() {
+    std::cout << "[TEST] Validating same-thread nested & interleaved DXGI (42/43) + MPO (55/56) pairing...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024, qpc_freq);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionManager mgr(recorder, engine);
+    mgr.set_running_for_test(true);
+
+    struct DxgiStart64 {
+        uint64_t swapchain;
+        uint32_t flags;
+        uint32_t sync_interval;
+    };
+    DxgiStart64 start_payload{ 0xCAFE0001ULL, 0U, 1U };
+    int32_t stop_ok = 0;
+
+    auto send_dxgi = [&](uint16_t id, uint64_t ts, void* data, uint16_t len) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.ProcessId = 1234;
+        ev.EventHeader.ThreadId = 5678;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = data;
+        ev.UserDataLength = len;
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 10ULL * qpc_freq;
+    const uint64_t frame_ticks = ms_to_qpc_delta(16.67, qpc_freq);
+    const uint64_t api_ticks = ms_to_qpc_delta(0.5, qpc_freq);
+
+    // Case A: Nested 42 -> 55 -> 56 -> 43 on the same thread
+    send_dxgi(42, t0, &start_payload, sizeof(start_payload));
+    send_dxgi(55, t0 + 10, &start_payload, sizeof(start_payload));
+    send_dxgi(56, t0 + api_ticks, &stop_ok, sizeof(stop_ok));
+    send_dxgi(43, t0 + api_ticks + 10, &stop_ok, sizeof(stop_ok));
+
+    // Case B: Interleaved 42 -> 55 -> 43 -> 56 on the same thread (next frame)
+    const uint64_t t1 = t0 + frame_ticks;
+    send_dxgi(42, t1, &start_payload, sizeof(start_payload));
+    send_dxgi(55, t1 + 10, &start_payload, sizeof(start_payload));
+    send_dxgi(43, t1 + api_ticks, &stop_ok, sizeof(stop_ok));
+    send_dxgi(56, t1 + api_ticks + 10, &stop_ok, sizeof(stop_ok));
+
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    uint64_t drops = 0;
+    recorder.snapshot(t0, t1 + frame_ticks, snap, &drops);
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(snap.size() == 4);
+    for (const auto& r : snap) {
+        STUTTO_ASSERT(r.payload.dxgi_present.sync_interval == 1U);
+        STUTTO_ASSERT(r.payload.dxgi_present.present_flags == 0U);
+    }
+    // Second stop of each pair (56->43 in Case A, 43->56 in Case B) must carry duplicate flag
+    STUTTO_ASSERT((snap[1].flags & EventFlags::DXGI_DUPLICATE_PRESENT_PATH) != 0);
+    STUTTO_ASSERT((snap[3].flags & EventFlags::DXGI_DUPLICATE_PRESENT_PATH) != 0);
+
+    std::cout << "  -> Nested & interleaved DXGI + MPO pairing PASSED.\n";
+}
+
+static void test_out_of_order_timestamp_non_regression() {
+    std::cout << "[TEST] Validating out-of-order ETW timestamp non-regression on DXGI & DxgKrnl Task 17...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024, qpc_freq);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionManager mgr(recorder, engine);
+    mgr.set_running_for_test(true);
+
+    struct DxgiStart64 { uint64_t swapchain; uint32_t flags; uint32_t sync; };
+    DxgiStart64 start_payload{ 0xBEEF1001ULL, 0U, 0U };
+    int32_t stop_ok = 0;
+
+    auto send_dxgi_pair = [&](uint64_t ts_stop) {
+        EVENT_RECORD s{};
+        s.UserContext = &mgr;
+        s.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        s.EventHeader.EventDescriptor.Id = 42;
+        s.EventHeader.ProcessId = 1234;
+        s.EventHeader.ThreadId = 10;
+        s.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts_stop - 100);
+        s.UserData = &start_payload;
+        s.UserDataLength = sizeof(start_payload);
+        EtwSessionManager::on_event_record(&s);
+
+        EVENT_RECORD e{};
+        e.UserContext = &mgr;
+        e.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        e.EventHeader.EventDescriptor.Id = 43;
+        e.EventHeader.ProcessId = 1234;
+        e.EventHeader.ThreadId = 10;
+        e.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts_stop);
+        e.UserData = &stop_ok;
+        e.UserDataLength = sizeof(stop_ok);
+        EtwSessionManager::on_event_record(&e);
+    };
+
+    const uint64_t t_100 = 10ULL * qpc_freq;
+    const uint64_t t_80  = t_100 - ms_to_qpc_delta(20.0, qpc_freq);
+    const uint64_t t_116 = t_100 + ms_to_qpc_delta(16.67, qpc_freq);
+
+    send_dxgi_pair(t_100);
+    send_dxgi_pair(t_80);   // Out-of-order: must NOT regress last_present_table_
+    send_dxgi_pair(t_116);  // Must measure ~16.67ms from t_100, not ~36.67ms from t_80
+
+    uint8_t task17_buf[40]{};
+    uint32_t vidpn = 0;
+    uint64_t alloc = 0x11223344ULL;
+    std::memcpy(task17_buf + 8, &vidpn, sizeof(vidpn));
+    std::memcpy(task17_buf + 16, &alloc, sizeof(alloc));
+
+    auto send_flip = [&](uint64_t ts) {
+        EVENT_RECORD f{};
+        f.UserContext = &mgr;
+        f.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+        f.EventHeader.EventDescriptor.Task = 17;
+        f.EventHeader.EventDescriptor.Id = 116;
+        f.EventHeader.ProcessId = 1234;
+        f.EventHeader.ThreadId = 11;
+        f.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        f.UserData = task17_buf;
+        f.UserDataLength = sizeof(task17_buf);
+        EtwSessionManager::on_event_record(&f);
+    };
+
+    send_flip(t_100);
+    send_flip(t_80);   // Out-of-order: must NOT regress last_flip_table_
+    send_flip(t_116);  // Must measure ~16.67ms from t_100
+
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    uint64_t drops = 0;
+    recorder.snapshot(t_116 - 10, t_116 + 10, snap, &drops);
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(snap.size() == 2);
+    for (const auto& r : snap) {
+        STUTTO_ASSERT(r.duration_us >= 16000 && r.duration_us <= 17500);
+    }
+
+    std::cout << "  -> Out-of-order timestamp non-regression PASSED.\n";
+}
+
+static void test_dxgi_failed_hresult_present_test_and_sub_us_dedup() {
+    std::cout << "[TEST] Validating DXGI failed HRESULT, DXGI_PRESENT_TEST & <1us dedup...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024, qpc_freq);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionManager mgr(recorder, engine);
+    mgr.set_running_for_test(true);
+
+    struct DxgiStart64 { uint64_t swapchain; uint32_t flags; uint32_t sync; };
+    auto send_pair = [&](uint16_t start_id, uint16_t stop_id, uint32_t flags, int32_t hresult, uint64_t ts) {
+        DxgiStart64 sp{ 0xCAFE2002ULL, flags, 0U };
+        EVENT_RECORD s{};
+        s.UserContext = &mgr;
+        s.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        s.EventHeader.EventDescriptor.Id = start_id;
+        s.EventHeader.ProcessId = 1234;
+        s.EventHeader.ThreadId = 20;
+        s.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        s.UserData = &sp;
+        s.UserDataLength = sizeof(sp);
+        EtwSessionManager::on_event_record(&s);
+
+        EVENT_RECORD e{};
+        e.UserContext = &mgr;
+        e.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        e.EventHeader.EventDescriptor.Id = stop_id;
+        e.EventHeader.ProcessId = 1234;
+        e.EventHeader.ThreadId = 20;
+        e.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts + 10);
+        e.UserData = &hresult;
+        e.UserDataLength = sizeof(hresult);
+        EtwSessionManager::on_event_record(&e);
+    };
+
+    const uint64_t t0 = 10ULL * qpc_freq;
+    // Failed / test presents must NOT enter FlightRecorder
+    send_pair(42, 43, 0U, static_cast<int32_t>(0x887A000A), t0);          // DXGI_ERROR_WAS_STILL_DRAWING
+    send_pair(42, 43, 0U, static_cast<int32_t>(0x087A0001), t0 + 1000);   // DXGI_STATUS_OCCLUDED
+    send_pair(42, 43, 0x1U, 0, t0 + 2000);                                // DXGI_PRESENT_TEST
+
+    // Canonical 43 followed by sub-microsecond 56 (1 tick > 0, < 1 us)
+    const uint64_t t1 = t0 + ms_to_qpc_delta(16.67, qpc_freq);
+    send_pair(42, 43, 0U, 0, t1);
+    send_pair(55, 56, 0U, 0, t1 + 1); // delta = 1 tick (< 1 us -> frametime_us == 0)
+
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    uint64_t drops = 0;
+    recorder.snapshot(t0, t1 + 1000, snap, &drops);
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[0].event_id == 43);
+    STUTTO_ASSERT(snap[1].event_id == 56);
+    STUTTO_ASSERT((snap[1].flags & EventFlags::DXGI_DUPLICATE_PRESENT_PATH) != 0);
+
+    std::cout << "  -> DXGI failed HRESULT, DXGI_PRESENT_TEST & <1us dedup PASSED.\n";
+}
+
+static void test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc() {
+    std::cout << "[TEST] Validating Task 17 guard, page saturation, 32-bit D3D12 PSO, VidMm routing & zero-alloc...\n";
+    STUTTO_ASSERT(pages_to_bytes_saturated(UINT64_MAX) == UINT64_MAX);
+    STUTTO_ASSERT(pages_to_bytes_saturated(2ULL) == 2ULL * PAGE_SIZE_BYTES);
+
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024, qpc_freq);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionManager mgr(recorder, engine);
+    mgr.set_running_for_test(true);
+
+    const uint64_t t0 = 10ULL * qpc_freq;
+
+    g_disallow_allocations = true;
+
+    // 1. Short Task 17 (< 24B): must NOT enter FlightRecorder
+    uint8_t short_buf[8]{};
+    EVENT_RECORD short_flip{};
+    short_flip.UserContext = &mgr;
+    short_flip.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+    short_flip.EventHeader.EventDescriptor.Task = 17;
+    short_flip.EventHeader.EventDescriptor.Id = 116;
+    short_flip.EventHeader.ProcessId = 1234;
+    short_flip.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0);
+    short_flip.UserData = short_buf;
+    short_flip.UserDataLength = sizeof(short_buf);
+    EtwSessionManager::on_event_record(&short_flip);
+
+    // 2. VidMm 367 & Paging 510 -> NDJSON only; VidMm 370 -> FlightRecorder
+    uint8_t vidmm_buf[32]{};
+    uint64_t bytes = 16ULL * 1024ULL * 1024ULL;
+    uint32_t pid = 1234;
+    uint8_t seg_group = 1;
+    std::memcpy(vidmm_buf + 0, &bytes, sizeof(bytes));
+    std::memcpy(vidmm_buf + 24, &pid, sizeof(pid));
+    std::memcpy(vidmm_buf + 30, &seg_group, sizeof(seg_group));
+
+    EVENT_RECORD ev367{};
+    ev367.UserContext = &mgr;
+    ev367.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+    ev367.EventHeader.EventDescriptor.Id = 367;
+    ev367.EventHeader.EventDescriptor.Task = 219;
+    ev367.EventHeader.ProcessId = 1234;
+    ev367.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 10);
+    ev367.UserData = vidmm_buf;
+    ev367.UserDataLength = sizeof(vidmm_buf);
+    EtwSessionManager::on_event_record(&ev367);
+
+    uint8_t paging_buf[64]{};
+    uint64_t max_pages = UINT64_MAX;
+    std::memcpy(paging_buf + 48, &max_pages, sizeof(max_pages));
+    EVENT_RECORD ev510{};
+    ev510.UserContext = &mgr;
+    ev510.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+    ev510.EventHeader.EventDescriptor.Id = 510;
+    ev510.EventHeader.EventDescriptor.Task = 33;
+    ev510.EventHeader.ProcessId = 1234;
+    ev510.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 20);
+    ev510.UserData = paging_buf;
+    ev510.UserDataLength = sizeof(paging_buf);
+    EtwSessionManager::on_event_record(&ev510);
+
+    EVENT_RECORD ev370{};
+    ev370.UserContext = &mgr;
+    ev370.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+    ev370.EventHeader.EventDescriptor.Id = 370;
+    ev370.EventHeader.EventDescriptor.Task = 222;
+    ev370.EventHeader.ProcessId = 1234;
+    ev370.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 30);
+    ev370.UserData = vidmm_buf;
+    ev370.UserDataLength = 28;
+    EtwSessionManager::on_event_record(&ev370);
+
+    // 3. 32-bit WOW64 D3D12 PSO Create (Start/Stop with GUID_NULL ActivityId)
+    uint32_t pso_32_start[2]{ 0x1111U, 0xABCD1234U }; // 2 * 4B -> pso_ptr at +4
+    uint32_t pso_32_stop[1]{ 0xABCD1234U };           // 1 * 4B -> pso_ptr at +0
+    EVENT_RECORD d3d_s{};
+    d3d_s.UserContext = &mgr;
+    d3d_s.EventHeader.ProviderId = DIRECT3D12_PROVIDER_GUID;
+    d3d_s.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+    d3d_s.EventHeader.EventDescriptor.Task = 29;
+    d3d_s.EventHeader.EventDescriptor.Opcode = 1;
+    d3d_s.EventHeader.ProcessId = 1234;
+    d3d_s.EventHeader.ThreadId = 30;
+    d3d_s.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 40);
+    d3d_s.UserData = pso_32_start;
+    d3d_s.UserDataLength = sizeof(pso_32_start);
+    EtwSessionManager::on_event_record(&d3d_s);
+
+    EVENT_RECORD d3d_e{};
+    d3d_e.UserContext = &mgr;
+    d3d_e.EventHeader.ProviderId = DIRECT3D12_PROVIDER_GUID;
+    d3d_e.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+    d3d_e.EventHeader.EventDescriptor.Task = 29;
+    d3d_e.EventHeader.EventDescriptor.Opcode = 2;
+    d3d_e.EventHeader.ProcessId = 1234;
+    d3d_e.EventHeader.ThreadId = 30;
+    d3d_e.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 40 + ms_to_qpc_delta(2.0, qpc_freq));
+    d3d_e.UserData = pso_32_stop;
+    d3d_e.UserDataLength = sizeof(pso_32_stop);
+    EtwSessionManager::on_event_record(&d3d_e);
+
+    g_disallow_allocations = false;
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    uint64_t drops = 0;
+    recorder.snapshot(t0, t0 + ms_to_qpc_delta(10.0, qpc_freq), snap, &drops);
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[0].event_id == 370);
+    STUTTO_ASSERT((snap[0].flags & EventFlags::VRAM_DEMOTED_COMMITMENT) != 0);
+    STUTTO_ASSERT(snap[1].category == static_cast<uint16_t>(EventCategory::D3D12_PSO_CREATE));
+    STUTTO_ASSERT(snap[1].auxiliary_data == 0xABCD1234ULL);
+    STUTTO_ASSERT(snap[1].duration_us >= 1900 && snap[1].duration_us <= 2100);
+
+    std::cout << "  -> Task 17 guard, page saturation, 32-bit D3D12 PSO, VidMm routing & zero-alloc PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -3659,6 +3992,10 @@ int main() {
         test_trigger_engine_stale_writer_cooldown_and_zero_post_window();
         test_trigger_engine_target_transition_mixed_writer_stress();
         test_build_provider_context_respects_provider_status();
+        test_dxgi_nested_and_interleaved_mpo_pairing();
+        test_out_of_order_timestamp_non_regression();
+        test_dxgi_failed_hresult_present_test_and_sub_us_dedup();
+        test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

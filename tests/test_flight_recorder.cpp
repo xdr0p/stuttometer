@@ -810,6 +810,139 @@ static void test_flight_recorder_capacity_scaled_cushion() {
     std::cout << "  -> Capacity-scaled cushion (4096 at 65536 slots) PASSED.\n";
 }
 
+static void test_flight_recorder_dual_lane_cross_session_flush() {
+    std::cout << "[TEST] Running FlightRecorder dual-lane cross-session kernel-flush test...\n";
+    constexpr uint64_t QPC_FREQ = 10000000ULL; // 10 MHz (1 ms = 10,000 ticks)
+    stuttometer::FlightRecorder recorder(65536, QPC_FREQ);
+
+    const uint64_t from_qpc = 20000000ULL;
+    const uint64_t to_qpc   = 20300000ULL;
+
+    // 1. Push in-window USER events (including two with identical timestamps to verify ticket ordering)
+    for (uint16_t i = 0; i < 10; ++i) {
+        stuttometer::EtwEventRecord rec{};
+        rec.qpc_timestamp = (i == 1 || i == 2) ? (from_qpc + 50000ULL) : (from_qpc + i * 20000ULL);
+        rec.pid = 4321;
+        rec.event_id = static_cast<uint16_t>(100 + i);
+        recorder.push(rec, stuttometer::RingLane::USER);
+    }
+
+    // 2. Simulate a 1s kernel flush: 25,000 out-of-window KERNEL records (>16,384 cushion AND >1500ms skew)
+    //    written AFTER the user events, followed by 2 in-window KERNEL records.
+    for (uint64_t i = 0; i < 25000; ++i) {
+        stuttometer::EtwEventRecord rec{};
+        rec.qpc_timestamp = 1000000ULL; // 1900 ms older than from_qpc
+        rec.pid = 4;
+        recorder.push(rec, stuttometer::RingLane::KERNEL);
+    }
+    for (uint16_t i = 0; i < 2; ++i) {
+        stuttometer::EtwEventRecord rec{};
+        rec.qpc_timestamp = from_qpc + 100000ULL + i * 50000ULL;
+        rec.pid = 4;
+        rec.event_id = static_cast<uint16_t>(200 + i);
+        recorder.push(rec, stuttometer::RingLane::KERNEL);
+    }
+
+    std::vector<stuttometer::EtwEventRecord> buffer;
+    uint64_t drops = 0;
+    recorder.snapshot(from_qpc, to_qpc, buffer, &drops);
+
+    STUTTO_ASSERT(drops == 0);
+    STUTTO_ASSERT(buffer.size() == 12);
+
+    size_t user_count = 0;
+    size_t kernel_count = 0;
+    uint16_t first_tie_id = 0;
+    uint16_t second_tie_id = 0;
+    for (size_t i = 0; i < buffer.size(); ++i) {
+        if (i > 0) {
+            STUTTO_ASSERT(buffer[i].qpc_timestamp >= buffer[i - 1].qpc_timestamp);
+        }
+        if (buffer[i].pid == 4321) ++user_count;
+        if (buffer[i].pid == 4) ++kernel_count;
+        if (buffer[i].qpc_timestamp == from_qpc + 50000ULL) {
+            if (first_tie_id == 0) first_tie_id = buffer[i].event_id;
+            else second_tie_id = buffer[i].event_id;
+        }
+    }
+    STUTTO_ASSERT(user_count == 10);
+    STUTTO_ASSERT(kernel_count == 2);
+    STUTTO_ASSERT(first_tie_id == 101 && second_tie_id == 102);
+
+    std::cout << "  -> Dual-lane cross-session kernel-flush isolation PASSED.\n";
+}
+
+static void test_flight_recorder_exact_capacity_and_zero_guard() {
+    std::cout << "[TEST] Running FlightRecorder exact-capacity & zero-capacity guard test...\n";
+    stuttometer::FlightRecorder rec_zero(0);
+    STUTTO_ASSERT(rec_zero.capacity() == 1);
+
+    stuttometer::FlightRecorder rec_four(4);
+    STUTTO_ASSERT(rec_four.capacity() == 4);
+    for (uint64_t i = 0; i < 4; ++i) {
+        stuttometer::EtwEventRecord ev{};
+        ev.qpc_timestamp = 1000 + i;
+        rec_four.push(ev);
+    }
+    STUTTO_ASSERT(rec_four.total_dropped_events() == 0);
+    std::cout << "  -> Exact-capacity & zero-capacity guard PASSED.\n";
+}
+
+static void test_fixed_table_tombstone_reclamation_and_bounded_lookup() {
+    std::cout << "[TEST] Running FixedInFlightTable tombstone reclamation & bounded lookup test...\n";
+    stuttometer::FixedInFlightTable<uint64_t, 64> table;
+
+    // Churn 10x capacity through insert + find_and_erase
+    for (uint64_t k = 1; k <= 640; ++k) {
+        STUTTO_ASSERT(table.insert(k, k * 10));
+        uint64_t out = 0;
+        STUTTO_ASSERT(table.find_and_erase(k, out));
+        STUTTO_ASSERT(out == k * 10);
+    }
+
+    // Churn through insert + evict_stale down to 0 active entries (exercises quiescent sweep)
+    for (uint64_t round = 0; round < 3; ++round) {
+        for (uint64_t k = 1; k <= 32; ++k) {
+            STUTTO_ASSERT(table.insert(1000 + round * 100 + k, 100));
+        }
+        const size_t evicted = table.evict_stale(5000, 100, [](const uint64_t& ts) { return ts; });
+        STUTTO_ASSERT(evicted == 32);
+    }
+
+    // Insert 48 fresh keys and verify zero insertion failures and full lookup
+    for (uint64_t k = 1; k <= 48; ++k) {
+        STUTTO_ASSERT(table.insert(2000 + k, k));
+    }
+    STUTTO_ASSERT(table.insertion_failures() == 0);
+    for (uint64_t k = 1; k <= 48; ++k) {
+        uint64_t out = 0;
+        STUTTO_ASSERT(table.lookup(2000 + k, out));
+        STUTTO_ASSERT(out == k);
+    }
+
+    // Bounded lookup under continuous same-key updates
+    stuttometer::FixedInFlightTable<uint64_t, 64> hot_table;
+    STUTTO_ASSERT(hot_table.insert(42, 1));
+    std::atomic<bool> done{false};
+    std::thread updater([&]() {
+        for (uint64_t i = 2; i <= 50000; ++i) {
+            hot_table.insert(42, i);
+        }
+        done.store(true, std::memory_order_release);
+    });
+    uint64_t last_seen = 0;
+    while (!done.load(std::memory_order_acquire)) {
+        uint64_t val = 0;
+        if (hot_table.lookup(42, val)) {
+            STUTTO_ASSERT(val >= last_seen);
+            last_seen = val;
+        }
+    }
+    updater.join();
+
+    std::cout << "  -> FixedInFlightTable tombstone reclamation & bounded lookup PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Flight Recorder & Concurrency Tests ===\n";
     try {
@@ -832,6 +965,9 @@ int main() {
         test_driver_symbol_resolver_thread_safety();
         test_driver_symbol_resolver_span_cap_and_overflow();
         test_flight_recorder_capacity_scaled_cushion();
+        test_flight_recorder_dual_lane_cross_session_flush();
+        test_flight_recorder_exact_capacity_and_zero_guard();
+        test_fixed_table_tombstone_reclamation_and_bounded_lookup();
         std::cout << ">>> All Flight Recorder tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

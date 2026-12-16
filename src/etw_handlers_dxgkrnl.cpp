@@ -16,13 +16,15 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
 
     // Verified offsets for Task 17 (Event 116: MMIOFlip):
     // Offset 8 (4B): VidPnSourceId, Offset 16 (8B): FlipToDriverAllocation, Offset 36 (4B): FlipPresentId
-    if (p_event->UserDataLength >= dxgkrnl_layout::task17::MIN_PAYLOAD_LEN_BASIC && p_event->UserData) {
-        const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
-        std::memcpy(&vidpn_source_id, raw + dxgkrnl_layout::task17::OFFSET_VIDPN_SOURCE_ID, sizeof(uint32_t));
-        std::memcpy(&allocation_ptr, raw + dxgkrnl_layout::task17::OFFSET_FLIP_TO_DRIVER_ALLOCATION, sizeof(uint64_t));
-        if (p_event->UserDataLength >= dxgkrnl_layout::task17::MIN_PAYLOAD_LEN_EXTENDED) {
-            std::memcpy(&flip_present_id, raw + dxgkrnl_layout::task17::OFFSET_FLIP_PRESENT_ID, sizeof(uint32_t));
-        }
+    if (p_event->UserDataLength < dxgkrnl_layout::task17::MIN_PAYLOAD_LEN_BASIC || !p_event->UserData) {
+        emit_ndjson_only(rec);
+        return;
+    }
+    const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
+    std::memcpy(&vidpn_source_id, raw + dxgkrnl_layout::task17::OFFSET_VIDPN_SOURCE_ID, sizeof(uint32_t));
+    std::memcpy(&allocation_ptr, raw + dxgkrnl_layout::task17::OFFSET_FLIP_TO_DRIVER_ALLOCATION, sizeof(uint64_t));
+    if (p_event->UserDataLength >= dxgkrnl_layout::task17::MIN_PAYLOAD_LEN_EXTENDED) {
+        std::memcpy(&flip_present_id, raw + dxgkrnl_layout::task17::OFFSET_FLIP_PRESENT_ID, sizeof(uint32_t));
     }
 
     // Offset drift detection: if the hardcoded offsets in dxgkrnl_layout.hpp ever
@@ -61,9 +63,11 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
         }
     }
 
-    last_flip_table_.insert(flip_key, { ctx.timestamp, ctx.pid, ctx.tid });
+    if (!has_prev || ctx.timestamp >= prev_qpc) {
+        last_flip_table_.insert(flip_key, { ctx.timestamp, ctx.pid, ctx.tid });
+    }
 
-    emit_event(rec);
+    emit_event(rec, true, RingLane::USER);
 
     // DWM/System Filtering (S1, N-3):
     // In DWM-composed borderless mode, flips originate from DWM/System (PID 4) and are filtered here;
@@ -79,8 +83,8 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
 }
 
 void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
-    // Only act on EventId 106 (Present_Stop / Opcode 2). Ignore EventId 105 (Present_Start).
-    if (ctx.opcode != 2 || ctx.event_id != 106) {
+    // Only act on EventId 106 (Present_Stop / Opcode 2) when opt-in present stream is enabled. Ignore EventId 105 (Present_Start).
+    if (!config_.enable_dxgkrnl_present_stream || ctx.opcode != 2 || ctx.event_id != 106) {
         return;
     }
 
@@ -107,7 +111,7 @@ void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD p_event, EtwE
 
 void EtwSessionManager::handle_dxgkrnl_vsync_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& rec, const EventContext& /*ctx*/) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_VSYNCDPC);
-    emit_event(rec);
+    emit_event(rec, true, RingLane::USER);
 }
 
 void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
@@ -117,11 +121,9 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
         bool data_ok = false;
         if (p_event->UserDataLength >= 28 && p_event->UserData) {
             uint64_t commitment = 0;
-            uint64_t old_commitment = 0;
             uint32_t process_id = 0;
             const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
             std::memcpy(&commitment, raw + 0, sizeof(uint64_t));
-            std::memcpy(&old_commitment, raw + 8, sizeof(uint64_t));
             std::memcpy(&process_id, raw + 24, sizeof(uint32_t));
 
             if (commitment > 0) {
@@ -131,11 +133,10 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
                 data_ok = true;
             }
         }
-        emit_event(rec, data_ok);
+        emit_event(rec, data_ok, RingLane::USER);
         return;
     }
     if (ctx.event_id == 367 || task == 219) {
-        bool data_ok = false;
         if (p_event->UserDataLength >= 31 && p_event->UserData) {
             uint64_t new_usage = 0;
             uint32_t process_id = 0;
@@ -149,10 +150,9 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
                 rec.pid = (process_id != 0) ? process_id : ctx.pid;
                 rec.auxiliary_data = new_usage;
                 rec.flags = EventFlags::VRAM_USAGE_OVER_BUDGET;
-                data_ok = true;
             }
         }
-        emit_event(rec, data_ok);
+        emit_ndjson_only(rec);
         return;
     }
     emit_ndjson_only(rec);
@@ -160,19 +160,17 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
 
 void EtwSessionManager::handle_dxgkrnl_paging_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& /*ctx*/) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_VRAM_PAGING);
-    bool data_ok = false;
     if (p_event->UserDataLength >= 64 && p_event->UserData) {
         uint64_t number_of_pages = 0;
         const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
         std::memcpy(&number_of_pages, raw + 48, sizeof(uint64_t));
 
         if (number_of_pages > 0) {
-            rec.auxiliary_data = number_of_pages * PAGE_SIZE_BYTES;
+            rec.auxiliary_data = pages_to_bytes_saturated(number_of_pages);
             rec.flags = EventFlags::VRAM_PAGING_TRANSFER;
-            data_ok = true;
         }
     }
-    emit_event(rec, data_ok);
+    emit_ndjson_only(rec);
 }
 
 } // namespace stuttometer

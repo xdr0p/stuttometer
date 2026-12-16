@@ -179,12 +179,12 @@ private:
     const std::unique_ptr<FrameSlot[]> ring_;
 
     // Lock-free ring tracking & epoch
-    std::atomic<uint64_t> head_{0};
-    std::atomic<uint64_t> epoch_start_head_{0};
+    alignas(64) std::atomic<uint64_t> head_{0};
+    alignas(64) std::atomic<uint64_t> epoch_start_head_{0};
     // Indivisible 64-bit target state: High 32 bits = target_pid, Low 32 bits = epoch
     std::atomic<uint64_t> target_state_{0};
     // Note N-2: Uses GetTickCount64() with ~10-16ms resolution, sufficient for MM:SS display
-    std::atomic<uint64_t> session_start_tick_ms_{0};
+    alignas(64) std::atomic<uint64_t> session_start_tick_ms_{0};
     std::atomic<uint64_t> session_end_tick_ms_{0};
     std::atomic<uint64_t> dropped_pause_frames_{0};
 

@@ -24,7 +24,7 @@ static constexpr const wchar_t* KERNEL_SESSION_NAME = KERNEL_LOGGER_NAMEW;
 // Named ETW Provider Keywords
 constexpr uint64_t ETW_KEYWORD_DXGI_DEFAULT             = 0x0000000000000003ULL;
 constexpr uint64_t ETW_KEYWORD_AUDIO_GLITCH             = 0x4000000000000000ULL;
-constexpr uint64_t ETW_KEYWORD_DXGKRNL_DEFAULT          = 0x00000000000004A7ULL | 0x0000000008000000ULL; // 0x080004A7: DriverEvents | Memory | Cdd | References | Profiler | Base | Present (bit 27)
+constexpr uint64_t ETW_KEYWORD_DXGKRNL_DEFAULT          = 0x00000000000004A7ULL | 0x0000000008000000ULL; // 0x080004A7: DriverEvents | Memory | Cdd | References | Profiler | Base | Present (bit 27, required for Task 17 MMIOFlip & Task 4 VSyncDPC)
 constexpr uint64_t ETW_KEYWORD_DWM_CORE_GLITCH          = 0x0000000000000001ULL;
 constexpr uint64_t ETW_KEYWORD_KERNEL_PROCESSOR_POWER   = 0x0000000000000085ULL;
 constexpr uint64_t ETW_KEYWORD_ANTIMALWARE_ALL          = 0x00000000FFFFFFFFULL;
@@ -80,9 +80,9 @@ void EtwSessionManager::refresh_dwm_pid() noexcept {
     }
 }
 
-void EtwSessionManager::emit_event(const EtwEventRecord& rec, bool include_in_flight) noexcept {
+void EtwSessionManager::emit_event(const EtwEventRecord& rec, bool include_in_flight, RingLane lane) noexcept {
     if (include_in_flight) {
-        flight_recorder_.push(rec);
+        flight_recorder_.push(rec, lane);
     }
     if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
         w->push(rec);
@@ -548,12 +548,8 @@ void EtwSessionManager::active_flush_worker_loop() {
     auto p_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(props_buf);
 
     const auto interval = std::chrono::milliseconds(config_.flush_interval_ms);
-    const uint64_t present_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::PRESENT_TABLE, qpc_freq_);
-    const uint64_t disk_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::DISK_TABLE, qpc_freq_);
     const uint64_t scan_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::SCAN_TABLE, qpc_freq_);
     const uint64_t last_present_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::PRESENT_AND_FLIP_TABLE, qpc_freq_);
-    const uint64_t pso_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::PSO_TABLE, qpc_freq_);
-    const uint64_t ws_trim_max_age_qpc = ms_to_qpc_delta(eviction_age_ms::WS_TRIM_TABLE, qpc_freq_);
     const uint64_t evict_interval_qpc = ms_to_qpc_delta(1600.0, qpc_freq_);
     uint64_t last_evict_qpc = get_current_qpc();
     uint64_t last_resync_qpc = sync_time_qpc_.load(std::memory_order_relaxed);
@@ -589,14 +585,7 @@ void EtwSessionManager::active_flush_worker_loop() {
                     kernel_buffers_lost_.store(p_props->LogBuffersLost, std::memory_order_relaxed);
                 }
             }
-            in_flight_present_.evict_stale(current_qpc, present_max_age_qpc, [](const PresentInFlight& p) { return p.start_qpc; });
-            in_flight_disk_.evict_stale(current_qpc, disk_max_age_qpc, [](const DiskInFlight& d) { return d.start_qpc; });
-            in_flight_scans_.evict_stale(current_qpc, scan_max_age_qpc, [](const AntimalwareScanInFlight& s) { return s.start_qpc; });
             antimalware_paths_.evict_stale(current_qpc, scan_max_age_qpc, [](const AntimalwarePathEntry& e) { return e.timestamp_qpc; });
-            in_flight_pso_table_.evict_stale(current_qpc, pso_max_age_qpc, [](const PsoInFlight& p) { return p.start_qpc; });
-            in_flight_ws_trims_.evict_stale(current_qpc, ws_trim_max_age_qpc, [](const WorkingSetTrimInFlight& w) { return w.start_qpc; });
-            last_present_table_.evict_stale(current_qpc, last_present_max_age_qpc, [](const LastPresentEntry& e) { return e.last_present_qpc; });
-            last_flip_table_.evict_stale(current_qpc, last_present_max_age_qpc, [](const LastFlipEntry& e) { return e.last_flip_qpc; });
             trigger_engine_.evict_stale_pacing_entries(current_qpc, last_present_max_age_qpc);
         }
 
@@ -809,14 +798,18 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
 
     // Monotonically advance per-consumer processed QPC watermark for deterministic post-trigger draining.
     // Published at the very end of on_event_record to guarantee all delivered events with timestamp <= to_qpc are published.
-    std::atomic<uint64_t>& watermark =
-        (tl_consumer_mgr == mgr && tl_consumer_watermark != nullptr)
-            ? *tl_consumer_watermark
-            : mgr->test_last_processed_qpc_;
-    uint64_t cur_qpc = watermark.load(std::memory_order_relaxed);
-    while (timestamp > cur_qpc &&
-           !watermark.compare_exchange_weak(
-               cur_qpc, timestamp, std::memory_order_release, std::memory_order_relaxed)) {}
+    if (tl_consumer_mgr == mgr && tl_consumer_watermark != nullptr) {
+        // Live consumer threads are single-writer for their own watermark; avoid LOCK CMPXCHG per event.
+        const uint64_t cur_qpc = tl_consumer_watermark->load(std::memory_order_relaxed);
+        if (timestamp > cur_qpc) {
+            tl_consumer_watermark->store(timestamp, std::memory_order_release);
+        }
+    } else {
+        uint64_t cur_qpc = mgr->test_last_processed_qpc_.load(std::memory_order_relaxed);
+        while (timestamp > cur_qpc &&
+               !mgr->test_last_processed_qpc_.compare_exchange_weak(
+                   cur_qpc, timestamp, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
 }
 
 bool run_environment_self_check(std::ostream& out) {

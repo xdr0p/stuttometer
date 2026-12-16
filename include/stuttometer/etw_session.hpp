@@ -108,6 +108,7 @@ struct EtwSessionConfig {
     bool enable_d3d12{true};
     bool enable_kernel_memory{true};
     bool enable_kernel_process_events{true};
+    bool enable_dxgkrnl_present_stream{false}; // Opt-in Task 68 (Event 106) high-rate NDJSON stream
     uint32_t flush_interval_ms{100};
 };
 
@@ -132,6 +133,7 @@ struct DiskInFlight {
     uint32_t pid{0};
     uint32_t tid{0};
     bool is_write{false};
+    uint8_t _pad[7]{0};
 };
 
 struct AntimalwareScanInFlight {
@@ -287,7 +289,7 @@ static inline PresentDeltaResult calculate_effective_present_duration(
         (previous_stop_event_id == 43 || previous_stop_event_id == 56);
     const bool cross_path = both_known_stops && (current_stop_event_id != previous_stop_event_id);
 
-    if (frametime_us > 0 && frametime_us < dup_max_us && cross_path) {
+    if (frametime_us < dup_max_us && cross_path) {
         result.is_duplicate_present_path = true;
     }
 
@@ -301,6 +303,18 @@ static inline PresentDeltaResult calculate_effective_present_duration(
 static inline uint64_t make_thread_key(uint32_t pid, uint32_t tid) noexcept {
     uint64_t k = (static_cast<uint64_t>(pid) << 32) | tid;
     k ^= 0x9E3779B97F4A7C15ULL;
+    k ^= (k >> 30);
+    k *= 0xBF58476D1CE4E5B9ULL;
+    k ^= (k >> 27);
+    k *= 0x94D049BB133111EBULL;
+    k ^= (k >> 31);
+    return (k != 0) ? k : 0xCAFEBABEDEADBEEFULL;
+}
+
+// Present-path-isolated key for in_flight_present_ (separates standard DXGI 42/43 from MPO 55/56 on the same thread)
+static inline uint64_t make_present_flight_key(uint32_t pid, uint32_t tid, bool is_mpo) noexcept {
+    uint64_t k = (static_cast<uint64_t>(pid) << 32) | tid;
+    k ^= is_mpo ? 0x517CC1B727220A95ULL : 0x9E3779B97F4A7C15ULL;
     k ^= (k >> 30);
     k *= 0xBF58476D1CE4E5B9ULL;
     k ^= (k >> 27);
@@ -513,18 +527,17 @@ public:
         return short_dpc_first_info_.load(std::memory_order_relaxed);
     }
     uint64_t unpaired_evictions() const noexcept {
-        return in_flight_present_.unpaired_evictions() +
-               in_flight_disk_.unpaired_evictions() +
-               in_flight_scans_.unpaired_evictions() +
-               in_flight_pso_table_.unpaired_evictions() +
-               in_flight_ws_trims_.unpaired_evictions() +
-               last_present_table_.unpaired_evictions() +
-               last_flip_table_.unpaired_evictions();
+        return in_flight_present_.lru_evictions() +
+               in_flight_disk_.lru_evictions() +
+               in_flight_scans_.lru_evictions() +
+               in_flight_pso_table_.lru_evictions() +
+               in_flight_ws_trims_.lru_evictions();
     }
     uint64_t insertion_failures() const noexcept {
         return in_flight_present_.insertion_failures() +
                in_flight_disk_.insertion_failures() +
                in_flight_scans_.insertion_failures() +
+               antimalware_paths_.insertion_failures() +
                in_flight_pso_table_.insertion_failures() +
                in_flight_ws_trims_.insertion_failures() +
                last_present_table_.insertion_failures() +
@@ -598,7 +611,7 @@ private:
 
     // Hot-path emission helpers. Zero-allocation, lock-free:
     // emit_event: flight recorder (if include_in_flight) + NDJSON writer
-    void emit_event(const EtwEventRecord& rec, bool include_in_flight = true) noexcept;
+    void emit_event(const EtwEventRecord& rec, bool include_in_flight = true, RingLane lane = RingLane::KERNEL) noexcept;
     // emit_ndjson_only: NDJSON writer only (explicit semantic marker for un-retained stream fidelity)
     void emit_ndjson_only(const EtwEventRecord& rec) noexcept;
 
@@ -626,9 +639,9 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<uint32_t> target_pid_{0};
-    std::atomic<uint64_t> user_last_processed_qpc_{0};
-    std::atomic<uint64_t> kernel_last_processed_qpc_{0};
-    std::atomic<uint64_t> test_last_processed_qpc_{0};
+    alignas(64) std::atomic<uint64_t> user_last_processed_qpc_{0};
+    alignas(64) std::atomic<uint64_t> kernel_last_processed_qpc_{0};
+    alignas(64) std::atomic<uint64_t> test_last_processed_qpc_{0};
     std::atomic<uint64_t> recent_dwm_glitches_qpc_[DWM_DEDUP_BUFFER_SIZE]{};
     std::atomic<uint32_t> recent_dwm_glitch_idx_{0};
     std::atomic<uint64_t> sync_time_utc_{0};
@@ -679,18 +692,23 @@ private:
     std::thread user_consumer_thread_;
     std::thread kernel_consumer_thread_;
 
-    // Lock-free in-flight tracking tables
-    FixedInFlightTable<PresentInFlight, 2048> in_flight_present_;
-    FixedInFlightTable<DiskInFlight, 2048> in_flight_disk_;
-    FixedInFlightTable<AntimalwareScanInFlight, 512> in_flight_scans_;
+    // Single-threaded LRU set-associative caches (user_consumer_thread_ only)
+    internal::SetAssociativeCache<PresentInFlight, 2048, 8> in_flight_present_;
+    // Single-threaded LRU set-associative cache (kernel_consumer_thread_ only)
+    internal::SetAssociativeCache<DiskInFlight, 2048, 8> in_flight_disk_;
+    // Single-threaded LRU set-associative cache (user_consumer_thread_ only)
+    internal::SetAssociativeCache<AntimalwareScanInFlight, 512, 8> in_flight_scans_;
+    // Cross-thread table (user_consumer_thread_ writer, correlator reader, flush_worker_thread_ evictor)
     FixedInFlightTable<AntimalwarePathEntry, 512> antimalware_paths_;
-    FixedInFlightTable<PsoInFlight, 1024> in_flight_pso_table_;
-    FixedInFlightTable<WorkingSetTrimInFlight, 256> in_flight_ws_trims_;
+    // Single-threaded LRU set-associative caches (user_consumer_thread_ only)
+    internal::SetAssociativeCache<PsoInFlight, 1024, 8> in_flight_pso_table_;
+    internal::SetAssociativeCache<WorkingSetTrimInFlight, 256, 8> in_flight_ws_trims_;
     // Single-threaded LRU set-associative caches (kernel_consumer_thread_ only; no atomics/eviction scans)
     internal::SetAssociativeCache<ThreadSwitchOut, 65536, 8> in_flight_threads_;
     internal::SetAssociativeCache<TidPidEntry, 32768, 8> tid_to_pid_;
-    FixedInFlightTable<LastPresentEntry, 2048> last_present_table_;
-    FixedInFlightTable<LastFlipEntry, 2048> last_flip_table_;
+    // Single-threaded LRU set-associative caches (user_consumer_thread_ only)
+    internal::SetAssociativeCache<LastPresentEntry, 2048, 8> last_present_table_;
+    internal::SetAssociativeCache<LastFlipEntry, 2048, 8> last_flip_table_;
 };
 
 // Runs non-destructive environment and ETW provider diagnostics to the specified output stream.

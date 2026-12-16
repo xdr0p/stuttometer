@@ -14,6 +14,12 @@ static_assert(offsetof(EtwEventRecord, qpc_timestamp) == 0,
 
 // Default capacity: 2^18 = 262,144 slots (strictly 16.77 MB)
 inline constexpr size_t DEFAULT_RING_CAPACITY = 262144;
+inline constexpr size_t DEFAULT_USER_RING_CAPACITY = 65536;
+
+enum class RingLane : uint8_t {
+    KERNEL = 0,
+    USER   = 1
+};
 
 class FlightRecorder {
 public:
@@ -23,6 +29,8 @@ public:
         EtwEventRecord record{};           // Offset 8 (56 bytes)
     };
     static_assert(sizeof(Slot) == 64, "Slot must be strictly 64 bytes");
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "FlightRecorder requires lock-free 64-bit atomics");
 
     explicit FlightRecorder(size_t capacity = DEFAULT_RING_CAPACITY, uint64_t qpc_freq = 0);
     ~FlightRecorder() = default;
@@ -31,8 +39,11 @@ public:
     FlightRecorder(const FlightRecorder&) = delete;
     FlightRecorder& operator=(const FlightRecorder&) = delete;
 
-    // Push an event record into the ring buffer (lock-free, multi-producer safe)
+    // Push an event record into the default (kernel) ring lane (lock-free, multi-producer safe)
     void push(const EtwEventRecord& event) noexcept;
+
+    // Push an event record into the specified ring lane (lock-free, multi-producer safe)
+    void push(const EtwEventRecord& event, RingLane lane) noexcept;
 
     // Snapshot records within the given QPC timestamp window [from_qpc, to_qpc].
     // Extracted records are sorted chronologically by qpc_timestamp.
@@ -51,9 +62,15 @@ public:
     ) const;
 
     // Diagnostics & Statistics
-    uint64_t current_head() const noexcept { return head_.load(std::memory_order_relaxed); }
-    uint64_t total_dropped_events() const noexcept { return dropped_events_.load(std::memory_order_relaxed); }
-    size_t capacity() const noexcept { return capacity_; }
+    uint64_t current_head() const noexcept {
+        return kernel_ring_.head.load(std::memory_order_relaxed) +
+               user_ring_.head.load(std::memory_order_relaxed);
+    }
+    uint64_t total_dropped_events() const noexcept {
+        return kernel_ring_.dropped.load(std::memory_order_relaxed) +
+               user_ring_.dropped.load(std::memory_order_relaxed);
+    }
+    size_t capacity() const noexcept { return kernel_ring_.capacity; }
 
     // Test-only diagnostics. Valid on the same thread that most recently
     // called snapshot(); cross-thread queries may observe stale values.
@@ -68,12 +85,30 @@ public:
     void reset() noexcept;
 
 private:
-    const size_t capacity_;
-    const size_t mask_;
-    std::unique_ptr<Slot[]> slots_;
+    struct RingBuffer {
+        const size_t capacity;
+        const size_t mask;
+        std::unique_ptr<Slot[]> slots;
+        alignas(64) std::atomic<uint64_t> head{0};
+        alignas(64) std::atomic<uint64_t> dropped{0};
+
+        explicit RingBuffer(size_t cap);
+        void reset() noexcept;
+    };
+
+    void push_into(RingBuffer& ring, const EtwEventRecord& event) noexcept;
+    void scan_into(
+        const RingBuffer& ring,
+        uint64_t from_qpc,
+        uint64_t to_qpc,
+        std::vector<EtwEventRecord>& out_records,
+        uint64_t& local_dropped,
+        size_t& scanned_slots
+    ) const;
+
+    RingBuffer kernel_ring_;
+    RingBuffer user_ring_;
     uint64_t qpc_freq_{0};
-    alignas(64) std::atomic<uint64_t> head_{0};
-    alignas(64) std::atomic<uint64_t> dropped_events_{0};
     alignas(64) mutable std::atomic<uint64_t> last_snapshot_dropped_{0};
     mutable std::atomic<size_t> last_snapshot_scanned_count_{0};
 };

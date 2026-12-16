@@ -5,8 +5,25 @@
 #include "stuttometer/privilege_utils.hpp"
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 namespace stuttometer {
+
+namespace {
+
+inline void acquire_spinlock(std::atomic_flag& lock) noexcept {
+    size_t spins = 0;
+    while (lock.test_and_set(std::memory_order_acquire)) {
+        if (++spins >= 64) {
+            spins = 0;
+            std::this_thread::yield();
+        } else {
+            cpu_pause();
+        }
+    }
+}
+
+} // namespace
 
 TriggerEngine::TriggerEngine(const TriggerConfig& config, uint64_t qpc_freq)
     : config_(config)
@@ -137,9 +154,7 @@ bool TriggerEngine::initiate_trigger_atomic(
     uint64_t effective_post = 0;
     bool post_already_elapsed = false;
     {
-        while (writer_lock_.test_and_set(std::memory_order_acquire)) {
-            cpu_pause();
-        }
+        acquire_spinlock(writer_lock_);
 
         TriggerState expected = TriggerState::ARMED;
         if (!state_.compare_exchange_strong(expected, TriggerState::CLAIMED,
@@ -201,9 +216,7 @@ bool TriggerEngine::initiate_trigger_atomic(
     // guaranteeing that poll_state observes fully published active_trigger_ while closing CLAIMED
     // ABA and pre-CAS frozen_timestamp_qpc_ clobber races after watchdog recovery.
     {
-        while (writer_lock_.test_and_set(std::memory_order_acquire)) {
-            cpu_pause();
-        }
+        acquire_spinlock(writer_lock_);
 
         if (claim_generation_.load(std::memory_order_acquire) != my_gen ||
             state_.load(std::memory_order_acquire) != TriggerState::CLAIMED) {
@@ -422,9 +435,7 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
             (static_cast<uint64_t>(cpu_index) << 24) |
             static_cast<uint64_t>(candidate_us & 0xFFFFFFU);
 
-        while (writer_lock_.test_and_set(std::memory_order_acquire)) {
-            cpu_pause();
-        }
+        acquire_spinlock(writer_lock_);
         const bool still_eligible =
             (state_.load(std::memory_order_acquire) == TriggerState::COLLECTING_POST &&
              active_source_.load(std::memory_order_acquire) == TriggerSource::DXGI_PRESENT_STUTTER &&
@@ -740,9 +751,7 @@ bool TriggerEngine::poll_state(
 }
 
 void TriggerEngine::on_report_completed(uint64_t current_qpc, bool skip_cooldown) noexcept {
-    while (writer_lock_.test_and_set(std::memory_order_acquire)) {
-        cpu_pause();
-    }
+    acquire_spinlock(writer_lock_);
     frozen_timestamp_qpc_.store(0, std::memory_order_release);
     claimed_timestamp_qpc_.store(0, std::memory_order_release);
     active_trigger_event_qpc_.store(0, std::memory_order_release);
@@ -761,9 +770,7 @@ void TriggerEngine::on_report_completed(uint64_t current_qpc, bool skip_cooldown
 }
 
 bool TriggerEngine::try_attach_pid(uint32_t pid) noexcept {
-    while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
-        cpu_pause();
-    }
+    acquire_spinlock(target_transition_lock_);
     const uint64_t current = target_state_.load(std::memory_order_acquire);
     const uint32_t cur_pid = static_cast<uint32_t>(current >> 32);
     const bool waiting = (current & 1ULL) != 0;
@@ -790,9 +797,7 @@ bool TriggerEngine::try_attach_pid(uint32_t pid) noexcept {
 
 bool TriggerEngine::try_detach_pid(uint32_t pid) noexcept {
     if (config_.target_process_name.empty()) return false; // monitor-all mode: no-op
-    while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
-        cpu_pause();
-    }
+    acquire_spinlock(target_transition_lock_);
     const uint64_t current = target_state_.load(std::memory_order_acquire);
     const uint32_t cur_pid = static_cast<uint32_t>(current >> 32);
     const bool waiting = (current & 1ULL) != 0;

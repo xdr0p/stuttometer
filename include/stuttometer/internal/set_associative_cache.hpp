@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -40,10 +41,15 @@ public:
             std::memset(buckets_[b].values, 0, sizeof(buckets_[b].values));
         }
         clock_ = 0;
+        lru_evictions_.store(0, std::memory_order_relaxed);
+        insertion_failures_.store(0, std::memory_order_relaxed);
     }
 
     bool insert(uint64_t key, const Value& val) noexcept {
         if (key == 0) {
+            insertion_failures_.store(
+                insertion_failures_.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
             return false;
         }
 
@@ -70,6 +76,11 @@ public:
         }
 
         const size_t target_way = (empty_way < Ways) ? empty_way : oldest_way;
+        if (empty_way == Ways && bucket.keys[target_way] != 0) {
+            lru_evictions_.store(
+                lru_evictions_.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+        }
         bucket.keys[target_way] = key;
         bucket.values[target_way] = val;
         bucket.stamps[target_way] = ++clock_;
@@ -109,6 +120,13 @@ public:
         return false;
     }
 
+    [[nodiscard]] uint64_t lru_evictions() const noexcept {
+        return lru_evictions_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t insertion_failures() const noexcept {
+        return insertion_failures_.load(std::memory_order_relaxed);
+    }
+
 private:
     static constexpr size_t NUM_BUCKETS = Capacity / Ways;
     static constexpr size_t BUCKET_MASK = NUM_BUCKETS - 1;
@@ -130,6 +148,8 @@ private:
 
     std::unique_ptr<Bucket[]> buckets_;
     uint64_t clock_{0};
+    std::atomic<uint64_t> lru_evictions_{0};
+    std::atomic<uint64_t> insertion_failures_{0};
 };
 
 } // namespace stuttometer::internal

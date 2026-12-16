@@ -7,47 +7,80 @@
 
 namespace stuttometer {
 
+namespace {
+
+constexpr size_t round_pow2_capacity(size_t capacity) noexcept {
+    constexpr size_t MAX_POW2_CAP = size_t{1} << (sizeof(size_t) * 8 - 1);
+    if (capacity == 0) {
+        return 1;
+    }
+    if (capacity >= MAX_POW2_CAP) {
+        return MAX_POW2_CAP;
+    }
+    size_t cap = 1;
+    while (cap < capacity) {
+        cap <<= 1;
+    }
+    return cap;
+}
+
+} // namespace
+
+FlightRecorder::RingBuffer::RingBuffer(size_t cap)
+    : capacity(round_pow2_capacity(cap))
+    , mask(capacity - 1)
+    , slots(std::make_unique<Slot[]>(capacity))
+{
+    reset();
+}
+
+void FlightRecorder::RingBuffer::reset() noexcept {
+    head.store(0, std::memory_order_relaxed);
+    dropped.store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < capacity; ++i) {
+        slots[i].sequence.store(0, std::memory_order_relaxed);
+        std::memset(&slots[i].record, 0, sizeof(EtwEventRecord));
+    }
+}
+
 // Concurrency note (Seqlock over POD): FlightRecorder::Slot stores trivially-copyable EtwEventRecord
 // payloads guarded by odd/even sequence numbers and explicit acquire/release fences. Non-atomic
 // memcpy/copy under a seqlock can trigger ThreadSanitizer (TSan) reports under the formal C++
 // memory model, but the fence ordering and seq1 == seq2 re-check prevent torn reads in practice.
 FlightRecorder::FlightRecorder(size_t capacity, uint64_t qpc_freq)
-    : capacity_([capacity]() {
-          size_t cap = 1;
-          while (cap < capacity) {
-              cap <<= 1;
-          }
-          return cap;
-      }())
-    , mask_(capacity_ - 1)
-    , slots_(std::make_unique<Slot[]>(capacity_))
+    : kernel_ring_(capacity)
+    , user_ring_(std::min<size_t>(kernel_ring_.capacity, DEFAULT_USER_RING_CAPACITY))
     , qpc_freq_((qpc_freq != 0) ? qpc_freq : get_qpc_frequency())
 {
-    reset();
 }
 
 void FlightRecorder::reset() noexcept {
-    head_.store(0, std::memory_order_relaxed);
-    dropped_events_.store(0, std::memory_order_relaxed);
-    for (size_t i = 0; i < capacity_; ++i) {
-        slots_[i].sequence.store(0, std::memory_order_relaxed);
-        std::memset(&slots_[i].record, 0, sizeof(EtwEventRecord));
-    }
+    kernel_ring_.reset();
+    user_ring_.reset();
 }
 
 void FlightRecorder::push(const EtwEventRecord& event) noexcept {
+    push(event, RingLane::KERNEL);
+}
+
+void FlightRecorder::push(const EtwEventRecord& event, RingLane lane) noexcept {
+    RingBuffer& ring = (lane == RingLane::USER) ? user_ring_ : kernel_ring_;
+    push_into(ring, event);
+}
+
+void FlightRecorder::push_into(RingBuffer& ring, const EtwEventRecord& event) noexcept {
     // Atomically claim a monotonic ticket
-    const uint64_t seq = head_.fetch_add(1, std::memory_order_relaxed);
-    const size_t slot_idx = static_cast<size_t>(seq & mask_);
-    Slot& slot = slots_[slot_idx];
+    const uint64_t seq = ring.head.fetch_add(1, std::memory_order_relaxed);
+    const size_t slot_idx = static_cast<size_t>(seq & ring.mask);
+    Slot& slot = ring.slots[slot_idx];
 
     // Wraparound protection: best-effort fast-path check if producer was preempted/delayed
     // and the ring wrapped past its ticket before writing could begin.
-    // Note: head_ can advance further concurrently; full linearization and stale overwrite
+    // Note: head can advance further concurrently; full linearization and stale overwrite
     // protection are guaranteed below by the slot.sequence CAS.
-    const uint64_t cur_head = head_.load(std::memory_order_relaxed);
-    if (cur_head > seq && (cur_head - seq) >= capacity_) {
-        dropped_events_.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t cur_head = ring.head.load(std::memory_order_relaxed);
+    if (cur_head > seq && (cur_head - seq) > ring.capacity) {
+        ring.dropped.fetch_add(1, std::memory_order_relaxed);
         return; // Safe abort: do not overwrite newer generation
     }
 
@@ -65,7 +98,7 @@ void FlightRecorder::push(const EtwEventRecord& event) noexcept {
         if ((seq_val % 2) != 0) {
             // Write in progress by an older generation; wait for it to complete publication
             if (++spins > MAX_SPINS) {
-                dropped_events_.fetch_add(1, std::memory_order_relaxed);
+                ring.dropped.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             cpu_pause();
@@ -87,34 +120,23 @@ void FlightRecorder::push(const EtwEventRecord& event) noexcept {
     // 1. seq_val > writing_seq: Another producer claimed a newer generation for this slot (lapped the ring),
     //    meaning this writer was overtaken. Dropping the stale event is intentional for lock-free bounded rings.
     // 2. Timeout / spin limit exceeded while waiting for an older write to finish.
-    dropped_events_.fetch_add(1, std::memory_order_relaxed);
+    ring.dropped.fetch_add(1, std::memory_order_relaxed);
 }
 
-void FlightRecorder::snapshot(
+void FlightRecorder::scan_into(
+    const RingBuffer& ring,
     uint64_t from_qpc,
     uint64_t to_qpc,
     std::vector<EtwEventRecord>& out_records,
-    uint64_t* out_dropped_count
+    uint64_t& local_dropped,
+    size_t& scanned_slots
 ) const {
-    out_records.clear();
-    if (out_records.capacity() < 4096) {
-        out_records.reserve(4096);
-    }
+    const size_t slice_start = out_records.size();
+    const uint64_t current_head = ring.head.load(std::memory_order_acquire);
+    const uint64_t start_seq = (current_head > ring.capacity) ? (current_head - ring.capacity) : 0;
 
-    if (from_qpc > to_qpc) {
-        if (out_dropped_count) *out_dropped_count = 0;
-        last_snapshot_dropped_.store(0, std::memory_order_relaxed);
-        last_snapshot_scanned_count_.store(0, std::memory_order_relaxed);
-        return;
-    }
-
-    const uint64_t current_head = head_.load(std::memory_order_acquire);
-    const uint64_t start_seq = (current_head > capacity_) ? (current_head - capacity_) : 0;
-
-    uint64_t local_dropped = 0;
     uint64_t seq = current_head;
     size_t out_of_window_count = 0;
-    size_t scanned_slots = 0;
 
     // Retry budget constraints
     constexpr size_t MAX_SLOT_SPINS = 16;
@@ -124,24 +146,20 @@ void FlightRecorder::snapshot(
     // Cushion constraints.
     // Scale the fallback out-of-window cushion with ring capacity (16,384 at default 262,144
     // slots; 2,048 floor for small buffers) so flushed 1 s kernel batches do not truncate
-    // the backward scan before reaching older in-window user records, while keeping worst-case
+    // the backward scan before reaching older in-window records, while keeping worst-case
     // scan latency strictly bounded off the hot path under --tier full CSwitch storms.
     constexpr size_t MIN_OUT_OF_WINDOW_SLOTS = 64;
-    const size_t max_out_of_window_slots = std::max<size_t>(2048, capacity_ / 16);
+    const size_t max_out_of_window_slots = std::max<size_t>(2048, ring.capacity / 16);
 
     // Cross-session skew threshold: 1500.0 ms (1.5 * ETW_FLUSH_TIMER_SEC).
-    // The user session actively flushes every 100 ms, whereas the kernel session batches passively
-    // until full or ETW_FLUSH_TIMER_SEC (1 s) and is flushed on-demand on triggers. Consequently,
-    // cross-session arrival skew in the shared ring can reach ~1 s; max_skew_qpc governs only the
-    // backward-scan early-exit threshold (returned records remain strictly bounded by [from_qpc, to_qpc]).
     const uint64_t max_skew_qpc =
         (qpc_freq_ > 0) ? ms_to_qpc_delta(1.5 * static_cast<double>(ETW_FLUSH_TIMER_SEC) * 1000.0, qpc_freq_) : 0;
 
     while (seq > start_seq) {
         --seq;
         ++scanned_slots;
-        const size_t slot_idx = static_cast<size_t>(seq & mask_);
-        const Slot& slot = slots_[slot_idx];
+        const size_t slot_idx = static_cast<size_t>(seq & ring.mask);
+        const Slot& slot = ring.slots[slot_idx];
         const uint64_t expected_seq = (seq * 2) + 2;
 
         size_t slot_spins = 0;
@@ -246,16 +264,45 @@ void FlightRecorder::snapshot(
         }
     }
 
+    // Reverse this lane's descending slice into ascending arrival-ticket order before merging
+    if (out_records.size() > slice_start) {
+        std::reverse(out_records.begin() + static_cast<std::ptrdiff_t>(slice_start), out_records.end());
+    }
+}
+
+void FlightRecorder::snapshot(
+    uint64_t from_qpc,
+    uint64_t to_qpc,
+    std::vector<EtwEventRecord>& out_records,
+    uint64_t* out_dropped_count
+) const {
+    out_records.clear();
+    if (out_records.capacity() < 4096) {
+        out_records.reserve(4096);
+    }
+
+    if (from_qpc > to_qpc) {
+        if (out_dropped_count) *out_dropped_count = 0;
+        last_snapshot_dropped_.store(0, std::memory_order_relaxed);
+        last_snapshot_scanned_count_.store(0, std::memory_order_relaxed);
+        return;
+    }
+
+    uint64_t local_dropped = 0;
+    size_t scanned_slots = 0;
+
+    scan_into(kernel_ring_, from_qpc, to_qpc, out_records, local_dropped, scanned_slots);
+    if (user_ring_.head.load(std::memory_order_acquire) > 0) {
+        scan_into(user_ring_, from_qpc, to_qpc, out_records, local_dropped, scanned_slots);
+    }
+
     if (out_dropped_count) {
         *out_dropped_count = local_dropped;
     }
     last_snapshot_dropped_.store(local_dropped, std::memory_order_relaxed);
     last_snapshot_scanned_count_.store(scanned_slots, std::memory_order_relaxed);
 
-    // Reverse descending buffer into predominantly ascending order
-    std::reverse(out_records.begin(), out_records.end());
-
-    // Near O(N) stable sort: preserves arrival ticket order for events with identical timestamps
+    // Near O(N) stable sort: preserves per-lane arrival ticket order for events with identical timestamps
     std::stable_sort(out_records.begin(), out_records.end(), [](const EtwEventRecord& a, const EtwEventRecord& b) {
         return a.qpc_timestamp < b.qpc_timestamp;
     });

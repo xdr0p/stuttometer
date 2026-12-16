@@ -10,7 +10,9 @@ void EtwSessionManager::handle_dxgi_event(
     PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx
 ) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::DXGI);
-    const uint64_t thread_key = make_thread_key(ctx.pid, ctx.tid);
+    constexpr uint32_t DXGI_SENTINEL = 0xFFFFFFFFU;
+    const uint64_t present_flight_key = make_present_flight_key(
+        ctx.pid, ctx.tid, ctx.event_id == 55 || ctx.event_id == 56);
 
     if (ctx.event_id == 42 || ctx.event_id == 55) { // Present Start / PresentMultiplaneOverlay Start
         // Verified against Microsoft-Windows-DXGI manifest & PresentMon (PresentStartArgs /
@@ -33,7 +35,6 @@ void EtwSessionManager::handle_dxgi_event(
             }
         }
 
-        constexpr uint32_t DXGI_SENTINEL = 0xFFFFFFFFU;
         uint32_t sync_interval = DXGI_SENTINEL;
         uint32_t present_flags = DXGI_SENTINEL;
         if (p_event->UserDataLength >= ptr_size + 8 && p_event->UserData) {
@@ -62,7 +63,7 @@ void EtwSessionManager::handle_dxgi_event(
 
         rec.auxiliary_data = swapchain_ptr;
         rec.payload.dxgi_present = { sync_interval, present_flags };
-        in_flight_present_.insert(thread_key, { ctx.timestamp, swapchain_ptr, ctx.pid, ctx.tid, sync_interval, present_flags });
+        in_flight_present_.insert(present_flight_key, { ctx.timestamp, swapchain_ptr, ctx.pid, ctx.tid, sync_interval, present_flags });
         emit_ndjson_only(rec);
         return;
     }
@@ -70,12 +71,26 @@ void EtwSessionManager::handle_dxgi_event(
     if (ctx.event_id == 43 || ctx.event_id == 56) { // Present Stop / PresentMultiplaneOverlay Stop
         rec.auxiliary_data = 0;
         PresentInFlight present_data{};
-        const bool has_in_flight = in_flight_present_.find_and_erase(thread_key, present_data);
+        const bool has_in_flight = in_flight_present_.find_and_erase(present_flight_key, present_data);
 
         // Always push Event 43/56 to flight recorder and ndjson writer (N-2)
         // If orphaned (no matching Event 42/55), fallback skips inter-frame calculation to prevent baseline pollution
         if (has_in_flight && present_data.pid == ctx.pid) {
             rec.payload.dxgi_present = { present_data.sync_interval, present_data.present_flags };
+
+            int32_t present_result = 0;
+            if (p_event->UserDataLength >= sizeof(int32_t) && p_event->UserData) {
+                std::memcpy(&present_result, p_event->UserData, sizeof(int32_t));
+            }
+            const bool is_present_test =
+                (present_data.present_flags != DXGI_SENTINEL) &&
+                ((present_data.present_flags & 0x00000001U) != 0);
+            const bool present_failed = (present_result != 0);
+            if (is_present_test || present_failed) {
+                emit_ndjson_only(rec);
+                return;
+            }
+
             const uint64_t start_qpc = present_data.start_qpc;
             const uint64_t swapchain_ptr = present_data.swapchain_ptr;
             const uint64_t swapchain_key = make_swapchain_key(ctx.pid, swapchain_ptr);
@@ -102,7 +117,7 @@ void EtwSessionManager::handle_dxgi_event(
             // last_present_table_ by skipping insertion on duplicate Stop events.
             if (delta_res.is_duplicate_present_path) {
                 rec.flags |= EventFlags::DXGI_DUPLICATE_PRESENT_PATH;
-            } else {
+            } else if (!has_prev || ctx.timestamp >= prev_qpc) {
                 last_present_table_.insert(swapchain_key, { ctx.timestamp, ctx.pid, ctx.tid, ctx.event_id });
             }
 
@@ -114,16 +129,15 @@ void EtwSessionManager::handle_dxgi_event(
             const uint64_t emit_dur_us =
                 std::min(delta_res.effective_dur_us, PAUSE_CEILING_US);
             rec.duration_us = static_cast<uint32_t>(emit_dur_us);
-            emit_event(rec);
+            emit_event(rec, true, RingLane::USER);
 
             // Guard pacing ingestion: duplicates must not pollute the rolling baseline, SessionBenchmark,
             // or trigger reports. The flight recorder push and NDJSON write above are unconditional so
             // that all Stop events remain observable in the raw stream.
-            // NOTE: In-flight pairing assumes 42->43->55->56 ordering. If a title emits 42->55->43->56,
-            // the 43-Stop pairs with the 55-Start (different thread keys), yielding a slightly wrong
-            // API duration for rec.duration_us on event 43 (cosmetic only). Dedup operates on
-            // last_present_table_ inter-Stop deltas and Stop-id identity (43 <-> 56), so it is
-            // robust to Start-pairing interleaving.
+            // NOTE: Standard DXGI (42/43) and MPO (55/56) use distinct in-flight keys via
+            // make_present_flight_key() so nested/interleaved 42->55->43->56 on the same thread pair
+            // independently without clobbering. Dedup operates on last_present_table_ inter-Stop deltas
+            // and Stop-id identity (43 <-> 56).
             if (!delta_res.is_baseline_reset && delta_res.effective_dur_us > 0 &&
                 !delta_res.is_duplicate_present_path) {
                 const double dur_ms = delta_res.effective_dur_us / 1000.0;
@@ -132,7 +146,7 @@ void EtwSessionManager::handle_dxgi_event(
             }
         } else {
             rec.payload.dxgi_present = { 0xFFFFFFFFU, 0xFFFFFFFFU };
-            emit_event(rec);
+            emit_event(rec, true, RingLane::USER);
         }
         return;
     }
@@ -154,12 +168,18 @@ void EtwSessionManager::handle_d3d12_event(
     if (!is_pso_task) return;
 
     rec.category = static_cast<uint16_t>(EventCategory::D3D12_PSO_CREATE);
+    const bool is_32bit = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
+    const size_t ptr_size = is_32bit ? 4U : 8U;
     uint64_t pso_ptr = 0;
-    if (p_event->UserDataLength >= sizeof(uint64_t) && p_event->UserData) {
-        if (p_event->UserDataLength >= 16) {
-            std::memcpy(&pso_ptr, static_cast<const uint8_t*>(p_event->UserData) + 8, sizeof(uint64_t));
+    if (p_event->UserDataLength >= ptr_size && p_event->UserData) {
+        const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
+        const size_t offset = (p_event->UserDataLength >= (2 * ptr_size)) ? ptr_size : 0U;
+        if (is_32bit) {
+            uint32_t ptr32 = 0;
+            std::memcpy(&ptr32, raw + offset, sizeof(uint32_t));
+            pso_ptr = ptr32;
         } else {
-            std::memcpy(&pso_ptr, p_event->UserData, sizeof(uint64_t));
+            std::memcpy(&pso_ptr, raw + offset, sizeof(uint64_t));
         }
     }
 
@@ -199,7 +219,7 @@ void EtwSessionManager::handle_d3d12_event(
         rec.flags = flags;
         rec.auxiliary_data = pso_ptr;
         const bool data_ok = found && (rec.duration_us > 0);
-        emit_event(rec, data_ok);
+        emit_event(rec, data_ok, RingLane::USER);
         return;
     }
 

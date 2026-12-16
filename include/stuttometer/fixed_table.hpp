@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <atomic>
 #include <cstring>
@@ -86,6 +87,8 @@ public:
         }
         insertion_failures_.store(0, std::memory_order_relaxed);
         unpaired_evictions_.store(0, std::memory_order_relaxed);
+        active_count_.store(0, std::memory_order_relaxed);
+        tombstone_count_.store(0, std::memory_order_relaxed);
     }
 
     // Insert or update an in-flight key-value pair with spin-wait on STATE_WRITING
@@ -94,6 +97,8 @@ public:
             insertion_failures_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+
+        maybe_sweep_tombstones();
 
         const size_t start_idx = hash_key(key) & MASK;
         constexpr size_t MAX_PROBES = 128;
@@ -174,6 +179,9 @@ public:
                             uint8_t target_state = target_slot.state.load(std::memory_order_acquire);
                             if (target_state == STATE_EMPTY || target_state == STATE_TOMBSTONE) {
                                 if (target_slot.state.compare_exchange_strong(target_state, STATE_WRITING, std::memory_order_acquire)) {
+                                    if (target_state == STATE_TOMBSTONE) {
+                                        tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                                    }
                                     const uint64_t seq = target_slot.sequence.load(std::memory_order_relaxed);
                                     target_slot.sequence.store(seq + 1, std::memory_order_release);
                                     std::atomic_thread_fence(std::memory_order_release);
@@ -183,6 +191,7 @@ public:
 
                                     std::atomic_thread_fence(std::memory_order_release);
                                     target_slot.sequence.store(seq + 2, std::memory_order_release);
+                                    active_count_.fetch_add(1, std::memory_order_release);
                                     target_slot.state.store(STATE_VALID, std::memory_order_release);
                                     return true;
                                 }
@@ -205,6 +214,7 @@ public:
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
+                            active_count_.fetch_add(1, std::memory_order_release);
                             slot.state.store(STATE_VALID, std::memory_order_release);
                             return true;
                         }
@@ -220,12 +230,14 @@ public:
                 }
             }
 
-            if (retry_needed) {
+            if (retry_needed || saw_writing) {
                 const size_t pause_cycles = 1ULL << std::min(retry, static_cast<size_t>(6));
                 for (size_t p = 0; p < pause_cycles; ++p) {
                     cpu_pause();
                 }
-                continue; // Re-probe from start_idx with backoff
+                if (retry_needed) {
+                    continue; // Re-probe from start_idx with backoff
+                }
             }
 
             // If probe chain ended without finding EMPTY, but we found a tombstone, claim it
@@ -234,6 +246,9 @@ public:
                 uint8_t target_state = target_slot.state.load(std::memory_order_acquire);
                 if (target_state == STATE_EMPTY || target_state == STATE_TOMBSTONE) {
                     if (target_slot.state.compare_exchange_strong(target_state, STATE_WRITING, std::memory_order_acquire)) {
+                        if (target_state == STATE_TOMBSTONE) {
+                            tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                        }
                         const uint64_t seq = target_slot.sequence.load(std::memory_order_relaxed);
                         target_slot.sequence.store(seq + 1, std::memory_order_release);
                         std::atomic_thread_fence(std::memory_order_release);
@@ -243,6 +258,7 @@ public:
 
                         std::atomic_thread_fence(std::memory_order_release);
                         target_slot.sequence.store(seq + 2, std::memory_order_release);
+                        active_count_.fetch_add(1, std::memory_order_release);
                         target_slot.state.store(STATE_VALID, std::memory_order_release);
                         return true;
                     }
@@ -347,6 +363,8 @@ public:
             return false;
         }
 
+        maybe_sweep_tombstones();
+
         const size_t start_idx = hash_key(key) & MASK;
         constexpr size_t MAX_PROBES = 128;
         constexpr size_t MAX_SLOT_SPINS = 64;
@@ -423,6 +441,9 @@ public:
                             uint8_t target_state = target_slot.state.load(std::memory_order_acquire);
                             if (target_state == STATE_EMPTY || target_state == STATE_TOMBSTONE) {
                                 if (target_slot.state.compare_exchange_strong(target_state, STATE_WRITING, std::memory_order_acquire)) {
+                                    if (target_state == STATE_TOMBSTONE) {
+                                        tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                                    }
                                     const uint64_t seq = target_slot.sequence.load(std::memory_order_relaxed);
                                     target_slot.sequence.store(seq + 1, std::memory_order_release);
                                     std::atomic_thread_fence(std::memory_order_release);
@@ -433,6 +454,7 @@ public:
 
                                     std::atomic_thread_fence(std::memory_order_release);
                                     target_slot.sequence.store(seq + 2, std::memory_order_release);
+                                    active_count_.fetch_add(1, std::memory_order_release);
                                     target_slot.state.store(STATE_VALID, std::memory_order_release);
                                     return true;
                                 }
@@ -453,6 +475,7 @@ public:
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
+                            active_count_.fetch_add(1, std::memory_order_release);
                             slot.state.store(STATE_VALID, std::memory_order_release);
                             return true;
                         }
@@ -467,12 +490,14 @@ public:
                 }
             }
 
-            if (retry_needed) {
+            if (retry_needed || saw_writing) {
                 const size_t pause_cycles = 1ULL << std::min(retry, static_cast<size_t>(6));
                 for (size_t p = 0; p < pause_cycles; ++p) {
                     cpu_pause();
                 }
-                continue; // Re-probe from start_idx with backoff
+                if (retry_needed) {
+                    continue; // Re-probe from start_idx with backoff
+                }
             }
 
             if (first_tombstone_idx != -1 && !saw_writing) {
@@ -480,6 +505,9 @@ public:
                 uint8_t target_state = target_slot.state.load(std::memory_order_acquire);
                 if (target_state == STATE_EMPTY || target_state == STATE_TOMBSTONE) {
                     if (target_slot.state.compare_exchange_strong(target_state, STATE_WRITING, std::memory_order_acquire)) {
+                        if (target_state == STATE_TOMBSTONE) {
+                            tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                        }
                         const uint64_t seq = target_slot.sequence.load(std::memory_order_relaxed);
                         target_slot.sequence.store(seq + 1, std::memory_order_release);
                         std::atomic_thread_fence(std::memory_order_release);
@@ -490,6 +518,7 @@ public:
 
                         std::atomic_thread_fence(std::memory_order_release);
                         target_slot.sequence.store(seq + 2, std::memory_order_release);
+                        active_count_.fetch_add(1, std::memory_order_release);
                         target_slot.state.store(STATE_VALID, std::memory_order_release);
                         return true;
                     }
@@ -563,7 +592,25 @@ public:
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
-                            slot.state.store(STATE_TOMBSTONE, std::memory_order_release);
+                            const bool next_is_empty =
+                                (slots_[(idx + 1) & MASK].state.load(std::memory_order_acquire) == STATE_EMPTY);
+                            if (next_is_empty) {
+                                slot.state.store(STATE_EMPTY, std::memory_order_release);
+                                active_count_.fetch_sub(1, std::memory_order_release);
+                                for (size_t step = 1; step <= MAX_PROBES; ++step) {
+                                    const size_t prev_idx = (idx - step) & MASK;
+                                    uint8_t expected = STATE_TOMBSTONE;
+                                    if (!slots_[prev_idx].state.compare_exchange_strong(
+                                            expected, STATE_EMPTY, std::memory_order_acq_rel)) {
+                                        break;
+                                    }
+                                    tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                                }
+                            } else {
+                                tombstone_count_.fetch_add(1, std::memory_order_relaxed);
+                                slot.state.store(STATE_TOMBSTONE, std::memory_order_release);
+                                active_count_.fetch_sub(1, std::memory_order_release);
+                            }
                             return true;
                         }
                         continue; // CAS failed, retry this slot
@@ -603,6 +650,9 @@ public:
                 const size_t idx = (start_idx + probe) & MASK;
                 const Slot& slot = slots_[idx];
 
+                constexpr size_t MAX_TORN_RETRIES = 16;
+                size_t torn_retries = 0;
+
                 while (true) {
                     uint8_t current_state = slot.state.load(std::memory_order_acquire);
                     size_t spins = 0;
@@ -632,6 +682,10 @@ public:
                     if (current_state == STATE_VALID && slot.key.load(std::memory_order_acquire) == key) {
                         const uint64_t seq1 = slot.sequence.load(std::memory_order_acquire);
                         if (seq1 % 2 != 0) {
+                            if (++torn_retries > MAX_TORN_RETRIES) {
+                                saw_writing = true;
+                                break;
+                            }
                             cpu_pause();
                             continue; // Writing in progress
                         }
@@ -645,6 +699,10 @@ public:
                             slot.state.load(std::memory_order_acquire) == STATE_VALID &&
                             slot.key.load(std::memory_order_acquire) == key) {
                             return true;
+                        }
+                        if (++torn_retries > MAX_TORN_RETRIES) {
+                            saw_writing = true;
+                            break;
                         }
                         continue; // Torn read or slot modified during copy, retry
                     }
@@ -708,7 +766,9 @@ public:
 
                         std::atomic_thread_fence(std::memory_order_release);
                         slot.sequence.store(seq + 2, std::memory_order_release);
+                        tombstone_count_.fetch_add(1, std::memory_order_relaxed);
                         slot.state.store(STATE_TOMBSTONE, std::memory_order_release);
+                        active_count_.fetch_sub(1, std::memory_order_release);
                         ++evicted;
                     }
                 }
@@ -736,9 +796,30 @@ private:
         return static_cast<size_t>(x);
     }
 
+    void maybe_sweep_tombstones() noexcept {
+        if (tombstone_count_.load(std::memory_order_relaxed) < (Capacity / 4)) {
+            return;
+        }
+        if (active_count_.load(std::memory_order_acquire) != 0) {
+            return;
+        }
+        for (size_t i = 0; i < Capacity; ++i) {
+            if (active_count_.load(std::memory_order_acquire) != 0) {
+                return;
+            }
+            uint8_t expected = STATE_TOMBSTONE;
+            if (slots_[i].state.compare_exchange_strong(
+                    expected, STATE_EMPTY, std::memory_order_acq_rel)) {
+                tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
     std::unique_ptr<Slot[]> slots_;
     alignas(64) std::atomic<uint64_t> insertion_failures_{0};
     alignas(64) std::atomic<uint64_t> unpaired_evictions_{0};
+    alignas(64) std::atomic<size_t> active_count_{0};
+    std::atomic<size_t> tombstone_count_{0};
 };
 
 } // namespace stuttometer
