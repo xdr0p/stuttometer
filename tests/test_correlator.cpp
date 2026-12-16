@@ -3321,6 +3321,184 @@ int main() {
             }
             std::cout << "  -> CSwitch initiation pruning & abs(offset_ms) tie-break (C2-6) PASSED.\n";
         }
+
+        // Regression (#1): 350 ms probe tail must not leak post-trigger events into root-cause hypotheses
+        {
+            std::cout << "[TEST] Verifying probe tail isolation & causality overlap (#1)...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t trig_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(300.0, qpc_freq);
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            trig.trigger_timestamp_qpc = trig_qpc;
+            trig.duration_ms = 40.0;
+            trig.baseline_avg_ms = 8.0;
+            trig.target_pid = 4242;
+            trig.target_tid = 101;
+
+            std::vector<stuttometer::EtwEventRecord> snap;
+            // DXGI trigger frame + post-trigger frames at +100ms, +200ms, +300ms
+            for (double off : { -8.0, 0.0, 100.0, 200.0, 300.0 }) {
+                stuttometer::EtwEventRecord dxgi{};
+                dxgi.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+                dxgi.qpc_timestamp = (off >= 0.0)
+                    ? (trig_qpc + stuttometer::ms_to_qpc_delta(off, qpc_freq))
+                    : (trig_qpc - stuttometer::ms_to_qpc_delta(-off, qpc_freq));
+                dxgi.pid = 4242;
+                dxgi.tid = 101;
+                dxgi.duration_us = (off == 0.0) ? 40000 : 8000;
+                snap.push_back(dxgi);
+            }
+
+            // Unrelated 5ms DPC at +200ms (starts at +195ms > 30ms) -> must be excluded
+            stuttometer::EtwEventRecord late_dpc{};
+            late_dpc.category = static_cast<uint16_t>(stuttometer::EventCategory::DPC);
+            late_dpc.qpc_timestamp = trig_qpc + stuttometer::ms_to_qpc_delta(200.0, qpc_freq);
+            late_dpc.duration_us = 5000;
+            snap.push_back(late_dpc);
+
+            // Long 200ms PSO ending at +150ms (starts at -50ms <= 30ms) -> must be captured
+            stuttometer::EtwEventRecord overlap_pso{};
+            overlap_pso.category = static_cast<uint16_t>(stuttometer::EventCategory::D3D12_PSO_CREATE);
+            overlap_pso.qpc_timestamp = trig_qpc + stuttometer::ms_to_qpc_delta(150.0, qpc_freq);
+            overlap_pso.pid = 4242;
+            overlap_pso.tid = 101;
+            overlap_pso.duration_us = 200000;
+            snap.push_back(overlap_pso);
+
+            stuttometer::CorrelateOptions opts{};
+            opts.window_pre_ms = 250.0;
+            opts.window_post_ms = 350.0;
+            opts.correlation_post_ms = 30.0;
+            opts.enable_transition_salience = true;
+
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+
+            auto rep = correlator.correlate(snap, trig, qpc_freq, opts, pctx);
+            bool has_dpc = false, has_pso = false;
+            for (const auto& d : rep.diagnoses) {
+                if (d.hypothesis == "dpc_isr_spike") has_dpc = true;
+                if (d.hypothesis == "d3d12_shader_pso_compilation_stall") has_pso = true;
+            }
+            STUTTO_ASSERT(!has_dpc);
+            STUTTO_ASSERT(has_pso);
+            STUTTO_ASSERT(rep.event_context.post_frame_samples == 3);
+            std::cout << "  -> Probe tail isolation & causality overlap PASSED.\n";
+        }
+
+        // Regression (#3): Adaptive high-refresh severity alignment
+        {
+            std::cout << "[TEST] Verifying adaptive high-refresh severity alignment (#3)...\n";
+            stuttometer::TriggerInfo t240{};
+            t240.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            t240.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            t240.baseline_avg_ms = 1000.0 / 240.0;
+            t240.duration_ms = 8.0;
+            t240.spike_ratio = t240.duration_ms / t240.baseline_avg_ms; // ~1.92x
+            STUTTO_ASSERT(stuttometer::classify_severity(t240, 1000.0 / 240.0) == stuttometer::MetricSeverity::WARNING);
+
+            stuttometer::TriggerInfo t60{};
+            t60.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            t60.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            t60.baseline_avg_ms = 16.67;
+            t60.duration_ms = 20.0;
+            t60.spike_ratio = 20.0 / 16.67; // 1.20x
+            STUTTO_ASSERT(stuttometer::classify_severity(t60, 16.67) == stuttometer::MetricSeverity::NORMAL);
+            std::cout << "  -> Adaptive high-refresh severity alignment PASSED.\n";
+        }
+
+        // Regression (#9): External-PID dominant event does not veto gpu_pipeline_stall; thermal_throttle does veto
+        {
+            std::cout << "[TEST] Verifying any_dominant PID affinity & thermal veto (#9)...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t trig_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(300.0, qpc_freq);
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            trig.trigger_timestamp_qpc = trig_qpc;
+            trig.duration_ms = 45.0;
+            trig.target_pid = 4242;
+            trig.target_tid = 101;
+
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+            pctx.kernel_disk_active = true;
+
+            stuttometer::EtwEventRecord ext_disk{};
+            ext_disk.category = static_cast<uint16_t>(stuttometer::EventCategory::DISK);
+            ext_disk.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+            ext_disk.pid = 9999; // External PID
+            ext_disk.duration_us = 30000;
+            auto rep1 = correlator.correlate({ext_disk}, trig, qpc_freq, pctx);
+            bool has_gpu1 = false;
+            for (const auto& d : rep1.diagnoses) {
+                if (d.hypothesis == "gpu_pipeline_stall") has_gpu1 = true;
+            }
+            STUTTO_ASSERT(has_gpu1);
+
+            stuttometer::EtwEventRecord therm{};
+            therm.category = static_cast<uint16_t>(stuttometer::EventCategory::THERMAL_THROTTLE);
+            therm.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+            therm.auxiliary_data = 5;
+            auto rep2 = correlator.correlate({therm}, trig, qpc_freq, pctx);
+            bool has_gpu2 = false;
+            for (const auto& d : rep2.diagnoses) {
+                if (d.hypothesis == "gpu_pipeline_stall") has_gpu2 = true;
+            }
+            STUTTO_ASSERT(!has_gpu2);
+            STUTTO_ASSERT(!rep2.diagnoses.empty());
+            STUTTO_ASSERT(rep2.diagnoses[0].hypothesis == "thermal_throttle");
+            std::cout << "  -> any_dominant PID affinity & thermal veto PASSED.\n";
+        }
+
+        // Regression (#10): Target switch-out CSwitch carrying incoming background thread duration must not pollute core_cswitch_preempt_us
+        {
+            std::cout << "[TEST] Verifying switch-out CSwitch does not pollute core_cswitch_preempt_us (#10)...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t trig_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(300.0, qpc_freq);
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+            trig.reason = stuttometer::TriggerReason::AUDIO_BUFFER_UNDERRUN;
+            trig.trigger_timestamp_qpc = trig_qpc;
+            trig.target_pid = 4242;
+            trig.target_tid = 0;
+            trig.cpu_index = 2;
+
+            stuttometer::EtwEventRecord sw_out{};
+            sw_out.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+            sw_out.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(2.0, qpc_freq);
+            sw_out.pid = 9999; // Incoming background thread
+            sw_out.tid = 8888;
+            sw_out.cpu_index = 2;
+            sw_out.duration_us = 20000;
+            sw_out.payload.cswitch.prev_pid = 4242;
+            sw_out.payload.cswitch.prev_tid = 101;
+            sw_out.flags = stuttometer::EventFlags::CSWITCH_OUT_VOLUNTARY; // Target left voluntarily, incoming has 20ms duration
+
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+            pctx.kernel_cswitch_active = true;
+            pctx.kernel_disk_active = true;
+
+            auto rep = correlator.correlate({sw_out}, trig, qpc_freq, pctx);
+            bool has_smi = false;
+            for (const auto& d : rep.diagnoses) {
+                if (d.hypothesis == "unprofiled_hardware_or_smi_stall") has_smi = true;
+            }
+            STUTTO_ASSERT(has_smi);
+            std::cout << "  -> CSwitch switch-out core_cswitch_preempt_us isolation PASSED.\n";
+        }
+
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

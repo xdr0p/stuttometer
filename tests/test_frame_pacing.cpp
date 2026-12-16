@@ -2265,16 +2265,16 @@ static void test_hybrid_candidate_staleness_sweep_10s() {
     STUTTO_ASSERT(stats.sample_count == 64);
 
     // 2. Isolate D6b from D6a using 8 cycles of 1.5 s synthetic QPC advancement
-    // (12.0 s total elapsed time from candidate_first_qpc) with 5 clean frames
-    // at 16.67 ms per cycle (5 <= 10, keeping D6a completely silent throughout).
+    // (12.0 s total elapsed time from candidate_first_qpc) with 1 clean frame
+    // at 16.67 ms per cycle (keeping both D6a and the periodic-hitch ratio guard silent).
     // On cycle 8 (elapsed > 10.0 s), D6b's 10.0 s staleness sweep fires and clears
     // the candidate (stats.candidate_count drops to 0 specifically due to D6b).
     int hitches_observed = 0;
     bool staleness_sweep_observed = false;
 
     for (int cycle = 1; cycle <= 8; ++cycle) {
-        // 5 clean frames at 16.67 ms (5 <= 10, keeping D6a completely silent)
-        for (int f = 0; f < 5; ++f) {
+        // 1 clean frame at 16.67 ms (keeps D6a and periodic-hitch ratio guard silent)
+        for (int f = 0; f < 1; ++f) {
             qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
             auto res_clean = stuttometer::evaluate_frame_pacing(
                 stats, 16.67, qpc, qpc_freq,
@@ -2632,7 +2632,53 @@ int main() {
             std::cout << "  -> DYNAMIC_ONLY saturated-table suppression PASSED.\n";
         }
 
-        std::cout << "\n>>> ALL 46 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
+        // Regression (Finding #4): Periodic hitches every <= 10 clean frames at 144 FPS must not be silenced or promoted
+        {
+            std::cout << "[TEST] Verifying periodic hitches every <= 10 clean frames are not promoted at 144 FPS...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+            stuttometer::RollingFrameStats stats{};
+            stuttometer::reset_frame_stats(stats, 1000);
+            uint64_t qpc = 1000000ULL;
+
+            for (int i = 0; i < 64; ++i) {
+                qpc += stuttometer::ms_to_qpc_delta(6.94, qpc_freq);
+                auto r = stuttometer::evaluate_frame_pacing(
+                    stats, 6.94, qpc, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67,
+                    stuttometer::PacingProfile::AUTO_ADAPTIVE
+                );
+                STUTTO_ASSERT(!r.is_stutter);
+            }
+
+            int stutter_count = 0;
+            for (int cycle = 0; cycle < 80; ++cycle) {
+                for (int f = 0; f < 10; ++f) {
+                    qpc += stuttometer::ms_to_qpc_delta(6.94, qpc_freq);
+                    auto rc = stuttometer::evaluate_frame_pacing(
+                        stats, 6.94, qpc, qpc_freq,
+                        stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67,
+                        stuttometer::PacingProfile::AUTO_ADAPTIVE
+                    );
+                    STUTTO_ASSERT(!rc.is_stutter);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(25.0, qpc_freq);
+                auto rh = stuttometer::evaluate_frame_pacing(
+                    stats, 25.0, qpc, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67,
+                    stuttometer::PacingProfile::AUTO_ADAPTIVE
+                );
+                if (rh.is_stutter) ++stutter_count;
+            }
+
+            STUTTO_ASSERT(stuttometer::calculate_mean_ms(stats) < 8.0);
+            STUTTO_ASSERT(stutter_count >= 5);
+            std::cout << "  -> Periodic 144 FPS hitch non-promotion PASSED (stutters=" << stutter_count << ").\n";
+        }
+
+        std::cout << "\n>>> ALL 47 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "\n[TEST FAILED] Exception: " << e.what() << "\n";

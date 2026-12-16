@@ -190,6 +190,26 @@ static AnchorAndPeak find_anchor_and_peak(const DiagnosticReport& report) noexce
     return { trig_idx, peak_idx, peak_dur };
 }
 
+static double compute_timeline_max_ms(const DiagnosticReport& report) noexcept {
+    double max_ms = 50.0;
+    if (report.present_threshold_ms * 1.5 > max_ms) {
+        max_ms = report.present_threshold_ms * 1.5;
+    }
+    const bool is_judder =
+        (report.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
+         report.trigger.reason == TriggerReason::CADENCE_JUDDER);
+    if (!is_judder && report.trigger.duration_ms * 1.2 > max_ms) {
+        max_ms = report.trigger.duration_ms * 1.2;
+    }
+    for (const auto& pt : report.frame_timeline) {
+        if (pt.duration_ms * 1.15 > max_ms) {
+            max_ms = pt.duration_ms * 1.15;
+        }
+    }
+    if (max_ms > 5000.0) max_ms = 5000.0;
+    return max_ms;
+}
+
 Gdiplus::PointF compute_peak_pixel(
     const DiagnosticReport& report, int width, int /*height*/, float s
 ) {
@@ -206,19 +226,7 @@ Gdiplus::PointF compute_peak_pixel(
     const float plot_w      = content_w - 76.0f * s;
     const float plot_h      = graph_h - 60.0f * s;
 
-    double max_ms = 50.0;
-    if (report.present_threshold_ms * 1.5 > max_ms) {
-        max_ms = report.present_threshold_ms * 1.5;
-    }
-    if (report.trigger.duration_ms * 1.2 > max_ms) {
-        max_ms = report.trigger.duration_ms * 1.2;
-    }
-    for (const auto& pt : report.frame_timeline) {
-        if (pt.duration_ms * 1.15 > max_ms) {
-            max_ms = pt.duration_ms * 1.15;
-        }
-    }
-    if (max_ms > 5000.0) max_ms = 5000.0;
+    const double max_ms = compute_timeline_max_ms(report);
 
     const size_t pt_count = report.frame_timeline.size();
     const AnchorAndPeak ap = find_anchor_and_peak(report);
@@ -673,19 +681,7 @@ static void draw_card(
         g.DrawString(msg.c_str(), -1, &font_regular, rc_msg, &fmt_center, &br_muted);
     } else {
         // ---- Normal frametime timeline ----
-        double max_ms = 50.0;
-        if (report.present_threshold_ms * 1.5 > max_ms) {
-            max_ms = report.present_threshold_ms * 1.5;
-        }
-        if (report.trigger.duration_ms * 1.2 > max_ms) {
-            max_ms = report.trigger.duration_ms * 1.2;
-        }
-        for (const auto& pt : report.frame_timeline) {
-            if (pt.duration_ms * 1.15 > max_ms) {
-                max_ms = pt.duration_ms * 1.15;
-            }
-        }
-        if (max_ms > 5000.0) max_ms = 5000.0;
+        const double max_ms = detail::compute_timeline_max_ms(report);
 
         // Horizontal gridlines
         const double grid_steps[] = { stuttometer::DEFAULT_60HZ_VBLANK_MS, 33.33, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0 };

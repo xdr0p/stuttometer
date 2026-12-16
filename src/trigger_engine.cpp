@@ -135,6 +135,7 @@ bool TriggerEngine::initiate_trigger_atomic(
     uint64_t my_gen = 0;
     uint64_t now_qpc = 0;
     uint64_t effective_post = 0;
+    bool post_already_elapsed = false;
     {
         while (writer_lock_.test_and_set(std::memory_order_acquire)) {
             cpu_pause();
@@ -151,6 +152,7 @@ bool TriggerEngine::initiate_trigger_atomic(
 
         now_qpc = get_current_qpc();
         claimed_timestamp_qpc_.store(now_qpc, std::memory_order_release);
+        active_trigger_event_qpc_.store(timestamp_qpc, std::memory_order_release);
         active_source_.store(src, std::memory_order_release);
 
         // Evaluate eligibility for adaptive probe window (D5 / D8)
@@ -166,8 +168,13 @@ bool TriggerEngine::initiate_trigger_atomic(
             ? std::max(post_window_qpc_, probe_qpc_)
             : post_window_qpc_;
 
+        post_already_elapsed =
+            (src == TriggerSource::FRAME_PACING_JUDDER &&
+             now_qpc >= timestamp_qpc &&
+             (now_qpc - timestamp_qpc) >= effective_post);
+
         effective_post_window_qpc_.store(effective_post, std::memory_order_release);
-        post_target_qpc_.store(now_qpc + effective_post, std::memory_order_release);
+        post_target_qpc_.store(post_already_elapsed ? now_qpc : (now_qpc + effective_post), std::memory_order_release);
         staged_gpu_payload_.store(0, std::memory_order_release);
         report_consumed_.store(false, std::memory_order_release);
 
@@ -214,7 +221,7 @@ bool TriggerEngine::initiate_trigger_atomic(
         std::atomic_thread_fence(std::memory_order_release);
         active_trigger_seq_.store(seq + 2, std::memory_order_release); // Mark even (valid data published)
 
-        const TriggerState next_state = (effective_post > 0)
+        const TriggerState next_state = (effective_post > 0 && !post_already_elapsed)
             ? TriggerState::COLLECTING_POST
             : TriggerState::FROZEN;
 
@@ -341,7 +348,10 @@ bool TriggerEngine::on_dxgi_present(uint32_t pid, uint32_t tid, double duration_
     const uint64_t trig_ts = (pacing_res.trigger_timestamp_qpc > 0)
         ? pacing_res.trigger_timestamp_qpc : timestamp_qpc;
     const double trig_dur = (pacing_res.duration_ms > 0.0)
-        ? pacing_res.duration_ms : duration_ms;
+        ? pacing_res.duration_ms
+        : (pacing_res.reason == TriggerReason::CADENCE_JUDDER && pacing_res.baseline_avg_ms > 0.0
+            ? pacing_res.baseline_avg_ms
+            : duration_ms);
 
     return initiate_trigger_atomic(
         src,
@@ -381,6 +391,16 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
 
     if (is_collecting_dxgi) {
         const uint64_t expected_gen = claim_generation_.load(std::memory_order_acquire);
+        const uint64_t trig_event_qpc = active_trigger_event_qpc_.load(std::memory_order_acquire);
+        const uint64_t upgrade_window_qpc = (post_window_qpc_ > 0)
+            ? post_window_qpc_
+            : ms_to_qpc_delta(30.0, qpc_freq_);
+        const uint64_t event_delta = (timestamp_qpc >= trig_event_qpc)
+            ? (timestamp_qpc - trig_event_qpc)
+            : (trig_event_qpc - timestamp_qpc);
+        if (trig_event_qpc != 0 && event_delta > upgrade_window_qpc) {
+            return false;
+        }
 
         const double vblank_ms = vblank_interval_ms();
         if (vblank_ms > 0.0) {
@@ -479,7 +499,10 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
     const uint64_t trig_ts = (pacing_res.trigger_timestamp_qpc > 0)
         ? pacing_res.trigger_timestamp_qpc : timestamp_qpc;
     const double trig_dur = (pacing_res.duration_ms > 0.0)
-        ? pacing_res.duration_ms : duration_ms;
+        ? pacing_res.duration_ms
+        : (pacing_res.reason == TriggerReason::CADENCE_JUDDER && pacing_res.baseline_avg_ms > 0.0
+            ? pacing_res.baseline_avg_ms
+            : duration_ms);
 
     // Apply vblank floor strictly to stutter candidates (not normal frames)
     const double vblank_ms = vblank_interval_ms();
@@ -692,8 +715,15 @@ bool TriggerEngine::poll_state(
         // Step 3: Compute capture bounds based on out_trigger
         const uint64_t trig_qpc = out_trigger.trigger_timestamp_qpc;
         const TriggerSource trig_src = out_trigger.source;
-        const uint64_t pre_qpc = (trig_src == TriggerSource::KERNEL_FRAME_STALL)
+        const uint64_t base_pre_qpc = (trig_src == TriggerSource::KERNEL_FRAME_STALL)
             ? gpu_pre_window_qpc_ : pre_window_qpc_;
+        uint64_t pre_qpc = base_pre_qpc;
+        if (trig_src == TriggerSource::DXGI_PRESENT_STUTTER ||
+            trig_src == TriggerSource::KERNEL_FRAME_STALL) {
+            const double max_pre_ms = PAUSE_CEILING_MS + config_.window_pre_ms;
+            const double needed_pre_ms = std::min(out_trigger.duration_ms + 50.0, max_pre_ms);
+            pre_qpc = std::max(base_pre_qpc, ms_to_qpc_delta(needed_pre_ms, qpc_freq_));
+        }
 
         out_from_qpc = (trig_qpc > pre_qpc) ? (trig_qpc - pre_qpc) : 0;
         out_to_qpc   = trig_qpc + effective_post_window_qpc_.load(std::memory_order_acquire);
@@ -709,18 +739,24 @@ bool TriggerEngine::poll_state(
     return false;
 }
 
-void TriggerEngine::on_report_completed(uint64_t current_qpc) noexcept {
+void TriggerEngine::on_report_completed(uint64_t current_qpc, bool skip_cooldown) noexcept {
     while (writer_lock_.test_and_set(std::memory_order_acquire)) {
         cpu_pause();
     }
-    cooldown_target_qpc_.store(current_qpc + cooldown_qpc_, std::memory_order_release);
     frozen_timestamp_qpc_.store(0, std::memory_order_release);
     claimed_timestamp_qpc_.store(0, std::memory_order_release);
+    active_trigger_event_qpc_.store(0, std::memory_order_release);
     effective_post_window_qpc_.store(post_window_qpc_, std::memory_order_release);
     active_source_.store(TriggerSource::NONE, std::memory_order_release);
     staged_gpu_payload_.store(0, std::memory_order_release);
     report_consumed_.store(false, std::memory_order_release);
-    state_.store(TriggerState::COOLDOWN, std::memory_order_release);
+    if (skip_cooldown) {
+        cooldown_target_qpc_.store(0, std::memory_order_release);
+        state_.store(TriggerState::ARMED, std::memory_order_release);
+    } else {
+        cooldown_target_qpc_.store(current_qpc + cooldown_qpc_, std::memory_order_release);
+        state_.store(TriggerState::COOLDOWN, std::memory_order_release);
+    }
     writer_lock_.clear(std::memory_order_release);
 }
 

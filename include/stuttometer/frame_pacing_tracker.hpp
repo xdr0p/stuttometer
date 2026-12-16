@@ -246,7 +246,7 @@ struct alignas(64) RollingFrameStats {
     uint64_t candidate_sum_us{0};                       // Bytes 304..311
     uint64_t candidate_sum_sq_us{0};                    // Bytes 312..319
     uint8_t  judder_episode_active{0};                  // Byte  320 (Cache line 5 start)
-    uint8_t  _judder_reserved_0{0};                     // Byte  321
+    uint8_t  judder_clean_streak{0};                    // Byte  321 (consecutive non-alternating clean frames while active)
     uint16_t judder_episode_alternations{0};            // Bytes 322..323
     uint16_t judder_episode_max_swing_q100{0};          // Bytes 324..325
     uint16_t _judder_pad{0};                            // Bytes 326..327
@@ -257,7 +257,9 @@ struct alignas(64) RollingFrameStats {
     uint16_t candidate_eval_count{0};                   // Bytes 352..353 (M3: candidate evaluation iterations [telemetry])
     uint16_t hysteresis_factor_q100{100};               // Bytes 354..355 (M3: hysteresis ratio * 100)
     uint32_t baseline_observed_var_us{0};               // Bytes 356..359 (M3: cached baseline variance in us^2 [telemetry])
-    uint64_t _adaptation_reserved[3]{};                 // Bytes 360..383 (24 bytes reserved)
+    uint64_t _adaptation_reserved[2]{};                 // Bytes 360..375 (16 bytes reserved)
+    uint32_t candidate_total_clean_frames{0};           // Bytes 376..379 (clean frames interleaved during candidate)
+    uint32_t _adaptation_pad{0};                        // Bytes 380..383 (padding to 384 B)
 };
 static_assert(sizeof(RollingFrameStats) == 384, "RollingFrameStats must be exactly 384 bytes (6 cache lines)");
 static_assert(offsetof(RollingFrameStats, judder_episode_active) == 320);
@@ -284,12 +286,22 @@ inline void reset_cadence_state(RollingFrameStats& stats) noexcept {
 inline void clear_cadence_candidate(RollingFrameStats& stats) noexcept {
     stats.candidate_consecutive_skips = 0;
     stats.candidate_clean_frames_since_last_match = 0;
+    stats.candidate_total_clean_frames = 0;
     stats.candidate_count        = 0;
     stats.candidate_sum_us       = 0;
     stats.candidate_sum_sq_us    = 0;
     stats.candidate_first_qpc    = 0;
     stats.candidate_eval_count   = 0;
     stats.hysteresis_factor_q100 = pacing_tuning::HYSTERESIS_BASE_Q100;
+}
+
+inline void clear_judder_episode(RollingFrameStats& stats) noexcept {
+    stats.judder_episode_active = 0;
+    stats.judder_clean_streak = 0;
+    stats.judder_episode_alternations = 0;
+    stats.judder_episode_max_swing_q100 = 0;
+    stats.judder_episode_start_qpc = 0;
+    stats.judder_episode_last_alt_qpc = 0;
 }
 
 inline void reset_frame_stats(RollingFrameStats& stats, uint64_t qpc_ts = 0) noexcept {
@@ -306,21 +318,17 @@ inline void reset_frame_stats(RollingFrameStats& stats, uint64_t qpc_ts = 0) noe
     stats.candidate_consecutive_skips = 0;
     stats.candidate_clean_frames_since_last_match = 0;
     clear_cadence_candidate(stats);
-    stats.judder_episode_active = 0;
-    stats._judder_reserved_0 = 0;
-    stats.judder_episode_alternations = 0;
-    stats.judder_episode_max_swing_q100 = 0;
+    clear_judder_episode(stats);
     stats._judder_pad = 0;
-    stats.judder_episode_start_qpc = 0;
-    stats.judder_episode_last_alt_qpc = 0;
     stats.streaming_sigma_us = 0;
     stats.last_promoted_mean_us = 0;
     stats.candidate_eval_count = 0;
     stats.hysteresis_factor_q100 = 100;
     stats.baseline_observed_var_us = 0;
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < 2; ++i) {
         stats._adaptation_reserved[i] = 0;
     }
+    stats._adaptation_pad = 0;
 }
 
 inline double calculate_mean_ms(const RollingFrameStats& stats) noexcept {
@@ -344,6 +352,7 @@ inline double calculate_stddev_ms(const RollingFrameStats& stats) noexcept {
 struct CadenceDeltaResult {
     int32_t delta_us{0};
     bool is_alternating{false};
+    bool exceeds_swing{false};
 };
 
 inline CadenceDeltaResult calculate_cadence_delta(
@@ -358,14 +367,15 @@ inline CadenceDeltaResult calculate_cadence_delta(
 
     const double mean_us = static_cast<double>(stats.sum_dur_us) / stats.sample_count;
     const double swing_threshold_us = mean_us * swing_ratio;
+    const bool exceeds_swing = (std::abs(delta) >= swing_threshold_us);
 
     bool is_alt = false;
-    if (std::abs(delta) >= swing_threshold_us && stats.last_delta_us != 0) {
+    if (exceeds_swing && stats.last_delta_us != 0) {
         const bool sign_curr = (delta > 0);
         const bool sign_prev = (stats.last_delta_us > 0);
         is_alt = (sign_curr != sign_prev);
     }
-    return { delta, is_alt };
+    return { delta, is_alt, exceeds_swing };
 }
 
 // Pushes a non-stuttering clean frame into the rolling window
@@ -381,7 +391,7 @@ inline void push_clean_frame(RollingFrameStats& stats, uint32_t dur_us, uint64_t
         } else {
             stats.alternating_cadence_count = 0;
         }
-        stats.last_delta_us = cadence.delta_us;
+        stats.last_delta_us = cadence.exceeds_swing ? cadence.delta_us : 0;
     } else {
         stats.last_delta_us = 0;
         stats.alternating_cadence_count = 0;
@@ -566,6 +576,12 @@ constexpr uint32_t MAX_CLEAN_FRAMES_BEFORE_STALE_CLEAR = 10;
         return CandidateOutcome::ACCUMULATED;
     }
 
+    // Majority gate (#4): reject promotion if clean frames account for >= 33% of samples
+    if (stats.candidate_total_clean_frames * 2ULL >= static_cast<uint64_t>(stats.candidate_count)) {
+        clear_cadence_candidate(stats);
+        return CandidateOutcome::RESET;
+    }
+
     // Promote candidate → baseline.
     const uint32_t seed_us = static_cast<uint32_t>(mean_us);
     for (size_t i = 0; i < 64; ++i) {
@@ -583,6 +599,9 @@ constexpr uint32_t MAX_CLEAN_FRAMES_BEFORE_STALE_CLEAR = 10;
     stats.candidate_eval_count     = 0;
 
     clear_cadence_candidate(stats);
+    clear_judder_episode(stats);
+    stats.last_delta_us = 0;
+    stats.alternating_cadence_count = 0;
 
     out_promoted_avg_ms = current_cand_mean_ms;
     return CandidateOutcome::PROMOTED;
@@ -821,12 +840,13 @@ inline FramePacingResult evaluate_frame_pacing(
                                 const double swing_ratio =
                                     std::abs(static_cast<double>(cadence.delta_us)) / mean_us;
                                 const uint32_t swing_q100 = static_cast<uint32_t>(
-                                    std::min(99999.0, swing_ratio * 100.0));
+                                    std::lround(std::min(99999.0, swing_ratio * 100.0)));
                                 curr_swing_q100 =
                                     static_cast<uint16_t>(std::min<uint32_t>(65535u, swing_q100));
                             }
 
                             stats.judder_episode_active = 1;
+                            stats.judder_clean_streak = 0;
                             stats.judder_episode_alternations = 1;
                             stats.judder_episode_start_qpc = ts;
                             stats.judder_episode_last_alt_qpc = ts;
@@ -836,14 +856,11 @@ inline FramePacingResult evaluate_frame_pacing(
                             res.effective_mean_ms = res.baseline_avg_ms;
                             return res;
                         } else {
-                            stats.judder_episode_active = 0;
-                            stats.judder_episode_alternations = 0;
-                            stats.judder_episode_max_swing_q100 = 0;
-                            stats.judder_episode_start_qpc = 0;
-                            stats.judder_episode_last_alt_qpc = 0;
+                            clear_judder_episode(stats);
                         }
                     }
                 }
+                stats.judder_clean_streak = 0;
                 if (stats.judder_episode_alternations < 0xFFFF) {
                     ++stats.judder_episode_alternations;
                 }
@@ -858,7 +875,7 @@ inline FramePacingResult evaluate_frame_pacing(
                     const double swing_ratio =
                         std::abs(static_cast<double>(cadence.delta_us)) / mean_us;
                     const uint32_t swing_q100 = static_cast<uint32_t>(
-                        std::min(99999.0, swing_ratio * 100.0));
+                        std::lround(std::min(99999.0, swing_ratio * 100.0)));
                     const uint16_t clamped =
                         static_cast<uint16_t>(std::min<uint32_t>(65535u, swing_q100));
                     if (clamped > stats.judder_episode_max_swing_q100) {
@@ -885,11 +902,7 @@ inline FramePacingResult evaluate_frame_pacing(
                             ? 1000.0 / res.baseline_avg_ms : 0.0;
                         res.spike_ratio = 1.0;
                     }
-                    stats.judder_episode_active = 0;
-                    stats.judder_episode_alternations = 0;
-                    stats.judder_episode_max_swing_q100 = 0;
-                    stats.judder_episode_start_qpc = 0;
-                    stats.judder_episode_last_alt_qpc = 0;
+                    clear_judder_episode(stats);
                     if (res.is_stutter) {
                         push_clamped_clean_frame(stats, dur_ms, timestamp_qpc, judder_swing_ratio, DEFENSIVE_DURATION_CLAMP_US);
                         res.effective_mean_ms = res.baseline_avg_ms;
@@ -898,19 +911,20 @@ inline FramePacingResult evaluate_frame_pacing(
                 }
             } else {
                 if (stats.judder_episode_active) {
+                    if (stats.judder_clean_streak < 255) {
+                        ++stats.judder_clean_streak;
+                    }
                     const uint64_t gap_qpc = (ts >= stats.judder_episode_last_alt_qpc)
                         ? (ts - stats.judder_episode_last_alt_qpc) : 0;
                     const double gap_ms = qpc_delta_to_ms(gap_qpc, qpc_freq);
 
-                    const uint64_t ep_dur_qpc =
-                        (stats.judder_episode_last_alt_qpc >= stats.judder_episode_start_qpc)
-                            ? (stats.judder_episode_last_alt_qpc - stats.judder_episode_start_qpc) : 0;
-                    const double ep_dur_ms = qpc_delta_to_ms(ep_dur_qpc, qpc_freq);
+                    // 5s duration cap is enforced on the alternating path above; only gap close applies here.
+                    if (gap_ms >= judder_thresholds::JUDDER_EPISODE_GAP_CLOSE_MS) {
+                        const uint64_t ep_dur_qpc =
+                            (stats.judder_episode_last_alt_qpc >= stats.judder_episode_start_qpc)
+                                ? (stats.judder_episode_last_alt_qpc - stats.judder_episode_start_qpc) : 0;
+                        const double ep_dur_ms = qpc_delta_to_ms(ep_dur_qpc, qpc_freq);
 
-                    const bool close_by_gap = (gap_ms >= judder_thresholds::JUDDER_EPISODE_GAP_CLOSE_MS);
-                    const bool close_by_cap = (ep_dur_ms >= judder_thresholds::JUDDER_EPISODE_DURATION_CAP_MS);
-
-                    if (close_by_gap || close_by_cap) {
                         if (stats.judder_episode_alternations >= judder_min_alternations) {
                             res.is_stutter = true;
                             res.reason = TriggerReason::CADENCE_JUDDER;
@@ -924,16 +938,15 @@ inline FramePacingResult evaluate_frame_pacing(
                                 ? 1000.0 / res.baseline_avg_ms : 0.0;
                             res.spike_ratio = 1.0;
                         }
-                        stats.judder_episode_active = 0;
-                        stats.judder_episode_alternations = 0;
-                        stats.judder_episode_max_swing_q100 = 0;
-                        stats.judder_episode_start_qpc = 0;
-                        stats.judder_episode_last_alt_qpc = 0;
+                        clear_judder_episode(stats);
                         if (res.is_stutter) {
                             push_clamped_clean_frame(stats, dur_ms, timestamp_qpc, judder_swing_ratio, DEFENSIVE_DURATION_CLAMP_US);
                             res.effective_mean_ms = res.baseline_avg_ms;
                             return res;
                         }
+                    } else if (stats.judder_episode_alternations < judder_min_alternations &&
+                               stats.judder_clean_streak >= 4) {
+                        clear_judder_episode(stats);
                     }
                 }
             }
@@ -985,7 +998,12 @@ inline FramePacingResult evaluate_frame_pacing(
 
     // Clean frame: push into rolling statistics while preserving candidate (D6, D6a)
     if (stats.candidate_count > 0) {
-        if (++stats.candidate_clean_frames_since_last_match > MAX_CLEAN_FRAMES_BEFORE_STALE_CLEAR) {
+        if (stats.candidate_total_clean_frames < UINT32_MAX) {
+            ++stats.candidate_total_clean_frames;
+        }
+        if (++stats.candidate_clean_frames_since_last_match > MAX_CLEAN_FRAMES_BEFORE_STALE_CLEAR ||
+            (stats.candidate_total_clean_frames > MAX_CLEAN_FRAMES_BEFORE_STALE_CLEAR &&
+             stats.candidate_total_clean_frames > stats.candidate_count)) {
             clear_cadence_candidate(stats);
         }
     }

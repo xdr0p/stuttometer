@@ -23,6 +23,7 @@ struct CorrelateOptions {
     double judder_swing_ratio{0.50};
     bool enable_transition_salience{false};
     uint32_t dwm_pid{0};
+    double correlation_post_ms{-1.0};
 };
 
 struct CorrelatorThresholds {

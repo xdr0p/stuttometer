@@ -1991,6 +1991,167 @@ static void test_dxgkrnl_task68_ndjson_only_no_retention() {
     std::cout << "  -> DxgKrnl Task 68 NDJSON-only / zero retention PASSED.\n";
 }
 
+static void test_long_stall_expands_pre_window() {
+    std::cout << "[TEST] Verifying long stall (>250ms) expands pre_window_qpc_ (#2)...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+    cfg.present_threshold_ms = 16.67;
+    cfg.window_pre_ms = 250.0;
+    cfg.window_post_ms = 0.0;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+    const uint64_t trig_qpc = stuttometer::get_current_qpc();
+    STUTTO_ASSERT(engine.on_dxgi_present(4242, 101, 400.0, trig_qpc, 1, 0));
+
+    stuttometer::TriggerInfo trig{};
+    uint64_t from_qpc = 0, to_qpc = 0;
+    STUTTO_ASSERT(engine.poll_state(trig_qpc + stuttometer::ms_to_qpc_delta(1000.0, qpc_freq), trig, from_qpc, to_qpc));
+    const double pre_ms = stuttometer::qpc_delta_to_ms(trig_qpc - from_qpc, qpc_freq);
+    STUTTO_ASSERT(pre_ms >= 449.9);
+    engine.on_report_completed(trig_qpc);
+    std::cout << "  -> Long stall pre-window expansion PASSED.\n";
+}
+
+static void test_collecting_post_gpu_upgrade_bounded() {
+    std::cout << "[TEST] Verifying COLLECTING_POST GPU upgrade rejects late stalls (#8)...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+    cfg.present_threshold_ms = 16.67;
+    cfg.vblank_interval_ms = 16.67;
+    cfg.window_post_ms = 30.0;
+    cfg.enable_kernel_frame_stall = true;
+    cfg.kernel_frame_stall_min_missed_vblanks = 1;
+    cfg.min_report_severity = stuttometer::ReportSeverity::WARNING;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+    uint64_t t = stuttometer::get_current_qpc() - stuttometer::ms_to_qpc_delta(500.0, qpc_freq);
+    for (int i = 0; i < 16; ++i) {
+        t += stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+        (void)engine.on_dxgi_present(4242, 101, 10.0, t, 1, 0);
+    }
+
+    // Probe-eligible DXGI trigger (40ms, baseline 10ms -> 350ms COLLECTING_POST)
+    const uint64_t t0 = stuttometer::get_current_qpc();
+    STUTTO_ASSERT(engine.on_dxgi_present(4242, 101, 40.0, t0, 1, 0));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
+
+    // Late MMIOFlip at +250 ms (> 30 ms upgrade window) must be rejected
+    STUTTO_ASSERT(!engine.on_kernel_frame_stall(4242, 202, 120.0, t0 + stuttometer::ms_to_qpc_delta(250.0, qpc_freq), 1, 2));
+
+    // In-window MMIOFlip at +10 ms (<= 30 ms) must upgrade
+    STUTTO_ASSERT(engine.on_kernel_frame_stall(4242, 303, 90.0, t0 + stuttometer::ms_to_qpc_delta(10.0, qpc_freq), 1, 3));
+
+    stuttometer::TriggerInfo trig{};
+    uint64_t from_qpc = 0, to_qpc = 0;
+    STUTTO_ASSERT(engine.poll_state(t0 + stuttometer::ms_to_qpc_delta(400.0, qpc_freq), trig, from_qpc, to_qpc));
+    STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::KERNEL_FRAME_STALL);
+    STUTTO_ASSERT(std::abs(trig.duration_ms - 90.0) < 0.1);
+    STUTTO_ASSERT(trig.target_tid == 303);
+    engine.on_report_completed(t0 + stuttometer::ms_to_qpc_delta(400.0, qpc_freq));
+    std::cout << "  -> COLLECTING_POST GPU upgrade bounding PASSED.\n";
+}
+
+static void test_judder_gap_closed_skips_redundant_post_wait() {
+    std::cout << "[TEST] Verifying gap-closed judder transitions directly to FROZEN (#11a)...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+    cfg.vblank_interval_ms = 16.67;
+    cfg.present_threshold_ms = 100.0;
+    cfg.window_post_ms = 30.0;
+    cfg.enable_judder_detection = true;
+    cfg.judder_min_alternations = 5;
+    cfg.judder_swing_ratio = 0.35;
+    cfg.min_report_severity = stuttometer::ReportSeverity::WARNING;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+    const uint64_t now_qpc = stuttometer::get_current_qpc();
+    uint64_t qpc = now_qpc - stuttometer::ms_to_qpc_delta(1200.0, qpc_freq);
+    for (int i = 0; i < 20; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+        (void)engine.on_dxgi_present(4242, 101, 16.666, qpc, 1, 0);
+    }
+    const double pat[6] = { 28.0, 5.0, 28.0, 5.0, 28.0, 5.0 };
+    for (double d : pat) {
+        qpc += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+        (void)engine.on_dxgi_present(4242, 101, d, qpc, 1, 0);
+    }
+
+    // Gap-close after 510 ms (now_qpc - last_alt_qpc >= 500 ms >= 30 ms) -> immediate FROZEN
+    qpc += stuttometer::ms_to_qpc_delta(510.0, qpc_freq);
+    STUTTO_ASSERT(engine.on_dxgi_present(4242, 101, 16.666, qpc, 1, 0));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::FROZEN);
+
+    stuttometer::TriggerInfo trig{};
+    uint64_t from_qpc = 0, to_qpc = 0;
+    STUTTO_ASSERT(engine.poll_state(now_qpc, trig, from_qpc, to_qpc));
+    engine.on_report_completed(now_qpc);
+    std::cout << "  -> Gap-closed judder immediate FROZEN PASSED.\n";
+}
+
+static void test_dwm_zero_missed_vblanks_not_filtered() {
+    std::cout << "[TEST] Verifying DWM missed_vblanks == 0 does not increment filtered_reports (#12a)...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::FlightRecorder recorder(1024);
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 0;
+    cfg.vblank_interval_ms = 16.67;
+    cfg.enable_dwm_glitch = true;
+    cfg.dwm_min_missed_vblanks = 1;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    stuttometer::EtwSessionConfig etw_cfg{};
+    etw_cfg.enable_dwm_core = true;
+    stuttometer::EtwSessionManager mgr(recorder, engine, etw_cfg);
+    mgr.set_running_for_test(true);
+
+    struct DwmPayload { uint32_t glitch_type; uint32_t missed_vblanks; } payload{ 1, 0 };
+    EVENT_RECORD ev{};
+    ev.UserContext = &mgr;
+    ev.EventHeader.ProviderId = stuttometer::DWM_CORE_PROVIDER_GUID;
+    ev.EventHeader.EventDescriptor.Task = 132;
+    ev.EventHeader.EventDescriptor.Id = 15;
+    ev.EventHeader.ProcessId = 500;
+    ev.EventHeader.ThreadId = 600;
+    ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(stuttometer::get_current_qpc());
+    ev.UserData = &payload;
+    ev.UserDataLength = sizeof(payload);
+
+    mgr.on_event_record(&ev);
+    auto snap = recorder.snapshot(0, UINT64_MAX);
+    STUTTO_ASSERT(snap.size() == 1);
+    STUTTO_ASSERT(snap[0].duration_us > 0);
+    STUTTO_ASSERT(engine.filtered_reports() == 0);
+    std::cout << "  -> DWM missed_vblanks == 0 filtering PASSED.\n";
+}
+
+static void test_on_report_completed_skip_cooldown() {
+    std::cout << "[TEST] Verifying on_report_completed(skip_cooldown=true) returns directly to ARMED (#14a)...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+    cfg.present_threshold_ms = 16.67;
+    cfg.cooldown_ms = 1000.0;
+    cfg.window_post_ms = 0.0;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+    const uint64_t t0 = stuttometer::get_current_qpc();
+    STUTTO_ASSERT(engine.on_dxgi_present(4242, 101, 30.0, t0, 1, 0));
+    engine.on_report_completed(t0, true);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+    STUTTO_ASSERT(engine.on_dxgi_present(4242, 101, 30.0, t0 + 100, 1, 0));
+    engine.on_report_completed(t0 + 100, false);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COOLDOWN);
+    std::cout << "  -> skip_cooldown immediate ARMED PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Kernel Present & GPU Tracking Tests ===\n";
     try {
@@ -2022,6 +2183,11 @@ int main() {
         test_monitor_all_per_pid_dxgi_isolation_and_eviction();
         test_dwm_glitch_non_finite_duration_rejected();
         test_dxgkrnl_task68_ndjson_only_no_retention();
+        test_long_stall_expands_pre_window();
+        test_collecting_post_gpu_upgrade_bounded();
+        test_judder_gap_closed_skips_redundant_post_wait();
+        test_dwm_zero_missed_vblanks_not_filtered();
+        test_on_report_completed_skip_cooldown();
         std::cout << ">>> All Kernel Present & GPU Tracking tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

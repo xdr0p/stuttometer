@@ -554,10 +554,11 @@ void GuiController::session_worker_loop(GuiConfig config) {
             struct ReportScopeGuard {
                 std::unique_ptr<TriggerEngine>& engine_ptr;
                 std::mutex& engine_mtx;
+                bool skip_cooldown{false};
                 ~ReportScopeGuard() {
                     std::lock_guard<std::mutex> lock(engine_mtx);
                     if (engine_ptr) {
-                        engine_ptr->on_report_completed(get_current_qpc());
+                        engine_ptr->on_report_completed(get_current_qpc(), skip_cooldown);
                     }
                 }
             } guard{active_trigger_engine_, trigger_engine_mutex_};
@@ -602,10 +603,12 @@ void GuiController::session_worker_loop(GuiConfig config) {
                     .redact = config.redact,
                     .judder_swing_ratio = config.judder_swing_ratio,
                     .enable_transition_salience = config.enable_transition_salience,
-                    .dwm_pid = session_mgr->dwm_pid()
+                    .dwm_pid = session_mgr->dwm_pid(),
+                    .correlation_post_ms = config.window_post_ms
                 };
 
                 auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
+                guard.skip_cooldown = should_suppress_event_context(report.event_context);
 
                 // Auto-save report(s) to disk asynchronously if configured
                 if (!config.output_dir.empty()) {

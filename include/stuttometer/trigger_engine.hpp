@@ -130,8 +130,8 @@ public:
     // Contract: Exactly one consumer thread must poll poll_state() to maintain single-consumer state transitions.
     bool poll_state(uint64_t current_qpc, TriggerInfo& out_trigger, uint64_t& out_from_qpc, uint64_t& out_to_qpc);
 
-    // Notifies that analysis/reporting is done, moving state to COOLDOWN
-    void on_report_completed(uint64_t current_qpc) noexcept;
+    // Notifies that analysis/reporting is done, moving state to COOLDOWN (or ARMED when skip_cooldown is true)
+    void on_report_completed(uint64_t current_qpc, bool skip_cooldown = false) noexcept;
 
     // Sets the benchmark sink for session pacing ingestion
     void set_benchmark_sink(SessionBenchmark* sink) noexcept {
@@ -438,6 +438,7 @@ private:
     std::atomic<uint64_t> effective_post_window_qpc_{0};
     std::atomic<uint64_t> frozen_timestamp_qpc_{0};
     std::atomic<uint64_t> cooldown_target_qpc_{0};
+    std::atomic<uint64_t> active_trigger_event_qpc_{0};
     std::atomic<bool> report_consumed_{false};
 
     // Stream-level lock-free rolling statistics table

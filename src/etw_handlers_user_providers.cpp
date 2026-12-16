@@ -73,7 +73,7 @@ void EtwSessionManager::handle_dwm_event(PEVENT_RECORD p_event, EtwEventRecord& 
 
     emit_event(rec);
 
-    if (!is_dedup) {
+    if (!is_dedup && missed_vblanks >= 1) {
         trigger_engine_.on_dwm_glitch(ctx.pid, ctx.tid, missed_vblanks, dur_ms, ctx.timestamp, ctx.cpu);
     }
 }

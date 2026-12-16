@@ -1461,6 +1461,33 @@ static void test_osd_toast_layered_clickthrough_styles() {
     std::cout << "  -> OsdToast layered click-through styles (C5-6) PASSED.\n";
 }
 
+// Regression (#11b): Judder report Y-axis scaling ignores multi-second episode span
+static void test_judder_card_y_axis_scaling() {
+    std::cout << "[TEST] Verifying judder CardRenderer Y-axis scaling (#11b)...\n";
+    auto report = create_dummy_report();
+    report.trigger.source = TriggerSource::FRAME_PACING_JUDDER;
+    report.trigger.reason = TriggerReason::CADENCE_JUDDER;
+    report.trigger.duration_ms = 2000.0; // Episode span
+    report.present_threshold_ms = 16.67;
+    report.frame_timeline.clear();
+    for (int i = 0; i < 10; ++i) {
+        FrameTimelinePoint pt{};
+        pt.frame_index = static_cast<uint32_t>(i);
+        pt.relative_index = i - 5;
+        pt.duration_ms = (i % 2 == 0) ? 10.0 : 23.0;
+        pt.is_trigger_frame = (i == 5);
+        report.frame_timeline.push_back(pt);
+    }
+
+    const Gdiplus::PointF peak = stuttometer::gui::detail::compute_peak_pixel(report, 1200, 675, 1.0f);
+    // plot_y = 268.0, plot_h = 338.0 -> 23ms / 50ms = 0.46 height -> y ~ 268 + 338 * 0.54 = 450.5
+    // (Whereas if scaled by 2000*1.2 = 2400ms, y would be ~602.8 near the bottom)
+    STUTTO_ASSERT(peak.Y < 480.0f);
+    auto bytes = CardRenderer::render_card_to_png_bytes(report);
+    STUTTO_ASSERT(!bytes.empty());
+    std::cout << "  -> Judder CardRenderer Y-axis scaling PASSED.\n";
+}
+
 int main() {
     _wsetlocale(LC_ALL, L"C");  // Pin C locale to match std::wstringstream behavior
     try {
@@ -1476,6 +1503,7 @@ int main() {
         test_long_string_truncation();
         test_file_export_and_errors();
         test_ui_ux_regressions();
+        test_judder_card_y_axis_scaling();
 
         CardRenderer::shutdown();
 

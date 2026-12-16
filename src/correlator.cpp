@@ -218,10 +218,10 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
         const double clamped_swing_ratio = std::min<uint16_t>(trigger.judder_max_swing_q100, 1000) / 100.0;
         const double swing_pp_ms = clamped_swing_ratio * trigger.baseline_avg_ms;
 
-        if (!std::isfinite(swing_pp_ms) || swing_pp_ms < 1.0 * vblank_ref) {
+        if (!std::isfinite(swing_pp_ms) || (swing_pp_ms + 0.05) < 1.0 * vblank_ref) {
             return MetricSeverity::NORMAL;
         }
-        if (swing_pp_ms < 2.0 * vblank_ref) {
+        if ((swing_pp_ms + 0.05) < 2.0 * vblank_ref) {
             return MetricSeverity::WARNING;
         }
 
@@ -239,9 +239,12 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
         std::isfinite(trigger.baseline_avg_ms) && trigger.baseline_avg_ms > 0.0;
 
     if (has_baseline) {
-        const MetricSeverity rel = (trigger.spike_ratio >= 3.0) ? MetricSeverity::DANGER
-                                 : (trigger.spike_ratio >= 2.0) ? MetricSeverity::WARNING
-                                                                : MetricSeverity::NORMAL;
+        const double warn_ratio = (trigger.source == TriggerSource::DWM_GLITCH)
+            ? 2.0
+            : compute_adaptive_pacing_params(trigger.baseline_avg_ms).spike_multiplier;
+        const MetricSeverity rel = (trigger.spike_ratio >= 3.0)        ? MetricSeverity::DANGER
+                                 : (trigger.spike_ratio >= warn_ratio) ? MetricSeverity::WARNING
+                                                                       : MetricSeverity::NORMAL;
         if (!std::isfinite(trigger.duration_ms)) {
             return MetricSeverity::NORMAL;
         }
@@ -456,10 +459,16 @@ DiagnosticReport CorrelationEngine::correlate(
     // Track latest observed resumption QPC per TID across all CSWITCH records in snapshot (C2-6)
     std::unordered_map<uint32_t, uint64_t> max_resumption_qpc;
 
+    const double corr_post_limit_ms = (options.correlation_post_ms >= 0.0)
+        ? options.correlation_post_ms
+        : options.window_post_ms;
+
     for (const auto& rec : snapshot) {
         const double offset_ms = (rec.qpc_timestamp >= trigger.trigger_timestamp_qpc)
             ? qpc_delta_to_ms(rec.qpc_timestamp - trigger.trigger_timestamp_qpc, qpc_freq)
             : -qpc_delta_to_ms(trigger.trigger_timestamp_qpc - rec.qpc_timestamp, qpc_freq);
+        const double start_offset_ms = offset_ms - (static_cast<double>(rec.duration_us) / 1000.0);
+        const bool overlaps_corr_window = (start_offset_ms <= corr_post_limit_ms);
 
         switch (static_cast<EventCategory>(rec.category)) {
             case EventCategory::DXGI:
@@ -479,13 +488,13 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::DWM_GLITCH:
                 ++report.event_counts.dwm_glitch;
-                if (rec.duration_us > 0 && !(rec.flags & EventFlags::DWM_GLITCH_DEDUPLICATED)) {
+                if (overlaps_corr_window && rec.duration_us > 0 && !(rec.flags & EventFlags::DWM_GLITCH_DEDUPLICATED)) {
                     dwm_candidates.push_back({ rec, offset_ms });
                 }
                 break;
             case EventCategory::DPC:
                 ++report.event_counts.dpc;
-                if (rec.duration_us >= thresholds_.dpc_threshold_us) {
+                if (overlaps_corr_window && rec.duration_us >= thresholds_.dpc_threshold_us) {
                     DpcCandidate cand;
                     cand.record = rec;
                     cand.offset_ms = offset_ms;
@@ -495,7 +504,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::ISR:
                 ++report.event_counts.isr;
-                if (rec.duration_us >= thresholds_.isr_threshold_us) {
+                if (overlaps_corr_window && rec.duration_us >= thresholds_.isr_threshold_us) {
                     DpcCandidate cand;
                     cand.record = rec;
                     cand.offset_ms = offset_ms;
@@ -505,8 +514,10 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::DISK:
                 ++report.event_counts.disk;
-                detail::try_emplace_candidate(disk_candidates, rec, offset_ms,
-                    detail::exceeds_duration_us(rec.duration_us, thresholds_.disk_threshold_ms));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(disk_candidates, rec, offset_ms,
+                        detail::exceeds_duration_us(rec.duration_us, thresholds_.disk_threshold_ms));
+                }
                 break;
             case EventCategory::CSWITCH: {
                 ++report.event_counts.cswitch;
@@ -514,40 +525,44 @@ DiagnosticReport CorrelationEngine::correlate(
                 if (rec.qpc_timestamp > max_ts) {
                     max_ts = rec.qpc_timestamp;
                 }
-                if (!(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
-                    core_cswitch_preempt_us[rec.cpu_index] += rec.duration_us;
+                if (overlaps_corr_window && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
+                    if (trigger.target_pid == 0 || rec.pid == trigger.target_pid) {
+                        core_cswitch_preempt_us[rec.cpu_index] += rec.duration_us;
+                    }
                 }
-                if (trigger.target_tid != 0) {
-                    if (rec.tid == trigger.target_tid && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
-                        target_thread_preempt_us += rec.duration_us;
-                        if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
-                            cswitch_candidates.push_back({ rec, offset_ms, true });
+                if (overlaps_corr_window) {
+                    if (trigger.target_tid != 0) {
+                        if (rec.tid == trigger.target_tid && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
+                            target_thread_preempt_us += rec.duration_us;
+                            if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
+                                cswitch_candidates.push_back({ rec, offset_ms, true });
+                            }
+                        } else if (rec.payload.cswitch.prev_tid == trigger.target_tid) {
+                            // Switch-out event marks preemption initiation ONLY if outgoing departure was involuntary
+                            if (!(rec.flags & EventFlags::CSWITCH_OUT_VOLUNTARY)) {
+                                EtwEventRecord switch_out_rec = rec;
+                                switch_out_rec.duration_us = 0;
+                                cswitch_candidates.push_back({ switch_out_rec, offset_ms, false });
+                            }
                         }
-                    } else if (rec.payload.cswitch.prev_tid == trigger.target_tid) {
-                        // Switch-out event marks preemption initiation ONLY if outgoing departure was involuntary
-                        if (!(rec.flags & EventFlags::CSWITCH_OUT_VOLUNTARY)) {
+                    } else if (trigger.target_pid != 0) {
+                        const bool is_target_in = (rec.pid == trigger.target_pid);
+                        const bool is_target_out = (rec.payload.cswitch.prev_pid == trigger.target_pid);
+                        if (is_target_in && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
+                            if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
+                                cswitch_candidates.push_back({ rec, offset_ms, true });
+                            }
+                        }
+                        if (is_target_out && !(rec.flags & EventFlags::CSWITCH_OUT_VOLUNTARY)) {
                             EtwEventRecord switch_out_rec = rec;
                             switch_out_rec.duration_us = 0;
                             cswitch_candidates.push_back({ switch_out_rec, offset_ms, false });
                         }
-                    }
-                } else if (trigger.target_pid != 0) {
-                    const bool is_target_in = (rec.pid == trigger.target_pid);
-                    const bool is_target_out = (rec.payload.cswitch.prev_pid == trigger.target_pid);
-                    if (is_target_in && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
-                        if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
+                    } else {
+                        // Auto-detect mode (monitor-all): collect severe involuntary preemptions across any thread
+                        if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000) && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
                             cswitch_candidates.push_back({ rec, offset_ms, true });
                         }
-                    }
-                    if (is_target_out && !(rec.flags & EventFlags::CSWITCH_OUT_VOLUNTARY)) {
-                        EtwEventRecord switch_out_rec = rec;
-                        switch_out_rec.duration_us = 0;
-                        cswitch_candidates.push_back({ switch_out_rec, offset_ms, false });
-                    }
-                } else {
-                    // Auto-detect mode (monitor-all): collect severe involuntary preemptions across any thread
-                    if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000) && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
-                        cswitch_candidates.push_back({ rec, offset_ms, true });
                     }
                 }
                 break;
@@ -557,12 +572,14 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::PAGE_FAULT:
                 ++report.event_counts.page_fault;
-                detail::try_emplace_candidate(pagefault_candidates, rec, offset_ms,
-                    detail::exceeds_duration_us(rec.duration_us, thresholds_.pagefault_threshold_ms));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(pagefault_candidates, rec, offset_ms,
+                        detail::exceeds_duration_us(rec.duration_us, thresholds_.pagefault_threshold_ms));
+                }
                 break;
             case EventCategory::THERMAL_THROTTLE:
                 ++report.event_counts.thermal_throttle;
-                if (!thermal.detected || rec.auxiliary_data > thermal.cap_seconds) {
+                if (overlaps_corr_window && (!thermal.detected || rec.auxiliary_data > thermal.cap_seconds)) {
                     thermal.detected = true;
                     thermal.core = rec.cpu_index;
                     thermal.cap_seconds = static_cast<uint32_t>(rec.auxiliary_data);
@@ -572,34 +589,46 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::ANTIMALWARE_SCAN:
                 ++report.event_counts.antimalware_scan;
-                detail::try_emplace_candidate(antimalware_candidates, rec, offset_ms,
-                    detail::exceeds_duration_us(rec.duration_us, thresholds_.antimalware_threshold_ms));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(antimalware_candidates, rec, offset_ms,
+                        detail::exceeds_duration_us(rec.duration_us, thresholds_.antimalware_threshold_ms));
+                }
                 break;
             case EventCategory::D3D12_PSO_CREATE:
                 ++report.event_counts.d3d12_pso_create;
-                detail::try_emplace_candidate(d3d12_candidates, rec, offset_ms,
-                    detail::exceeds_duration_us(rec.duration_us, thresholds_.d3d12_pso_threshold_ms));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(d3d12_candidates, rec, offset_ms,
+                        detail::exceeds_duration_us(rec.duration_us, thresholds_.d3d12_pso_threshold_ms));
+                }
                 break;
             case EventCategory::DXGKRNL_VRAM_PAGING:
                 ++report.event_counts.dxgkrnl_vram_paging;
-                detail::try_emplace_candidate(vram_candidates, rec, offset_ms,
-                    detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.vram_demoted_threshold_mb) &&
-                    (rec.flags & EventFlags::VRAM_DEMOTED_COMMITMENT));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(vram_candidates, rec, offset_ms,
+                        detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.vram_demoted_threshold_mb) &&
+                        (rec.flags & EventFlags::VRAM_DEMOTED_COMMITMENT));
+                }
                 break;
             case EventCategory::MEM_VIRTUAL_ALLOC:
                 ++report.event_counts.mem_virtual_alloc;
-                detail::try_emplace_candidate(mem_alloc_candidates, rec, offset_ms,
-                    detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.mem_alloc_threshold_mb));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(mem_alloc_candidates, rec, offset_ms,
+                        detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.mem_alloc_threshold_mb));
+                }
                 break;
             case EventCategory::MEM_WORKING_SET_TRIM:
                 ++report.event_counts.mem_working_set_trim;
-                detail::try_emplace_candidate(mem_trim_candidates, rec, offset_ms,
-                    detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.mem_trim_threshold_mb));
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(mem_trim_candidates, rec, offset_ms,
+                        detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.mem_trim_threshold_mb));
+                }
                 break;
             case EventCategory::MEM_PHYSICAL_ALLOC:
                 ++report.event_counts.mem_physical_alloc;
-                detail::try_emplace_candidate(mem_physical_candidates, rec, offset_ms,
-                    rec.duration_us >= thresholds_.mem_physical_latency_us);
+                if (overlaps_corr_window) {
+                    detail::try_emplace_candidate(mem_physical_candidates, rec, offset_ms,
+                        rec.duration_us >= thresholds_.mem_physical_latency_us);
+                }
                 break;
             case EventCategory::PROCESS:
                 break;
@@ -802,6 +831,10 @@ DiagnosticReport CorrelationEngine::correlate(
         return bytes >= static_cast<uint64_t>(k * thresh_mb) * 1024ULL * 1024ULL;
     };
 
+    auto is_target_pid_relevant = [&](uint32_t ev_pid) noexcept {
+        return (trigger.target_pid == 0 || ev_pid == trigger.target_pid);
+    };
+
     const bool any_dominant =
         std::any_of(dpc_candidates.begin(), dpc_candidates.end(),
             [&](const DpcCandidate& c) {
@@ -814,22 +847,23 @@ DiagnosticReport CorrelationEngine::correlate(
         || std::any_of(mem_physical_candidates.begin(), mem_physical_candidates.end(),
             [&](const MemPhysicalAllocCandidate& c){ return dur_dominant_us(c.record.duration_us, thresholds_.mem_physical_latency_us); })
         || std::any_of(disk_candidates.begin(), disk_candidates.end(),
-            [&](const DiskCandidate& c){ return dur_dominant_ms(c.record.duration_us, thresholds_.disk_threshold_ms); })
+            [&](const DiskCandidate& c){ return is_target_pid_relevant(c.record.pid) && dur_dominant_ms(c.record.duration_us, thresholds_.disk_threshold_ms); })
         || std::any_of(cswitch_candidates.begin(), cswitch_candidates.end(),
             [&](const CSwitchCandidate& c){ return dur_dominant_ms(c.record.duration_us, thresholds_.cswitch_preempt_ms); })
         || std::any_of(pagefault_candidates.begin(), pagefault_candidates.end(),
-            [&](const PageFaultCandidate& c){ return dur_dominant_ms(c.record.duration_us, thresholds_.pagefault_threshold_ms); })
+            [&](const PageFaultCandidate& c){ return is_target_pid_relevant(c.record.pid) && dur_dominant_ms(c.record.duration_us, thresholds_.pagefault_threshold_ms); })
         || std::any_of(antimalware_candidates.begin(), antimalware_candidates.end(),
             [&](const AntimalwareCandidate& c){ return dur_dominant_ms(c.record.duration_us, thresholds_.antimalware_threshold_ms); })
         || std::any_of(d3d12_candidates.begin(), d3d12_candidates.end(),
-            [&](const D3D12PsoCandidate& c){ return dur_dominant_ms(c.record.duration_us, thresholds_.d3d12_pso_threshold_ms); })
+            [&](const D3D12PsoCandidate& c){ return is_target_pid_relevant(c.record.pid) && dur_dominant_ms(c.record.duration_us, thresholds_.d3d12_pso_threshold_ms); })
         || std::any_of(vram_candidates.begin(), vram_candidates.end(),
-            [&](const VramPagingCandidate& c){ return size_dominant(c.record.auxiliary_data, thresholds_.vram_demoted_threshold_mb); })
+            [&](const VramPagingCandidate& c){ return is_target_pid_relevant(c.record.pid) && size_dominant(c.record.auxiliary_data, thresholds_.vram_demoted_threshold_mb); })
         || std::any_of(mem_alloc_candidates.begin(), mem_alloc_candidates.end(),
-            [&](const MemVirtualAllocCandidate& c){ return size_dominant(c.record.auxiliary_data, thresholds_.mem_alloc_threshold_mb); })
+            [&](const MemVirtualAllocCandidate& c){ return is_target_pid_relevant(c.record.pid) && size_dominant(c.record.auxiliary_data, thresholds_.mem_alloc_threshold_mb); })
         || std::any_of(mem_trim_candidates.begin(), mem_trim_candidates.end(),
-            [&](const MemTrimCandidate& c){ return size_dominant(c.record.auxiliary_data, thresholds_.mem_trim_threshold_mb); })
-        || !dwm_candidates.empty();
+            [&](const MemTrimCandidate& c){ return is_target_pid_relevant(c.record.pid) && size_dominant(c.record.auxiliary_data, thresholds_.mem_trim_threshold_mb); })
+        || !dwm_candidates.empty()
+        || thermal.detected;
 
     if (is_gpu_candidate && 
         provider_ctx.kernel_dpc_active &&
