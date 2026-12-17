@@ -6,6 +6,7 @@ Real-time micro-stutter, frame pacing, and audio-glitch diagnosis for Windows ga
 [![CI](https://img.shields.io/github/actions/workflow/status/xdr0p/stuttometer/ci.yml?branch=main&style=for-the-badge&label=Build)](https://github.com/xdr0p/stuttometer/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Windows%2010%2F11-x64-0078D6?style=for-the-badge)](https://github.com/xdr0p/stuttometer/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue?style=for-the-badge)](LICENSE)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/xdrop)
 
 ![Stuttometer Main Dashboard](assets/main_dashboard.png)
 
