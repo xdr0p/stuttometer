@@ -84,10 +84,29 @@ static void invalidate_telemetry_badge(HWND hwnd) noexcept {
     invalidate_inflated_rect(hwnd, get_status_bar_rect(client_rc.right - client_rc.left, client_rc.bottom - client_rc.top));
 }
 
-// Extracts the concise 1-word status label for the bottom-left status bar
-static std::wstring get_short_status_word() {
+static void invalidate_inspector_header(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || !g_h_edit_inspector || !IsWindow(g_h_edit_inspector)) {
+        return;
+    }
+    RECT client_rc{};
+    GetClientRect(hwnd, &client_rc);
+    RECT insp_wnd_rc{};
+    GetWindowRect(g_h_edit_inspector, &insp_wnd_rc);
+    POINT pt_insp = { insp_wnd_rc.left, insp_wnd_rc.top };
+    ScreenToClient(hwnd, &pt_insp);
+    RECT rc_hdr = { 0, pt_insp.y - scale_dpi(34), client_rc.right, pt_insp.y };
+    InvalidateRect(hwnd, &rc_hdr, FALSE);
+}
+
+// Extracts the status label for the bottom-left status bar, preserving diagnostic qualifiers
+static std::wstring get_status_bar_text() {
     if (g_status_text.rfind(L"Starting", 0) == 0) return L"STARTING";
     if (g_status_text.rfind(L"Stopping", 0) == 0) return L"STOPPING";
+    if (g_status_text.rfind(L"DEGRADED", 0) == 0 ||
+        g_status_text.rfind(L"WAITING", 0) == 0 ||
+        g_status_text == L"IDLE (Session Complete)") {
+        return g_status_text;
+    }
     size_t sp = g_status_text.find(L' ');
     return (sp == std::wstring::npos) ? g_status_text : g_status_text.substr(0, sp);
 }
@@ -154,14 +173,37 @@ static void update_fonts_for_dpi(UINT dpi) {
     }
 }
 
+static void sync_inspector_scrollbar(HWND hEdit) noexcept {
+    if (!hEdit || !IsWindow(hEdit)) return;
+
+    RECT rc_client{};
+    GetClientRect(hEdit, &rc_client);
+    const int client_h = rc_client.bottom - rc_client.top;
+
+    int line_h = scale_dpi(13);
+    HDC hdc = GetDC(hEdit);
+    if (hdc) {
+        HFONT hFont = reinterpret_cast<HFONT>(SendMessageW(hEdit, WM_GETFONT, 0, 0));
+        HGDIOBJ old_font = hFont ? SelectObject(hdc, hFont) : nullptr;
+        TEXTMETRICW tm{};
+        if (GetTextMetricsW(hdc, &tm) && tm.tmHeight > 0) {
+            line_h = tm.tmHeight + tm.tmExternalLeading;
+        }
+        if (old_font) SelectObject(hdc, old_font);
+        ReleaseDC(hEdit, hdc);
+    }
+
+    const int line_count = static_cast<int>(SendMessageW(hEdit, EM_GETLINECOUNT, 0, 0));
+    const int visible_lines = (line_h > 0 && client_h > 0) ? (client_h / line_h) : 1;
+    ShowScrollBar(hEdit, SB_VERT, (line_count > visible_lines) ? TRUE : FALSE);
+}
+
 // Update UI Inspector with details of selected stutter report
 static void update_inspector(int selected_index) {
     if (selected_index < 0 ||
         selected_index >= static_cast<int>(g_stutters.size()) ||
         !g_stutters[selected_index].report) {
-        SCROLLINFO si{ sizeof(SCROLLINFO), SIF_POS | SIF_RANGE };
-        GetScrollInfo(g_h_edit_inspector, SB_VERT, &si);
-        int prev_pos = si.nPos;
+        const int prev_first_line = static_cast<int>(SendMessageW(g_h_edit_inspector, EM_GETFIRSTVISIBLELINE, 0, 0));
 
         std::wostringstream oss;
         oss << L"\r\n  No stutter event selected.\r\n\r\n";
@@ -180,13 +222,12 @@ static void update_inspector(int selected_index) {
             }
         }
         SetWindowTextW(g_h_edit_inspector, oss.str().c_str());
-    ShowScrollBar(g_h_edit_inspector, SB_VERT, TRUE);
-        if (prev_pos > 0) {
-            SendMessageW(g_h_edit_inspector, EM_LINESCROLL, 0, prev_pos);
+        sync_inspector_scrollbar(g_h_edit_inspector);
+        if (prev_first_line > 0) {
+            SendMessageW(g_h_edit_inspector, EM_LINESCROLL, 0, prev_first_line);
         }
         EnableWindow(g_h_btn_export_card, FALSE);
         EnableWindow(g_h_btn_copy_card, FALSE);
-        ShowScrollBar(g_h_edit_inspector, SB_VERT, FALSE);
         return;
     }
 
@@ -316,7 +357,7 @@ static void update_inspector(int selected_index) {
     oss << L"   Evictions: " << r.unpaired_evictions << L" | Ins Failures: " << r.insertion_failures << L"\r\n";
 
     SetWindowTextW(g_h_edit_inspector, oss.str().c_str());
-    ShowScrollBar(g_h_edit_inspector, SB_VERT, TRUE);
+    sync_inspector_scrollbar(g_h_edit_inspector);
     bool can_card = CardRenderer::is_initialized();
     EnableWindow(g_h_btn_export_card, can_card ? TRUE : FALSE);
     EnableWindow(g_h_btn_copy_card, can_card ? TRUE : FALSE);
@@ -334,6 +375,12 @@ static void insert_record_into_listview(const StutterRecord& rec, int item_index
     ListView_InsertItem(g_h_list_stutters, &lvi);
 
     std::wstring w_time = utf8_to_wstring(rec.timestamp);
+    if (auto t_pos = w_time.find(L'T'); t_pos != std::wstring::npos) {
+        w_time.erase(0, t_pos + 1);
+    }
+    if (!w_time.empty() && w_time.back() == L'Z') {
+        w_time.pop_back();
+    }
     const bool effective_redact = g_settings_config.redact || (rec.report && rec.report->redacted);
     std::wstring w_proc = effective_redact ? L"[REDACTED]" : utf8_to_wstring(rec.process_name);
     std::wstring w_trig = utf8_to_wstring(rec.trigger_reason);
@@ -397,6 +444,7 @@ static void refresh_stutter_listview() {
     } else {
         g_selected_stutter_index = -1;
         update_inspector(-1);
+        invalidate_inspector_header(g_hwnd_main);
     }
 
     SendMessageW(g_h_list_stutters, WM_SETREDRAW, TRUE, 0);
@@ -486,6 +534,7 @@ static void handle_new_report(
         } else if (g_selected_stutter_index == 0) {
             g_selected_stutter_index = -1;
             update_inspector(-1);
+            invalidate_inspector_header(g_hwnd_main);
         }
     }
 
@@ -507,6 +556,7 @@ static void handle_new_report(
             ListView_EnsureVisible(g_h_list_stutters, new_lv_index, FALSE);
             g_selected_stutter_index = static_cast<int>(g_stutters.size() - 1);
             update_inspector(g_selected_stutter_index);
+            invalidate_inspector_header(g_hwnd_main);
         }
     }
 
@@ -838,9 +888,9 @@ static void auto_fit_listview_columns(HWND hList, int list_width) {
     if (!hList || list_width <= 0) return;
 
     const int col_id_w     = scale_dpi(42);
-    const int col_time_w   = scale_dpi(140);
+    const int col_time_w   = scale_dpi(105);
     const int col_proc_w   = scale_dpi(145);
-    const int col_trig_w   = scale_dpi(140);
+    const int col_trig_w   = scale_dpi(175);
     const int col_dur_w    = scale_dpi(105);
     const int col_conf_w   = scale_dpi(90);
 
@@ -951,9 +1001,7 @@ static void layout_controls(HWND hwnd, int width, int height) {
     MoveWindow(g_h_btn_copy, btn_cpy_json_x, btn_quick_y, btn_quick_w, btn_quick_h, TRUE);
 
     MoveWindow(g_h_edit_inspector, 0, insp_y + insp_hdr_h, width, insp_h - insp_hdr_h, TRUE);
-    if (g_selected_stutter_index < 0) {
-        ShowScrollBar(g_h_edit_inspector, SB_VERT, FALSE);
-    }
+    sync_inspector_scrollbar(g_h_edit_inspector);
 }
 
 // Window Procedure
@@ -1148,9 +1196,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             };
             ColumnDef cols[] = {
                 { LVCFMT_CENTER, scale_dpi(42),  L"#" },
-                { LVCFMT_LEFT,   scale_dpi(140), L"Time (UTC)" },
+                { LVCFMT_LEFT,   scale_dpi(105), L"Time (UTC)" },
                 { LVCFMT_LEFT,   scale_dpi(145), L"Target Process" },
-                { LVCFMT_LEFT,   scale_dpi(140), L"Trigger Reason" },
+                { LVCFMT_LEFT,   scale_dpi(175), L"Trigger Reason" },
                 { LVCFMT_LEFT,   scale_dpi(105), L"Duration" },
                 { LVCFMT_LEFT,   scale_dpi(280), L"Primary Culprit / Hypothesis" },
                 { LVCFMT_LEFT,   scale_dpi(90),  L"Confidence" }
@@ -1235,8 +1283,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 FillRect(mem_dc, &header_rc, g_theme.br_header);
 
                 SelectObject(mem_dc, g_theme.pen_header_border);
-                MoveToEx(mem_dc, 0, hdr_h, NULL);
-                LineTo(mem_dc, width, hdr_h);
+                MoveToEx(mem_dc, 0, hdr_h - 1, NULL);
+                LineTo(mem_dc, width, hdr_h - 1);
             }
 
             // Row 2 right: Plain-text Detection Preset Readout (on COLOR_BG)
@@ -1275,11 +1323,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     const auto& hdr_rec = g_stutters[g_selected_stutter_index];
                     const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
                     const std::string& hdr_proc = hdr_redacted ? std::string("Process_REDACTED") : hdr_rec.process_name;
-                    insp_label += L" \u2014 Event #" + std::to_wstring(hdr_rec.id) + L" (" + utf8_to_wstring(hdr_proc) + L")";
+                    insp_label = L"Event #" + std::to_wstring(hdr_rec.id) + L" \u2014 " + utf8_to_wstring(hdr_proc);
                 }
 
-                // Calculate action buttons start boundary (4 buttons x 96px + gaps)
-                int quick_total_w = scale_dpi(96 * 4 + 4 * 2 + 10 + 16);
+                // Calculate action buttons start boundary matching layout_controls (4 buttons x 96px + gaps)
+                const int quick_total_w = scale_dpi(16) + 4 * scale_dpi(96) + 2 * scale_dpi(4) + scale_dpi(10);
                 int quick_start_x = width - quick_total_w;
                 int first_badge_left = quick_start_x;
 
@@ -1334,7 +1382,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     DrawTextW(mem_dc, tag_text.c_str(), -1, &b_tag_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
 
-                RECT insp_hdr_text_rc = { scale_dpi(16), insp_hdr_top, first_badge_left - scale_dpi(10), pt_insp.y };
+                const int insp_text_right = (std::max<int>)(scale_dpi(16), first_badge_left - scale_dpi(10));
+                RECT insp_hdr_text_rc = { scale_dpi(16), insp_hdr_top, insp_text_right, pt_insp.y };
                 SetTextColor(mem_dc, COLOR_TEXT_LABEL);
                 DrawTextW(mem_dc, insp_label.c_str(), -1, &insp_hdr_text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
@@ -1369,10 +1418,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 RECT dot_rc = { dot_x, status_bar_rc.top, dot_x + dot_w, status_bar_rc.bottom };
                 DrawTextW(mem_dc, L"\u25CF", -1, &dot_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-                std::wstring short_status = get_short_status_word();
+                std::wstring status_bar_text = get_status_bar_text();
                 SetTextColor(mem_dc, COLOR_TEXT_LABEL);
                 RECT st_rc = { dot_x + dot_w + scale_dpi(4), status_bar_rc.top, width / 2, status_bar_rc.bottom };
-                DrawTextW(mem_dc, short_status.c_str(), -1, &st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(mem_dc, status_bar_text.c_str(), -1, &st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 SelectObject(mem_dc, g_font_ui);
                 SetTextColor(mem_dc, COLOR_TEXT_MUTED);
@@ -1633,16 +1682,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         if (next_selected != g_selected_stutter_index) {
                             g_selected_stutter_index = next_selected;
                             update_inspector(g_selected_stutter_index);
-                            if (g_h_edit_inspector && IsWindow(g_h_edit_inspector)) {
-                                RECT client_rc{};
-                                GetClientRect(hwnd, &client_rc);
-                                RECT insp_wnd_rc{};
-                                GetWindowRect(g_h_edit_inspector, &insp_wnd_rc);
-                                POINT pt_insp = { insp_wnd_rc.left, insp_wnd_rc.top };
-                                ScreenToClient(hwnd, &pt_insp);
-                                RECT rc_hdr = { 0, pt_insp.y - scale_dpi(34), client_rc.right, pt_insp.y };
-                                InvalidateRect(hwnd, &rc_hdr, FALSE);
-                            }
+                            invalidate_inspector_header(hwnd);
                         }
                     }
                 } else if (pnm->code == LVN_KEYDOWN) {

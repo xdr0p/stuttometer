@@ -218,6 +218,8 @@ static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM 
     auto* state = reinterpret_cast<SettingsDialogState*>(dwRefData);
     switch (uMsg) {
         case WM_NCDESTROY:
+            RemovePropW(hwnd, L"OnCard");
+            RemovePropW(hwnd, L"OnHeader");
             RemoveWindowSubclass(hwnd, SettingsHotkeySubclassProc, uIdSubclass);
             break;
 
@@ -653,7 +655,7 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     // ==========================================
     MoveWindow(state->h_hotkey_edit, L.c1_x + scale_px(140, dpi), L.r1_y - sy, scale_px(110, dpi), L.ctrl_h, TRUE);
     apply_edit_centered_padding(state->h_hotkey_edit);
-    MoveWindow(state->h_combo_ui_scale, L.c1_x + scale_px(320, dpi), L.r1_y - sy + scale_px(1, dpi), L.c1_w - scale_px(334, dpi), scale_px(150, dpi), TRUE);
+    MoveWindow(state->h_combo_ui_scale, L.c1_x + scale_px(304, dpi), L.r1_y - sy + scale_px(1, dpi), L.c1_w - scale_px(318, dpi), scale_px(150, dpi), TRUE);
 
     MoveWindow(state->h_chk_sound, L.c1_x + scale_px(14, dpi), L.r2_y - sy + (L.ctrl_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
     state->rc_lbl_snd = { L.c1_x + scale_px(32, dpi), L.r2_y, (std::min<int>)(L.c1_x + scale_px(32, dpi) + static_cast<int>(sz_snd.cx) + scale_px(6, dpi), L.c1_x + L.c1_w - scale_px(14, dpi)), L.r2_y + L.ctrl_h };
@@ -665,8 +667,8 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     state->rc_lbl_aud = { L.c1_x + scale_px(32, dpi), L.r4_y, (std::min<int>)(L.c1_x + scale_px(32, dpi) + static_cast<int>(sz_aud.cx) + scale_px(6, dpi), L.c1_x + L.c1_w - scale_px(14, dpi)), L.r4_y + L.ctrl_h };
 
     MoveWindow(state->h_chk_auto_save, L.c1_x + scale_px(14, dpi), L.r5_y - sy + (L.ctrl_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
-    state->rc_lbl_auto_save = { L.c1_x + scale_px(32, dpi), L.r5_y, L.c1_x + scale_px(216, dpi), L.r5_y + L.ctrl_h };
-    MoveWindow(state->h_combo_auto_save_mode, L.c1_x + scale_px(280, dpi), L.r5_y - sy + scale_px(1, dpi), L.c1_w - scale_px(294, dpi), scale_px(150, dpi), TRUE);
+    state->rc_lbl_auto_save = { L.c1_x + scale_px(32, dpi), L.r5_y, L.c1_x + scale_px(190, dpi), L.r5_y + L.ctrl_h };
+    MoveWindow(state->h_combo_auto_save_mode, L.c1_x + scale_px(252, dpi), L.r5_y - sy + scale_px(1, dpi), L.c1_w - scale_px(266, dpi), scale_px(150, dpi), TRUE);
 
     int browse_w = scale_px(66, dpi);
     int edit_as_x = L.c1_x + scale_px(140, dpi);
@@ -834,7 +836,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
 
     RECT rc_lbl_hk = { L.c1_x + scale_px(14, dpi), L.r1_y, L.c1_x + scale_px(135, dpi), L.r1_y + L.ctrl_h };
     DrawTextW(mem_dc, L"Capture Hotkey:", -1, &rc_lbl_hk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    RECT rc_lbl_scale = { L.c1_x + scale_px(262, dpi), L.r1_y, L.c1_x + scale_px(316, dpi), L.r1_y + L.ctrl_h };
+    RECT rc_lbl_scale = { L.c1_x + scale_px(258, dpi), L.r1_y, L.c1_x + scale_px(300, dpi), L.r1_y + L.ctrl_h };
     DrawTextW(mem_dc, L"Scale:", -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Enable Sound Cues", -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Redact Personal Info (usernames & paths)", -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -842,7 +844,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     DrawTextW(mem_dc, L"Auto-save Reports", -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     const bool auto_save_enabled = (SendMessageW(state->h_chk_auto_save, BM_GETCHECK, 0, 0) == BST_CHECKED);
     SetTextColor(mem_dc, auto_save_enabled ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED);
-    RECT rc_lbl_as_mode = { L.c1_x + scale_px(220, dpi), L.r5_y, L.c1_x + scale_px(276, dpi), L.r5_y + L.ctrl_h };
+    RECT rc_lbl_as_mode = { L.c1_x + scale_px(196, dpi), L.r5_y, L.c1_x + scale_px(248, dpi), L.r5_y + L.ctrl_h };
     DrawTextW(mem_dc, L"Format:", -1, &rc_lbl_as_mode, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     RECT rc_lbl_as_dir = { L.c1_x + scale_px(32, dpi), L.r6_y, L.c1_x + scale_px(135, dpi), L.r6_y + L.ctrl_h };
     DrawTextW(mem_dc, L"Output Folder:", -1, &rc_lbl_as_dir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -980,7 +982,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, adv_lbl_color);
     DrawTextW(mem_dc, L"Enable Judder Detection", -1, &state->rc_lbl_judder, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    COLORREF jud_lbl_col = (state->advanced_unlocked && state->current_profile == PacingProfile::CUSTOM && (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED)) ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
+    COLORREF jud_lbl_col = (state->advanced_unlocked && state->current_preset == DetectionPreset::CUSTOM && (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED)) ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, jud_lbl_col);
 
@@ -1233,6 +1235,15 @@ static LRESULT CALLBACK SettingsContentWindowProc(HWND hwnd, UINT uMsg, WPARAM w
             EndPaint(hwnd, &ps);
             return 0;
         }
+
+        case WM_DESTROY: {
+            EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
+                RemovePropW(child, L"OnCard");
+                RemovePropW(child, L"OnHeader");
+                return TRUE;
+            }, 0);
+            return 0;
+        }
     }
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
@@ -1280,6 +1291,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     hwnd, NULL, hInst, state
                 );
                 if (state->h_content) {
+                    apply_control_dark_theme(state->h_content);
                     hContent = state->h_content;
                 }
 
@@ -1647,6 +1659,12 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 SetBkColor(hdcStatic, COLOR_CARD_BG);
                 SetTextColor(hdcStatic, COLOR_TEXT_MUTED);
                 return (LRESULT)g_theme.br_card;
+            }
+
+            if (state && hCtl == state->h_hotkey_edit) {
+                SetBkColor(hdcStatic, COLOR_INPUT_BG);
+                SetTextColor(hdcStatic, IsWindowEnabled(hCtl) ? COLOR_TEXT_BRIGHT : COLOR_TEXT_MUTED);
+                return (LRESULT)g_theme.br_input;
             }
 
             wchar_t cls_name[32]{};

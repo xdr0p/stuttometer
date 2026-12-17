@@ -8,6 +8,21 @@
 
 namespace stuttometer::gui {
 
+namespace {
+
+[[nodiscard]] int scale_hwnd_px(HWND hwnd, int px) noexcept {
+    UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 0;
+    if (dpi == 0) dpi = g_current_dpi ? g_current_dpi : 96;
+    return scale_px(px, dpi);
+}
+
+[[nodiscard]] HFONT resolve_control_font(HWND hwnd, HFONT fallback) noexcept {
+    HFONT f = hwnd ? reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0)) : nullptr;
+    return f ? f : fallback;
+}
+
+} // namespace
+
 void apply_combo_popup_border(HWND h_combo, COLORREF color) {
     if (!h_combo) return;
     COMBOBOXINFO cbi = { sizeof(COMBOBOXINFO) };
@@ -29,7 +44,7 @@ int measure_edit_font_height(HWND hwnd, HFONT hFont) noexcept {
         hFont = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
     }
 
-    int font_h = scale_dpi(14);
+    int font_h = scale_hwnd_px(hwnd, 14);
     if (hFont) {
         HDC hdc = GetDC(hwnd);
         if (hdc) {
@@ -48,15 +63,23 @@ int measure_edit_font_height(HWND hwnd, HFONT hFont) noexcept {
 LRESULT calc_edit_nc_size(HWND hwnd, WPARAM wParam, LPARAM lParam) noexcept {
     if (!wParam) return 0;
     auto* p = reinterpret_cast<LPNCCALCSIZE_PARAMS>(lParam);
-    int h = p->rgrc[0].bottom - p->rgrc[0].top;
+    const int w = p->rgrc[0].right - p->rgrc[0].left;
+    const int h = p->rgrc[0].bottom - p->rgrc[0].top;
+    if (w > 0) {
+        const int horz_pad = scale_hwnd_px(hwnd, 4);
+        if (w > 2 * horz_pad) {
+            p->rgrc[0].left += horz_pad;
+            p->rgrc[0].right -= horz_pad;
+        }
+    }
     if (h > 0) {
-        int font_h = measure_edit_font_height(hwnd);
-        int top_pad = (h > font_h) ? ((h - font_h) / 2) : 0;
-        const int horz_pad = scale_dpi(4);
-        p->rgrc[0].left += horz_pad;
-        p->rgrc[0].right -= horz_pad;
-        p->rgrc[0].top += top_pad;
-        p->rgrc[0].bottom = (std::max<LONG>)(p->rgrc[0].top + font_h, p->rgrc[0].bottom - (h - font_h - top_pad));
+        const int font_h = measure_edit_font_height(hwnd);
+        if (h > font_h) {
+            const int top_pad = (h - font_h) / 2;
+            const int bot_pad = h - font_h - top_pad;
+            p->rgrc[0].top += top_pad;
+            p->rgrc[0].bottom -= bot_pad;
+        }
     }
     return 0;
 }
@@ -78,26 +101,31 @@ void paint_edit_nc_frame(HWND hwnd) noexcept {
     int cl_right = cl_left + (rc_client.right - rc_client.left);
     int cl_bottom = cl_top + (rc_client.bottom - rc_client.top);
 
-    // Mask and fill only the 4 outer corner regions outside the rounded border
-    // with the parent card brush, preventing any rectangular inner-border artifact.
-    HRGN hrgn_total = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
-    HRGN hrgn_round = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, scale_dpi(6), scale_dpi(6));
-    HRGN hrgn_corners = CreateRectRgn(0, 0, 0, 0);
-    CombineRgn(hrgn_corners, hrgn_total, hrgn_round, RGN_DIFF);
-    FillRgn(hdc, hrgn_corners, g_theme.br_card);
-    DeleteObject(hrgn_corners);
-    DeleteObject(hrgn_round);
-    DeleteObject(hrgn_total);
+    const int radius = scale_hwnd_px(hwnd, 6);
 
     // Fill the non-client padding area between the rounded border and the client area with input background
     ExcludeClipRect(hdc, cl_left, cl_top, cl_right, cl_bottom);
     FillRect(hdc, &rc, g_theme.br_input);
     SelectClipRgn(hdc, NULL);
 
+    // Mask and fill only the 4 outer corner regions outside the rounded border
+    // with the parent surface brush, preventing any rectangular inner-border artifact.
+    HBRUSH corner_bg = GetPropW(hwnd, L"OnHeader") ? g_theme.br_header : g_theme.br_card;
+    HRGN hrgn_total = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+    HRGN hrgn_round = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, radius, radius);
+    HRGN hrgn_corners = CreateRectRgn(0, 0, 0, 0);
+    if (hrgn_total && hrgn_round && hrgn_corners) {
+        CombineRgn(hrgn_corners, hrgn_total, hrgn_round, RGN_DIFF);
+        FillRgn(hdc, hrgn_corners, corner_bg);
+    }
+    if (hrgn_corners) DeleteObject(hrgn_corners);
+    if (hrgn_round) DeleteObject(hrgn_round);
+    if (hrgn_total) DeleteObject(hrgn_total);
+
     HPEN pen = IsWindowEnabled(hwnd) ? g_theme.pen_input_border : g_theme.pen_card_border;
     HGDIOBJ old_pen = SelectObject(hdc, pen);
     HGDIOBJ old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(6), scale_dpi(6));
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
     ReleaseDC(hwnd, hdc);
@@ -110,10 +138,11 @@ void paint_edit_border(HWND hwnd) noexcept {
     RECT rc_win;
     GetWindowRect(hwnd, &rc_win);
     RECT rc = { 0, 0, rc_win.right - rc_win.left, rc_win.bottom - rc_win.top };
+    const int radius = scale_hwnd_px(hwnd, 6);
     HPEN pen = IsWindowEnabled(hwnd) ? g_theme.pen_input_border : g_theme.pen_card_border;
     HGDIOBJ old_pen = SelectObject(hdc, pen);
     HGDIOBJ old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(6), scale_dpi(6));
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
     ReleaseDC(hwnd, hdc);
@@ -124,14 +153,15 @@ void apply_edit_centered_padding(HWND hwnd, HFONT hFont) {
     GetClientRect(hwnd, &rc_client);
     const int box_h = rc_client.bottom - rc_client.top;
     const int box_w = rc_client.right - rc_client.left;
-    if (box_h <= 0 || box_w <= scale_dpi(4)) return;
+    if (box_h <= 0 || box_w <= scale_hwnd_px(hwnd, 4)) return;
 
     const int font_h = measure_edit_font_height(hwnd, hFont);
 
     LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if (style & ES_MULTILINE) {
-        const int top_pad = (box_h > font_h) ? ((box_h - font_h) / 2) : scale_dpi(2);
-        RECT rc = { scale_dpi(2), top_pad, rc_client.right - scale_dpi(2), rc_client.bottom };
+        const int top_pad = (box_h > font_h) ? ((box_h - font_h) / 2) : scale_hwnd_px(hwnd, 2);
+        const int horz_pad = scale_hwnd_px(hwnd, 2);
+        RECT rc = { horz_pad, top_pad, rc_client.right - horz_pad, rc_client.bottom };
         SendMessageW(hwnd, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&rc));
     } else {
         SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -141,6 +171,8 @@ void apply_edit_centered_padding(HWND hwnd, HFONT hFont) {
 LRESULT CALLBACK EditCenteredSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
     switch (uMsg) {
         case WM_NCDESTROY:
+            RemovePropW(hwnd, L"OnCard");
+            RemovePropW(hwnd, L"OnHeader");
             RemoveWindowSubclass(hwnd, EditCenteredSubclassProc, uIdSubclass);
             break;
 
@@ -381,7 +413,7 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                     }
 
                     // Watermark Title (centered vertically without decorative circle pip)
-                    SelectObject(hdc, g_font_ui_bold);
+                    HFONT old_font = static_cast<HFONT>(SelectObject(hdc, g_font_ui_bold));
                     SetTextColor(hdc, COLOR_TEXT_LABEL);
                     RECT r_title = client_rc;
                     r_title.top = center_y - scale_dpi(20);
@@ -396,6 +428,7 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                     r_sub.bottom = r_sub.top + scale_dpi(20);
                     DrawTextW(hdc, subtitle_str.c_str(), -1, &r_sub, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+                    SelectObject(hdc, old_font);
                     EndPaint(hwnd, &ps);
                 }
                 return 0;
@@ -409,6 +442,8 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR /*dwRefData*/) {
     switch (uMsg) {
         case WM_NCDESTROY:
+            RemovePropW(hwnd, L"OnCard");
+            RemovePropW(hwnd, L"OnHeader");
             RemoveWindowSubclass(hwnd, DarkComboSubclassProc, uIdSubclass);
             break;
 
@@ -431,6 +466,10 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (!hdc) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
 
             RECT rc;
             GetClientRect(hwnd, &rc);
@@ -444,7 +483,8 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
             HBRUSH old_br = (HBRUSH)SelectObject(hdc, g_theme.br_input);
             HPEN old_pen = (HPEN)SelectObject(hdc, g_theme.pen_input_border);
 
-            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(6), scale_dpi(6));
+            const int radius = scale_hwnd_px(hwnd, 6);
+            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
 
             SelectObject(hdc, old_br);
             SelectObject(hdc, old_pen);
@@ -460,19 +500,20 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
             SetBkMode(hdc, TRANSPARENT);
             COLORREF text_col = IsWindowEnabled(hwnd) ? COLOR_TEXT_PRI : COLOR_TEXT_MUTED;
             SetTextColor(hdc, text_col);
-            SelectObject(hdc, g_font_ui);
+            HFONT hFont = resolve_control_font(hwnd, g_font_ui);
+            HFONT old_font = static_cast<HFONT>(SelectObject(hdc, hFont));
 
             RECT text_rc = rc;
-            text_rc.left += scale_dpi(8);
-            text_rc.right -= scale_dpi(24);
+            text_rc.left += scale_hwnd_px(hwnd, 8);
+            text_rc.right -= scale_hwnd_px(hwnd, 24);
             DrawTextW(hdc, text, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             COLORREF arrow_col = IsWindowEnabled(hwnd) ? COLOR_TEXT_MUTED : COLOR_TEXT_DIM;
-            const int cx = rc.right - scale_dpi(14);
+            const int cx = rc.right - scale_hwnd_px(hwnd, 14);
             const int cy = (rc.top + rc.bottom) / 2;
-            const int half_w = scale_dpi(4);
-            const int half_h = scale_dpi(2);
-            const DWORD pen_w = static_cast<DWORD>((std::max)(1, scale_dpi(2)));
+            const int half_w = scale_hwnd_px(hwnd, 4);
+            const int half_h = scale_hwnd_px(hwnd, 2);
+            const DWORD pen_w = static_cast<DWORD>((std::max)(1, scale_hwnd_px(hwnd, 2)));
             LOGBRUSH lb{ BS_SOLID, arrow_col, 0 };
             HPEN chev_pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, pen_w, &lb, 0, nullptr);
             if (chev_pen) {
@@ -487,6 +528,7 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
                 DeleteObject(chev_pen);
             }
 
+            SelectObject(hdc, old_font);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -519,8 +561,9 @@ void draw_custom_button(LPDRAWITEMSTRUCT pdis) {
     HBRUSH old_br = (HBRUSH)SelectObject(hdc, br);
     HPEN old_pen = (HPEN)SelectObject(hdc, pen);
 
-    // Crisp 3px radius via scale_dpi(6) diameter
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(6), scale_dpi(6));
+    // Crisp 3px radius via scale_hwnd_px(..., 6) diameter
+    const int radius = scale_hwnd_px(pdis->hwndItem, 6);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
 
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
@@ -530,17 +573,21 @@ void draw_custom_button(LPDRAWITEMSTRUCT pdis) {
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, text_color);
-    HFONT old_font = (HFONT)SelectObject(hdc, g_font_ui_bold);
+    HFONT hFont = resolve_control_font(pdis->hwndItem, g_font_ui_bold);
+    HFONT old_font = static_cast<HFONT>(SelectObject(hdc, hFont));
 
     RECT calc_rc = { 0, 0, 0, 0 };
     DrawTextW(hdc, btn_text, -1, &calc_rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    int text_w = calc_rc.right - calc_rc.left;
-    int btn_w = rc.right - rc.left;
-    int start_x = rc.left + (btn_w - text_w) / 2;
-    int offset_y = is_pressed ? 1 : 0;
-    if (is_pressed) start_x += 1;
+    const int text_w = calc_rc.right - calc_rc.left;
+    const int btn_w = rc.right - rc.left;
+    const int pad_x = scale_hwnd_px(pdis->hwndItem, 4);
+    const int offset_x = is_pressed ? 1 : 0;
+    const int offset_y = is_pressed ? 1 : 0;
+    const int centered_x = rc.left + (btn_w - text_w) / 2;
+    const int start_x = (std::max<int>)(rc.left + pad_x, centered_x) + offset_x;
+    const int max_right = (std::max<int>)(start_x, rc.right - pad_x + offset_x);
 
-    RECT text_rc = { start_x, rc.top + offset_y, (std::min<int>)(start_x + text_w, rc.right - scale_dpi(4)), rc.bottom + offset_y };
+    RECT text_rc = { start_x, rc.top + offset_y, (std::min<int>)(start_x + text_w, max_right), rc.bottom + offset_y };
     DrawTextW(hdc, btn_text, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(hdc, old_font);
