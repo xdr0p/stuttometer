@@ -226,6 +226,7 @@ LRESULT CALLBACK DarkButtonSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
             RemovePropW(hwnd, L"Hovered");
             RemovePropW(hwnd, L"BtnStyle");
             RemovePropW(hwnd, L"OnCard");
+            RemovePropW(hwnd, L"OnHeader");
             RemoveWindowSubclass(hwnd, DarkButtonSubclassProc, uIdSubclass);
             break;
         case WM_MOUSEMOVE: {
@@ -364,52 +365,26 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 
                     std::wstring title_str;
                     std::wstring subtitle_str;
-                    COLORREF pen_col, bg_col;
 
                     if (is_capturing) {
-                        pen_col = COLOR_ACCENT_EMERALD;
-                        bg_col  = COLOR_ACCENT_EMERALD;
                         title_str = L"Actively Monitoring for Stutters...";
                         subtitle_str = L"Trace buffers recording. Stutter events and root-cause diagnoses will appear here when detected.";
                     } else if (is_starting) {
-                        pen_col = COLOR_ACCENT_CYAN;
-                        bg_col  = RGB(10, 40, 55);
                         title_str = L"Starting Trace Sessions...";
                         subtitle_str = L"Initializing kernel and user ETW event providers...";
                     } else if (is_stopping) {
-                        pen_col = COLOR_ACCENT_AMB;
-                        bg_col  = RGB(50, 35, 10);
                         title_str = L"Stopping Trace Sessions...";
                         subtitle_str = L"Flushing in-flight buffers and stopping trace sessions...";
                     } else {
-                        pen_col = RGB(75, 85, 99);
-                        bg_col  = RGB(24, 28, 36);
                         title_str = L"No Stutter Events Detected";
                         subtitle_str = L"Click 'Start' or press " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" to monitor frame drops and ETW telemetry.";
                     }
 
-                    // Native Vector Status Indicator (10px Crisp Centered Pip)
-                    int center_x = (client_rc.left + client_rc.right) / 2;
-                    int icon_cy = center_y - scale_dpi(20);
-                    int r = scale_dpi(5);
-
-                    HPEN h_pen = CreatePen(PS_SOLID, 1, pen_col);
-                    HBRUSH h_br = CreateSolidBrush(bg_col);
-                    HPEN h_old_pen = (HPEN)SelectObject(hdc, h_pen);
-                    HBRUSH h_old_br = (HBRUSH)SelectObject(hdc, h_br);
-
-                    Ellipse(hdc, center_x - r, icon_cy - r, center_x + r + 1, icon_cy + r + 1);
-
-                    SelectObject(hdc, h_old_pen);
-                    SelectObject(hdc, h_old_br);
-                    DeleteObject(h_pen);
-                    DeleteObject(h_br);
-
-                    // Watermark Title
+                    // Watermark Title (centered vertically without decorative circle pip)
                     SelectObject(hdc, g_font_ui_bold);
                     SetTextColor(hdc, COLOR_TEXT_LABEL);
                     RECT r_title = client_rc;
-                    r_title.top = icon_cy + r + scale_dpi(8);
+                    r_title.top = center_y - scale_dpi(20);
                     r_title.bottom = r_title.top + scale_dpi(20);
                     DrawTextW(hdc, title_str.c_str(), -1, &r_title, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -460,13 +435,16 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
             RECT rc;
             GetClientRect(hwnd, &rc);
 
-            // Pre-fill bounding rectangle with parent card background to eliminate corner artifacts
-            FillRect(hdc, &rc, g_theme.br_card);
+            // Pre-fill bounding rectangle with parent surface background to eliminate corner artifacts
+            HBRUSH combo_bg = GetPropW(hwnd, L"OnHeader")
+                ? g_theme.br_header
+                : (GetPropW(hwnd, L"OnCard") ? g_theme.br_card : g_theme.br_bg);
+            FillRect(hdc, &rc, combo_bg);
 
             HBRUSH old_br = (HBRUSH)SelectObject(hdc, g_theme.br_input);
             HPEN old_pen = (HPEN)SelectObject(hdc, g_theme.pen_input_border);
 
-            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(8), scale_dpi(8));
+            RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(6), scale_dpi(6));
 
             SelectObject(hdc, old_br);
             SelectObject(hdc, old_pen);
@@ -489,11 +467,25 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
             text_rc.right -= scale_dpi(24);
             DrawTextW(hdc, text, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-            SetTextColor(hdc, IsWindowEnabled(hwnd) ? COLOR_TEXT_MUTED : COLOR_TEXT_DIM);
-            RECT arrow_rc = rc;
-            arrow_rc.left = rc.right - scale_dpi(22);
-            arrow_rc.right = rc.right - scale_dpi(2);
-            DrawTextW(hdc, L"\u25BC", -1, &arrow_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            COLORREF arrow_col = IsWindowEnabled(hwnd) ? COLOR_TEXT_MUTED : COLOR_TEXT_DIM;
+            const int cx = rc.right - scale_dpi(14);
+            const int cy = (rc.top + rc.bottom) / 2;
+            const int half_w = scale_dpi(4);
+            const int half_h = scale_dpi(2);
+            const DWORD pen_w = static_cast<DWORD>((std::max)(1, scale_dpi(2)));
+            LOGBRUSH lb{ BS_SOLID, arrow_col, 0 };
+            HPEN chev_pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, pen_w, &lb, 0, nullptr);
+            if (chev_pen) {
+                HPEN old_chev_pen = static_cast<HPEN>(SelectObject(hdc, chev_pen));
+                POINT pts[3] = {
+                    { cx - half_w, cy - half_h },
+                    { cx,          cy + half_h },
+                    { cx + half_w, cy - half_h }
+                };
+                Polyline(hdc, pts, 3);
+                SelectObject(hdc, old_chev_pen);
+                DeleteObject(chev_pen);
+            }
 
             EndPaint(hwnd, &ps);
             return 0;
@@ -507,8 +499,8 @@ void draw_custom_button(LPDRAWITEMSTRUCT pdis) {
     RECT rc = pdis->rcItem;
 
     // Pre-fill bounding rectangle with parent container background to eliminate black corner edges.
-    // Resolves container background solely via L"OnCard" window property.
-    HBRUSH bg_parent = GetPropW(pdis->hwndItem, L"OnCard") ? g_theme.br_card : g_theme.br_bg;
+    HBRUSH bg_parent = GetPropW(pdis->hwndItem, L"OnHeader") ? g_theme.br_header
+                     : (GetPropW(pdis->hwndItem, L"OnCard") ? g_theme.br_card : g_theme.br_bg);
     FillRect(hdc, &rc, bg_parent);
 
     bool is_disabled = (pdis->itemState & ODS_DISABLED) != 0;
@@ -527,8 +519,8 @@ void draw_custom_button(LPDRAWITEMSTRUCT pdis) {
     HBRUSH old_br = (HBRUSH)SelectObject(hdc, br);
     HPEN old_pen = (HPEN)SelectObject(hdc, pen);
 
-    // True 6px radius via scale_dpi(12) diameter
-    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(12), scale_dpi(12));
+    // Crisp 3px radius via scale_dpi(6) diameter
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, scale_dpi(6), scale_dpi(6));
 
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);

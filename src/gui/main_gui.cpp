@@ -60,22 +60,10 @@ static void update_severity_filter_tooltip() {
     }
 }
 
-// Fixed-width geometry helper for the real-time status pill in the top header
-static RECT get_status_pill_rect(int client_width) {
-    const int elem_h = scale_dpi(32);
-    const int elem_y = scale_dpi(8);
-    const int pill_w = scale_dpi(280);
-    const int pill_left = (client_width - pill_w) / 2;
-    return { pill_left, elem_y, pill_left + pill_w, elem_y + elem_h };
-}
-
-// Fixed-width geometry helper for the live telemetry badge on the Action Toolbar
-static RECT get_telemetry_badge_rect(int client_width) {
-    const int act_y = scale_dpi(116);
-    const int act_h = scale_dpi(32);
-    const int badge_w = g_settings_config.enable_audio ? scale_dpi(270) : scale_dpi(210);
-    const int badge_x = client_width - scale_dpi(16) - badge_w;
-    return { badge_x, act_y, badge_x + badge_w, act_y + act_h };
+// Fixed-width geometry helper for the bottom status bar
+static RECT get_status_bar_rect(int client_width, int client_height) {
+    const int status_h = scale_dpi(26);
+    return { 0, client_height - status_h, client_width, client_height };
 }
 
 static void invalidate_inflated_rect(HWND hwnd, const RECT& base_rc) noexcept {
@@ -87,13 +75,21 @@ static void invalidate_inflated_rect(HWND hwnd, const RECT& base_rc) noexcept {
 static void invalidate_status_pill(HWND hwnd) noexcept {
     RECT client_rc{};
     GetClientRect(hwnd, &client_rc);
-    invalidate_inflated_rect(hwnd, get_status_pill_rect(client_rc.right - client_rc.left));
+    invalidate_inflated_rect(hwnd, get_status_bar_rect(client_rc.right - client_rc.left, client_rc.bottom - client_rc.top));
 }
 
 static void invalidate_telemetry_badge(HWND hwnd) noexcept {
     RECT client_rc{};
     GetClientRect(hwnd, &client_rc);
-    invalidate_inflated_rect(hwnd, get_telemetry_badge_rect(client_rc.right - client_rc.left));
+    invalidate_inflated_rect(hwnd, get_status_bar_rect(client_rc.right - client_rc.left, client_rc.bottom - client_rc.top));
+}
+
+// Extracts the concise 1-word status label for the bottom-left status bar
+static std::wstring get_short_status_word() {
+    if (g_status_text.rfind(L"Starting", 0) == 0) return L"STARTING";
+    if (g_status_text.rfind(L"Stopping", 0) == 0) return L"STOPPING";
+    size_t sp = g_status_text.find(L' ');
+    return (sp == std::wstring::npos) ? g_status_text : g_status_text.substr(0, sp);
 }
 
 static std::wstring get_trigger_mode_text() {
@@ -117,14 +113,24 @@ static std::wstring get_trigger_mode_text() {
     }
 }
 
-static RECT get_trigger_mode_badge_rect(int client_width) {
-    const int card_y = scale_dpi(54);
-    const int card_h = scale_dpi(52);
-    const int badge_mode_h = scale_dpi(28);
-    const int badge_mode_y = card_y + (card_h - badge_mode_h) / 2;
-    const int badge_w = scale_dpi(220);
-    const int badge_x = client_width - scale_dpi(16) - scale_dpi(12) - badge_w;
-    return { badge_x, badge_mode_y, badge_x + badge_w, badge_mode_y + badge_mode_h };
+static int get_trigger_mode_text_width(HWND hwnd) {
+    std::wstring text = get_trigger_mode_text();
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return scale_dpi(125);
+    HFONT old_font = static_cast<HFONT>(SelectObject(hdc, g_font_ui_bold));
+    RECT rc{};
+    DrawTextW(hdc, text.c_str(), -1, &rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, old_font);
+    ReleaseDC(hwnd, hdc);
+    return (rc.right - rc.left) + scale_dpi(2);
+}
+
+static RECT get_trigger_mode_text_rect(HWND hwnd, int width) {
+    const int margin = scale_dpi(16);
+    const int act_y = scale_dpi(46) + scale_dpi(10);
+    const int act_h = scale_dpi(28);
+    const int mode_w = get_trigger_mode_text_width(hwnd);
+    return { width - margin - mode_w, act_y, width - margin, act_y + act_h };
 }
 
 // OSD notification cooldown state
@@ -174,11 +180,13 @@ static void update_inspector(int selected_index) {
             }
         }
         SetWindowTextW(g_h_edit_inspector, oss.str().c_str());
+    ShowScrollBar(g_h_edit_inspector, SB_VERT, TRUE);
         if (prev_pos > 0) {
             SendMessageW(g_h_edit_inspector, EM_LINESCROLL, 0, prev_pos);
         }
         EnableWindow(g_h_btn_export_card, FALSE);
         EnableWindow(g_h_btn_copy_card, FALSE);
+        ShowScrollBar(g_h_edit_inspector, SB_VERT, FALSE);
         return;
     }
 
@@ -308,6 +316,7 @@ static void update_inspector(int selected_index) {
     oss << L"   Evictions: " << r.unpaired_evictions << L" | Ins Failures: " << r.insertion_failures << L"\r\n";
 
     SetWindowTextW(g_h_edit_inspector, oss.str().c_str());
+    ShowScrollBar(g_h_edit_inspector, SB_VERT, TRUE);
     bool can_card = CardRenderer::is_initialized();
     EnableWindow(g_h_btn_export_card, can_card ? TRUE : FALSE);
     EnableWindow(g_h_btn_copy_card, can_card ? TRUE : FALSE);
@@ -849,62 +858,45 @@ static void auto_fit_listview_columns(HWND hList, int list_width) {
 }
 
 // Layout child controls with strict DPI scaling and dynamic sizing
-static void layout_controls(HWND /*hwnd*/, int width, int height) {
+static void layout_controls(HWND hwnd, int width, int height) {
     int min_w = scale_dpi(1000);
     int min_h = scale_dpi(640);
     if (width < min_w) width = min_w;
     if (height < min_h) height = min_h;
 
-    int margin = scale_dpi(16);
+    const int margin = scale_dpi(16);
 
-    // 0. Header Settings & Session Summary Buttons (Y: 8, Height: 32)
-    int elem_h = scale_dpi(32);
-    int elem_y = scale_dpi(8);
-    int btn_set_w = scale_dpi(105);
-    int btn_set_x = width - margin - btn_set_w;
-    MoveWindow(g_h_btn_settings, btn_set_x, elem_y, btn_set_w, elem_h, TRUE);
-
-    int btn_sum_w = scale_dpi(145);
-    int btn_sum_x = btn_set_x - scale_dpi(8) - btn_sum_w;
-    MoveWindow(g_h_btn_session_summary, btn_sum_x, elem_y, btn_sum_w, elem_h, TRUE);
-
-    // 1. Configuration Card (Y: 54, Height: 52)
-    const int card_y = scale_dpi(54);
-    const int card_h = scale_dpi(52);
+    // 1. Row 1: Target & Secondary Windows (Y: 0, Height: 46)
+    const int hdr_h = scale_dpi(46);
     const int ctrl_h = scale_dpi(26);
-    const int ctrl_y = card_y + (card_h - ctrl_h) / 2; // Precise vertical center (Y: 67)
-    const int lbl_y = ctrl_y;
-    const int lbl_h = ctrl_h;
-    const int gap_lbl_box = scale_dpi(8);
+    const int ctrl_y = (hdr_h - ctrl_h) / 2;
 
-    // Target Process controls (Balanced dropdown width + Browse button)
-    const int col1_x = margin + scale_dpi(12);
-    const int lbl_target_w = scale_dpi(48);
-    const int combo_proc_w = scale_dpi(175);
-    const int btn_browse_w = scale_dpi(72);
-    const int gap_combo_btn = scale_dpi(6);
+    int x = margin;
+    const int lbl_target_w = scale_dpi(46);
+    const int combo_proc_w = scale_dpi(210);
+    const int btn_browse_w = scale_dpi(70);
 
-    MoveWindow(g_h_lbl_target, col1_x, lbl_y, lbl_target_w, lbl_h, TRUE);
-    const int combo_x = col1_x + lbl_target_w + gap_lbl_box;
-    MoveWindow(g_h_combo_process, combo_x, ctrl_y + scale_dpi(2), combo_proc_w, scale_dpi(250), TRUE);
-    MoveWindow(g_h_btn_browse_target, combo_x + combo_proc_w + gap_combo_btn, ctrl_y + scale_dpi(2), btn_browse_w, scale_dpi(22), TRUE);
+    MoveWindow(g_h_lbl_target, x, ctrl_y, lbl_target_w, ctrl_h, TRUE);
+    x += lbl_target_w + scale_dpi(8);
+    MoveWindow(g_h_combo_process, x, ctrl_y + scale_dpi(1), combo_proc_w, scale_dpi(250), TRUE);
+    x += combo_proc_w + scale_dpi(6);
+    MoveWindow(g_h_btn_browse_target, x, ctrl_y + scale_dpi(1), btn_browse_w, scale_dpi(24), TRUE);
 
-    // Preset chip badge anchors the far right of the card with fixed reservation
-    const int badge_reserved_w = scale_dpi(220);
-    const int combo_filter_w = scale_dpi(165);
-    const int combo_filter_x = width - margin - scale_dpi(12) - badge_reserved_w - scale_dpi(10) - combo_filter_w;
+    const int btn_set_w = scale_dpi(96);
+    const int btn_hdr_h = scale_dpi(28);
+    const int btn_hdr_y = (hdr_h - btn_hdr_h) / 2;
+    const int btn_set_x = width - margin - btn_set_w;
+    MoveWindow(g_h_btn_settings, btn_set_x, btn_hdr_y, btn_set_w, btn_hdr_h, TRUE);
 
-    const int lbl_sev_w = scale_dpi(42);
-    const int lbl_sev_x = combo_filter_x - scale_dpi(6) - lbl_sev_w;
-    MoveWindow(g_h_lbl_sev_filter, lbl_sev_x, ctrl_y, lbl_sev_w, ctrl_h, TRUE);
+    const int btn_sum_w = scale_dpi(135);
+    const int btn_sum_x = btn_set_x - scale_dpi(8) - btn_sum_w;
+    MoveWindow(g_h_btn_session_summary, btn_sum_x, btn_hdr_y, btn_sum_w, btn_hdr_h, TRUE);
 
-    MoveWindow(g_h_combo_sev_filter, combo_filter_x, ctrl_y + scale_dpi(2), combo_filter_w, scale_dpi(150), TRUE);
-
-    // 2. Action Toolbar (Y: 116, Height: 32)
-    int act_y = scale_dpi(116);
-    int act_h = scale_dpi(32);
+    // 2. Row 2: Capture Actions (left) & Filter + Detection Readout (right)
+    const int act_y = hdr_h + scale_dpi(10);
+    const int act_h = scale_dpi(28);
     int bx = margin;
-    const int btn_w = scale_dpi(88);
+    const int btn_w = scale_dpi(76);
     const int btn_gap = scale_dpi(8);
 
     MoveWindow(g_h_btn_start, bx, act_y, btn_w, act_h, TRUE);
@@ -913,35 +905,42 @@ static void layout_controls(HWND /*hwnd*/, int width, int height) {
     bx += btn_w + btn_gap;
     MoveWindow(g_h_btn_clear, bx, act_y, btn_w, act_h, TRUE);
 
-    // 3. Stutter Events Table (ListView) and Diagnostic Inspector Card
-    int content_top = act_y + act_h + scale_dpi(10);
-    int content_bottom = height - margin;
-    int total_avail = content_bottom - content_top;
+    const int mode_w = get_trigger_mode_text_width(hwnd);
+    const int combo_filter_w = scale_dpi(160);
+    const int lbl_sev_w = scale_dpi(40);
+    const int sev_combo_x = width - margin - mode_w - scale_dpi(14) - combo_filter_w;
+    const int sev_lbl_x = sev_combo_x - scale_dpi(6) - lbl_sev_w;
+    MoveWindow(g_h_lbl_sev_filter, sev_lbl_x, act_y + scale_dpi(1), lbl_sev_w, ctrl_h, TRUE);
+    MoveWindow(g_h_combo_sev_filter, sev_combo_x, act_y + scale_dpi(2), combo_filter_w, scale_dpi(150), TRUE);
 
-    int min_table_h = scale_dpi(110);
-    int min_insp_h = scale_dpi(150);
+    // 3. Stutter Events Table (Full-Bleed) & Diagnostic Inspector
+    const int status_bar_h = scale_dpi(26);
+    const int content_top = act_y + act_h + scale_dpi(10);
+    const int content_bottom = height - status_bar_h;
+    const int total_avail = content_bottom - content_top;
 
-    int list_w = width - margin * 2;
+    const int min_table_h = scale_dpi(110);
+    const int min_insp_h = scale_dpi(150);
+
     int list_h = (total_avail * 44) / 100;
     if (list_h < min_table_h) list_h = min_table_h;
 
-    MoveWindow(g_h_list_stutters, margin, content_top, list_w, list_h, TRUE);
-    auto_fit_listview_columns(g_h_list_stutters, list_w);
+    MoveWindow(g_h_list_stutters, 0, content_top, width, list_h, TRUE);
+    auto_fit_listview_columns(g_h_list_stutters, width);
 
-    // Inspector Card Section (with Integrated Header)
-    int insp_card_y = content_top + list_h + scale_dpi(10);
-    int insp_card_h = content_bottom - insp_card_y;
-    if (insp_card_h < min_insp_h) insp_card_h = min_insp_h;
+    // Inspector Section (Full-Bleed Header + Body)
+    int insp_y = content_top + list_h;
+    int insp_h = content_bottom - insp_y;
+    if (insp_h < min_insp_h) insp_h = min_insp_h;
 
-    int insp_hdr_h = scale_dpi(34);
-    int btn_quick_w = scale_dpi(96);
-    int btn_quick_h = scale_dpi(24);
-    int btn_quick_y = insp_card_y + (insp_hdr_h - btn_quick_h) / 2;
-    int btn_pair_gap = scale_dpi(4);
-    int group_gap = scale_dpi(10);
+    const int insp_hdr_h = scale_dpi(34);
+    const int btn_quick_w = scale_dpi(96);
+    const int btn_quick_h = scale_dpi(24);
+    const int btn_quick_y = insp_y + (insp_hdr_h - btn_quick_h) / 2;
+    const int btn_pair_gap = scale_dpi(4);
+    const int group_gap = scale_dpi(10);
 
-    // Two paired pill groups: [Copy JSON | Export JSON]  [Copy Card | Export Card]
-    int btn_exp_card_x = margin + list_w - scale_dpi(8) - btn_quick_w;
+    int btn_exp_card_x = width - margin - btn_quick_w;
     int btn_cpy_card_x = btn_exp_card_x - btn_pair_gap - btn_quick_w;
     int btn_exp_json_x = btn_cpy_card_x - group_gap - btn_quick_w;
     int btn_cpy_json_x = btn_exp_json_x - btn_pair_gap - btn_quick_w;
@@ -951,14 +950,10 @@ static void layout_controls(HWND /*hwnd*/, int width, int height) {
     MoveWindow(g_h_btn_export, btn_exp_json_x, btn_quick_y, btn_quick_w, btn_quick_h, TRUE);
     MoveWindow(g_h_btn_copy, btn_cpy_json_x, btn_quick_y, btn_quick_w, btn_quick_h, TRUE);
 
-    // Inset the multi-line edit control inside the Inspector card
-    int edit_margin = scale_dpi(8);
-    int insp_edit_x = margin + edit_margin;
-    int insp_edit_y = insp_card_y + insp_hdr_h;
-    int insp_edit_w = list_w - edit_margin * 2;
-    int insp_edit_h = insp_card_h - insp_hdr_h - edit_margin;
-
-    MoveWindow(g_h_edit_inspector, insp_edit_x, insp_edit_y, insp_edit_w, insp_edit_h, TRUE);
+    MoveWindow(g_h_edit_inspector, 0, insp_y + insp_hdr_h, width, insp_h - insp_hdr_h, TRUE);
+    if (g_selected_stutter_index < 0) {
+        ShowScrollBar(g_h_edit_inspector, SB_VERT, FALSE);
+    }
 }
 
 // Window Procedure
@@ -1017,11 +1012,13 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             g_h_btn_settings = CreateWindowExW(0, L"BUTTON", L"Settings", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
             SetPropW(g_h_btn_settings, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SendMessageW(g_h_btn_settings, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
+            SetPropW(g_h_btn_settings, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SetWindowSubclass(g_h_btn_settings, DarkButtonSubclassProc, IDC_BTN_SETTINGS, 0);
 
             // Header Session Summary Button
             g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", L"Session Summary", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
             SetPropW(g_h_btn_session_summary, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
+            SetPropW(g_h_btn_session_summary, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_session_summary, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_session_summary, DarkButtonSubclassProc, IDC_BTN_SESSION_SUMMARY, 0);
 
@@ -1030,7 +1027,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SendMessageW(g_h_lbl_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_target);
 
-            g_h_combo_process = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, scale_dpi(175), scale_dpi(250), hwnd, (HMENU)(INT_PTR)IDC_COMBO_PROCESS, NULL, NULL);
+            g_h_combo_process = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, scale_dpi(185), scale_dpi(250), hwnd, (HMENU)(INT_PTR)IDC_COMBO_PROCESS, NULL, NULL);
+            SetPropW(g_h_combo_process, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_combo_process, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
             SendMessageW(g_h_combo_process, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_dpi(20));
             SendMessageW(g_h_combo_process, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_dpi(22));
@@ -1041,7 +1039,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             // Browse Target Button
             g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", L"Browse", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
             SetPropW(g_h_btn_browse_target, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
-            SetPropW(g_h_btn_browse_target, L"OnCard", reinterpret_cast<HANDLE>(1));
+            SetPropW(g_h_btn_browse_target, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_browse_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_browse_target, DarkButtonSubclassProc, IDC_BTN_BROWSE_TARGET, 0);
 
@@ -1062,7 +1060,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SendMessageW(g_h_lbl_sev_filter, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_sev_filter);
 
-            g_h_combo_sev_filter = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, scale_dpi(165), scale_dpi(150), hwnd, (HMENU)(INT_PTR)IDC_COMBO_SEVERITY_FILTER, NULL, NULL);
+            g_h_combo_sev_filter = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, scale_dpi(160), scale_dpi(150), hwnd, (HMENU)(INT_PTR)IDC_COMBO_SEVERITY_FILTER, NULL, NULL);
             SendMessageW(g_h_combo_sev_filter, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_dpi(20));
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_dpi(22));
@@ -1095,22 +1093,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             // Inspector Header Action Buttons
             g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", L"Copy Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
             SetPropW(g_h_btn_copy_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
-            SetPropW(g_h_btn_copy_card, L"OnCard", reinterpret_cast<HANDLE>(1));
+            SetPropW(g_h_btn_copy_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy_card, FALSE);
 
             g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", L"Export Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
             SetPropW(g_h_btn_export_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
-            SetPropW(g_h_btn_export_card, L"OnCard", reinterpret_cast<HANDLE>(1));
+            SetPropW(g_h_btn_export_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export_card, FALSE);
 
             g_h_btn_copy = CreateWindowExW(0, L"BUTTON", L"Copy JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
             SetPropW(g_h_btn_copy, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
-            SetPropW(g_h_btn_copy, L"OnCard", reinterpret_cast<HANDLE>(1));
+            SetPropW(g_h_btn_copy, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy, FALSE);
 
             g_h_btn_export = CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
             SetPropW(g_h_btn_export, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
-            SetPropW(g_h_btn_export, L"OnCard", reinterpret_cast<HANDLE>(1));
+            SetPropW(g_h_btn_export, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export, FALSE);
 
             SetWindowSubclass(g_h_btn_start, DarkButtonSubclassProc, IDC_BTN_START, 0);
@@ -1230,7 +1228,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             FillRect(mem_dc, &client_rc, g_theme.br_bg);
 
             // 2. Top Header Strip (Y: 0 to 48)
-            const int hdr_h = scale_dpi(48);
+            // 1. Row 1: Unified Header/Config Band (Y: 0, Height: 46)
+            const int hdr_h = scale_dpi(46);
             RECT header_rc = { 0, 0, width, hdr_h };
             if (IntersectRect(&dummy, &header_rc, &ps.rcPaint)) {
                 FillRect(mem_dc, &header_rc, g_theme.br_header);
@@ -1238,129 +1237,40 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 SelectObject(mem_dc, g_theme.pen_header_border);
                 MoveToEx(mem_dc, 0, hdr_h, NULL);
                 LineTo(mem_dc, width, hdr_h);
-
-                SetBkMode(mem_dc, TRANSPARENT);
-
-                // Brand Title & Tagline
-                SelectObject(mem_dc, g_font_title);
-                SetTextColor(mem_dc, COLOR_TEXT_PRI);
-                RECT title_rc = { scale_dpi(16), scale_dpi(6), scale_dpi(280), scale_dpi(28) };
-                DrawTextW(mem_dc, L"STUTTOMETER", -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                SelectObject(mem_dc, g_font_ui_sm_bold);
-                SetTextColor(mem_dc, COLOR_TEXT_MUTED);
-                RECT subtitle_rc = { scale_dpi(16), scale_dpi(27), scale_dpi(280), scale_dpi(45) };
-                DrawTextW(mem_dc, L"REAL-TIME ETW DIAGNOSTIC", -1, &subtitle_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                // Real-Time Status Pill (True Horizontal Center)
-                RECT pill_rc = get_status_pill_rect(width);
-                int pill_w = pill_rc.right - pill_rc.left;
-
-                SelectObject(mem_dc, g_theme.br_pill);
-                SelectObject(mem_dc, g_theme.pen_pill_border);
-                RoundRect(mem_dc, pill_rc.left, pill_rc.top, pill_rc.right, pill_rc.bottom, scale_dpi(12), scale_dpi(12));
-
-                // Status Dot: Universal Unicode Filled Circle via ClearType
-                COLORREF dot_color = COLOR_TEXT_MUTED;
-                if (g_is_target_waiting) {
-                    dot_color = RGB(245, 158, 11); // Amber / yellow for armed waiting
-                } else if (g_current_session_state == GuiSessionState::RUNNING) {
-                    dot_color = COLOR_ACCENT_EMERALD;
-                } else if (g_current_session_state == GuiSessionState::DEGRADED_USER_ONLY || g_current_session_state == GuiSessionState::DEGRADED_KERNEL_ONLY || g_current_session_state == GuiSessionState::STARTING || g_current_session_state == GuiSessionState::STOPPING) {
-                    dot_color = COLOR_ACCENT_AMB;
-                }
-
-                SelectObject(mem_dc, g_font_ui_bold);
-
-                // True horizontal centering of combined (dot + gap + text) group
-                RECT calc_rc = { 0, 0, 0, 0 };
-                DrawTextW(mem_dc, g_status_text.c_str(), -1, &calc_rc, DT_CALCRECT | DT_SINGLELINE);
-                int text_w = calc_rc.right - calc_rc.left;
-                int dot_w = scale_dpi(14);
-                int gap = scale_dpi(6);
-                int total_content_w = dot_w + gap + text_w;
-                int centered_x = pill_rc.left + (pill_w - total_content_w) / 2;
-                int start_x = std::max<int>(static_cast<int>(pill_rc.left) + scale_dpi(10), centered_x);
-
-                SetTextColor(mem_dc, dot_color);
-                RECT dot_rc = { start_x, pill_rc.top, start_x + dot_w, pill_rc.bottom };
-                DrawTextW(mem_dc, L"\u25CF", -1, &dot_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                SetTextColor(mem_dc, COLOR_TEXT_PRI);
-                RECT status_text_rc = { start_x + dot_w + gap, pill_rc.top, pill_rc.right - scale_dpi(10), pill_rc.bottom };
-                DrawTextW(mem_dc, g_status_text.c_str(), -1, &status_text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
             }
 
-            // 3. Unified Configuration Command Bar (Y: 54, Height: 52)
-            int card_y = scale_dpi(54);
-            int card_h = scale_dpi(52);
-            RECT cfg_card_rc = { scale_dpi(16), card_y, width - scale_dpi(16), card_y + card_h };
-            if (IntersectRect(&dummy, &cfg_card_rc, &ps.rcPaint)) {
-                SelectObject(mem_dc, g_theme.br_card);
-                SelectObject(mem_dc, g_theme.pen_card_border);
-                RoundRect(mem_dc, cfg_card_rc.left, cfg_card_rc.top, cfg_card_rc.right, cfg_card_rc.bottom, scale_dpi(12), scale_dpi(12));
-
-                // Right-aligned Detection Preset badge pill inside Configuration Card (Anchored on the right edge)
-                RECT badge_mode_rc = get_trigger_mode_badge_rect(width);
+            // Row 2 right: Plain-text Detection Preset Readout (on COLOR_BG)
+            RECT text_mode_rc = get_trigger_mode_text_rect(hwnd, width);
+            if (IntersectRect(&dummy, &text_mode_rc, &ps.rcPaint)) {
                 std::wstring mode_status_text = get_trigger_mode_text();
-
-                SelectObject(mem_dc, g_theme.br_badge);
-                SelectObject(mem_dc, g_theme.pen_badge_border);
-                RoundRect(mem_dc, badge_mode_rc.left, badge_mode_rc.top, badge_mode_rc.right, badge_mode_rc.bottom, scale_dpi(8), scale_dpi(8));
-
                 SetBkMode(mem_dc, TRANSPARENT);
                 SelectObject(mem_dc, g_font_ui_bold);
                 SetTextColor(mem_dc, COLOR_TEXT_MUTED);
-
-                const int pad_x = scale_dpi(8);
-                RECT text_mode_rc = { badge_mode_rc.left + pad_x, badge_mode_rc.top, badge_mode_rc.right - pad_x, badge_mode_rc.bottom };
-                DrawTextW(mem_dc, mode_status_text.c_str(), -1, &text_mode_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(mem_dc, mode_status_text.c_str(), -1, &text_mode_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
 
-            // 4. Live Telemetry Badge (Right Aligned on Action Toolbar)
-            RECT badge_rc = get_telemetry_badge_rect(width);
-            if (IntersectRect(&dummy, &badge_rc, &ps.rcPaint)) {
-                SelectObject(mem_dc, g_theme.br_card);
-                SelectObject(mem_dc, g_theme.pen_card_border);
-                RoundRect(mem_dc, badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom, scale_dpi(10), scale_dpi(10));
-
-                SetBkMode(mem_dc, TRANSPARENT);
-                SelectObject(mem_dc, g_font_ui);
-                SetTextColor(mem_dc, COLOR_TEXT_MUTED);
-
-                const int pad_x = scale_dpi(8);
-                RECT text_rc = { badge_rc.left + pad_x, badge_rc.top,
-                                 badge_rc.right - pad_x, badge_rc.bottom };
-                DrawTextW(mem_dc, g_metrics_text.c_str(), -1, &text_rc,
-                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            }
-
-            // 5. Diagnostic Report Inspector Card Background
+            // 2. Diagnostic Report Inspector Header Band (Full-Bleed, Title Case)
             RECT inspector_rect;
             GetWindowRect(g_h_edit_inspector, &inspector_rect);
             POINT pt_insp = { inspector_rect.left, inspector_rect.top };
             ScreenToClient(hwnd, &pt_insp);
 
-            int insp_card_outer_y = pt_insp.y - scale_dpi(34);
-            int insp_card_outer_bottom = client_rc.bottom - scale_dpi(16);
-            RECT insp_card_box = { scale_dpi(16), insp_card_outer_y, width - scale_dpi(16), insp_card_outer_bottom };
+            int insp_hdr_top = pt_insp.y - scale_dpi(34);
+            RECT insp_hdr_rc = { 0, insp_hdr_top, width, pt_insp.y };
 
-            if (IntersectRect(&dummy, &insp_card_box, &ps.rcPaint)) {
-                SelectObject(mem_dc, g_theme.br_card);
-                SelectObject(mem_dc, g_theme.pen_card_border);
-                RoundRect(mem_dc, insp_card_box.left, insp_card_box.top, insp_card_box.right, insp_card_box.bottom, scale_dpi(12), scale_dpi(12));
+            if (IntersectRect(&dummy, &insp_hdr_rc, &ps.rcPaint)) {
+                FillRect(mem_dc, &insp_hdr_rc, g_theme.br_header);
 
-                // Inspector Header Divider Line
-                SelectObject(mem_dc, g_theme.pen_card_divider);
-                MoveToEx(mem_dc, insp_card_box.left, pt_insp.y - scale_dpi(4), NULL);
-                LineTo(mem_dc, insp_card_box.right, pt_insp.y - scale_dpi(4));
+                SelectObject(mem_dc, g_theme.pen_header_border);
+                MoveToEx(mem_dc, 0, insp_hdr_top, NULL);
+                LineTo(mem_dc, width, insp_hdr_top);
+                MoveToEx(mem_dc, 0, pt_insp.y - 1, NULL);
+                LineTo(mem_dc, width, pt_insp.y - 1);
 
-                // Inspector Header Title & Status Badges
                 SetBkMode(mem_dc, TRANSPARENT);
                 SelectObject(mem_dc, g_font_ui_bold);
 
-                std::wstring insp_label = L"DIAGNOSTIC REPORT INSPECTOR";
+                std::wstring insp_label = L"Diagnostic Report Inspector";
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
                     const auto& hdr_rec = g_stutters[g_selected_stutter_index];
                     const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
@@ -1369,8 +1279,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 }
 
                 // Calculate action buttons start boundary (4 buttons x 96px + gaps)
-                int quick_total_w = scale_dpi(96 * 4 + 4 * 2 + 10 + 8);
-                int quick_start_x = insp_card_box.right - quick_total_w;
+                int quick_total_w = scale_dpi(96 * 4 + 4 * 2 + 10 + 16);
+                int quick_start_x = width - quick_total_w;
                 int first_badge_left = quick_start_x;
 
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
@@ -1397,39 +1307,77 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     int w_frames = (rc_calc.right - rc_calc.left) + scale_dpi(16);
 
                     int badge_h = scale_dpi(22);
-                    int badge_y = insp_card_outer_y + (scale_dpi(34) - badge_h) / 2;
+                    int badge_y = insp_hdr_top + (scale_dpi(34) - badge_h) / 2;
                     int gap_b = scale_dpi(6);
                     int total_b_w = w_tag + gap_b + w_conf + gap_b + w_frames;
 
                     first_badge_left = quick_start_x - scale_dpi(14) - total_b_w;
 
-                    // Draw Frame Count Badge
                     int cur_bx = first_badge_left;
                     RECT b_frames_rc = { cur_bx, badge_y, cur_bx + w_frames, badge_y + badge_h };
                     SelectObject(mem_dc, g_theme.br_badge);
                     SelectObject(mem_dc, g_theme.pen_badge_border);
-                    RoundRect(mem_dc, b_frames_rc.left, b_frames_rc.top, b_frames_rc.right, b_frames_rc.bottom, scale_dpi(6), scale_dpi(6));
+                    RoundRect(mem_dc, b_frames_rc.left, b_frames_rc.top, b_frames_rc.right, b_frames_rc.bottom, scale_dpi(4), scale_dpi(4));
                     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
                     DrawTextW(mem_dc, frames_text.c_str(), -1, &b_frames_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     cur_bx += w_frames + gap_b;
 
-                    // Draw Confidence Badge
                     RECT b_conf_rc = { cur_bx, badge_y, cur_bx + w_conf, badge_y + badge_h };
-                    RoundRect(mem_dc, b_conf_rc.left, b_conf_rc.top, b_conf_rc.right, b_conf_rc.bottom, scale_dpi(6), scale_dpi(6));
+                    RoundRect(mem_dc, b_conf_rc.left, b_conf_rc.top, b_conf_rc.right, b_conf_rc.bottom, scale_dpi(4), scale_dpi(4));
                     SetTextColor(mem_dc, conf_color);
                     DrawTextW(mem_dc, conf_text, -1, &b_conf_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     cur_bx += w_conf + gap_b;
 
-                    // Draw Attribution Tag Badge
                     RECT b_tag_rc = { cur_bx, badge_y, cur_bx + w_tag, badge_y + badge_h };
-                    RoundRect(mem_dc, b_tag_rc.left, b_tag_rc.top, b_tag_rc.right, b_tag_rc.bottom, scale_dpi(6), scale_dpi(6));
+                    RoundRect(mem_dc, b_tag_rc.left, b_tag_rc.top, b_tag_rc.right, b_tag_rc.bottom, scale_dpi(4), scale_dpi(4));
                     SetTextColor(mem_dc, tag_color);
                     DrawTextW(mem_dc, tag_text.c_str(), -1, &b_tag_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 }
 
-                RECT insp_hdr_text_rc = { insp_card_box.left + scale_dpi(12), insp_card_outer_y, first_badge_left - scale_dpi(10), pt_insp.y - scale_dpi(4) };
+                RECT insp_hdr_text_rc = { scale_dpi(16), insp_hdr_top, first_badge_left - scale_dpi(10), pt_insp.y };
                 SetTextColor(mem_dc, COLOR_TEXT_LABEL);
                 DrawTextW(mem_dc, insp_label.c_str(), -1, &insp_hdr_text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+
+            // 3. Bottom Status Bar (1-word status dot on left, live telemetry on right)
+            RECT status_bar_rc = get_status_bar_rect(width, height);
+            if (IntersectRect(&dummy, &status_bar_rc, &ps.rcPaint)) {
+                FillRect(mem_dc, &status_bar_rc, g_theme.br_input);
+
+                SelectObject(mem_dc, g_theme.pen_header_border);
+                MoveToEx(mem_dc, 0, status_bar_rc.top, NULL);
+                LineTo(mem_dc, width, status_bar_rc.top);
+
+                SetBkMode(mem_dc, TRANSPARENT);
+
+                COLORREF dot_color = COLOR_TEXT_MUTED;
+                if (g_is_target_waiting) {
+                    dot_color = RGB(245, 158, 11);
+                } else if (g_current_session_state == GuiSessionState::RUNNING) {
+                    dot_color = COLOR_ACCENT_EMERALD;
+                } else if (g_current_session_state == GuiSessionState::DEGRADED_USER_ONLY ||
+                           g_current_session_state == GuiSessionState::DEGRADED_KERNEL_ONLY ||
+                           g_current_session_state == GuiSessionState::STARTING ||
+                           g_current_session_state == GuiSessionState::STOPPING) {
+                    dot_color = COLOR_ACCENT_AMB;
+                }
+
+                const int dot_x = scale_dpi(16);
+                const int dot_w = scale_dpi(12);
+                SelectObject(mem_dc, g_font_ui_bold);
+                SetTextColor(mem_dc, dot_color);
+                RECT dot_rc = { dot_x, status_bar_rc.top, dot_x + dot_w, status_bar_rc.bottom };
+                DrawTextW(mem_dc, L"\u25CF", -1, &dot_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                std::wstring short_status = get_short_status_word();
+                SetTextColor(mem_dc, COLOR_TEXT_LABEL);
+                RECT st_rc = { dot_x + dot_w + scale_dpi(4), status_bar_rc.top, width / 2, status_bar_rc.bottom };
+                DrawTextW(mem_dc, short_status.c_str(), -1, &st_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                SelectObject(mem_dc, g_font_ui);
+                SetTextColor(mem_dc, COLOR_TEXT_MUTED);
+                RECT metrics_rc = { width / 2, status_bar_rc.top, width - scale_dpi(16), status_bar_rc.bottom };
+                DrawTextW(mem_dc, g_metrics_text.c_str(), -1, &metrics_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
 
             SelectObject(mem_dc, old_pen);
@@ -1692,8 +1640,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                                 GetWindowRect(g_h_edit_inspector, &insp_wnd_rc);
                                 POINT pt_insp = { insp_wnd_rc.left, insp_wnd_rc.top };
                                 ScreenToClient(hwnd, &pt_insp);
-                                RECT rc_hdr = { scale_dpi(16), pt_insp.y - scale_dpi(34), client_rc.right - scale_dpi(16), pt_insp.y };
-                                InvalidateRect(hwnd, &rc_hdr, TRUE);
+                                RECT rc_hdr = { 0, pt_insp.y - scale_dpi(34), client_rc.right, pt_insp.y };
+                                InvalidateRect(hwnd, &rc_hdr, FALSE);
                             }
                         }
                     }
@@ -1934,14 +1882,14 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 return (LRESULT)g_theme.br_input;
             }
             if (hCtl == g_h_lbl_target) {
-                SetBkColor(hdcStatic, COLOR_CARD_BG);
+                SetBkColor(hdcStatic, COLOR_HEADER_BG);
                 SetTextColor(hdcStatic, COLOR_TEXT_LABEL);
-                return (LRESULT)g_theme.br_card;
+                return (LRESULT)g_theme.br_header;
             }
             if (hCtl == g_h_lbl_sev_filter) {
-                SetBkColor(hdcStatic, COLOR_CARD_BG);
+                SetBkColor(hdcStatic, COLOR_BG);
                 SetTextColor(hdcStatic, COLOR_TEXT_LABEL);
-                return (LRESULT)g_theme.br_card;
+                return (LRESULT)g_theme.br_bg;
             }
             SetBkColor(hdcStatic, COLOR_BG);
             SetTextColor(hdcStatic, COLOR_TEXT_PRI);

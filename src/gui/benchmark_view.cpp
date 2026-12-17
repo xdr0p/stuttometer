@@ -358,7 +358,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             const auto pal = resolve_button_palette(style, is_disabled, is_pressed, is_hovered);
 
             int dpi = state->dpi;
-            int radius_px = scale_px(12, static_cast<UINT>(dpi)); // True 6px radius via 12px diameter, matching main_gui.cpp
+            int radius_px = scale_px(6, static_cast<UINT>(dpi)); // Crisp 3px corner radius, matching main_gui.cpp
             HGDIOBJ old_br = SelectObject(hdc, pal.brush);
             HGDIOBJ old_pen = SelectObject(hdc, pal.pen);
             RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius_px, radius_px);
@@ -468,11 +468,19 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             const auto& summary = state->cached_summary;
             bool is_capturing = state->is_capturing_fn ? state->is_capturing_fn() : false;
 
-            // 1. Top Banner Card (Y: margin, H: scale(72))
-            int banner_y = margin;
+            // 1. Top Banner Strip (Full-bleed header band, no floating card)
+            int banner_y = 0;
             int banner_h = scale(72);
-            RECT banner_rc = { margin, banner_y, width - margin, banner_y + banner_h };
-            draw_rounded_card(mem_dc, banner_rc, RGB(28, 33, 44), RGB(40, 48, 66), 8);
+            RECT banner_rc = { 0, banner_y, width, banner_y + banner_h };
+            HBRUSH hdr_br = CreateSolidBrush(COLOR_HEADER_BG);
+            FillRect(mem_dc, &banner_rc, hdr_br);
+            DeleteObject(hdr_br);
+            HPEN hdr_pen = CreatePen(PS_SOLID, 1, COLOR_HEADER_BORDER);
+            HGDIOBJ old_hdr_pen = SelectObject(mem_dc, hdr_pen);
+            MoveToEx(mem_dc, 0, banner_h, nullptr);
+            LineTo(mem_dc, width, banner_h);
+            SelectObject(mem_dc, old_hdr_pen);
+            DeleteObject(hdr_pen);
 
             SetBkMode(mem_dc, TRANSPARENT);
 
@@ -491,7 +499,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
             SelectObject(mem_dc, state->font_title);
             SetTextColor(mem_dc, RGB(241, 245, 249));
-            RECT title_rc = { banner_rc.left + scale(16), banner_rc.top + scale(12), banner_rc.right - scale(200), banner_rc.top + scale(36) };
+            RECT title_rc = { margin, banner_rc.top + scale(12), width - margin - scale(180), banner_rc.top + scale(36) };
             DrawTextW(mem_dc, w_proc.c_str(), -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             // Duration (MM:SS), Frames, Stutters Detected / Session state
@@ -528,7 +536,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
             SelectObject(mem_dc, state->font_regular);
             SetTextColor(mem_dc, RGB(148, 163, 184));
-            RECT sub_rc = { banner_rc.left + scale(16), banner_rc.top + scale(38), banner_rc.right - scale(16), banner_rc.top + scale(60) };
+            RECT sub_rc = { margin, banner_rc.top + scale(38), width - margin, banner_rc.top + scale(60) };
             DrawTextW(mem_dc, sub_text.c_str(), -1, &sub_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             // 2. Metrics Grid (6 Cards side-by-side)
@@ -624,7 +632,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             for (int i = 0; i < num_cards; ++i) {
                 int cx = margin + i * (card_w + card_gap);
                 RECT c_rc = { cx, grid_y, cx + card_w, grid_y + grid_h };
-                draw_rounded_card(mem_dc, c_rc, RGB(28, 33, 44), RGB(40, 48, 66), 6);
+                draw_rounded_card(mem_dc, c_rc, RGB(28, 33, 44), RGB(40, 48, 66), scale(6));
 
                 SelectObject(mem_dc, state->font_small);
                 SetTextColor(mem_dc, RGB(148, 163, 184));
@@ -641,7 +649,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             int cadence_y = grid_y + grid_h + scale(12);
             int cadence_h = scale(82);
             RECT cadence_rc = { margin, cadence_y, width - margin, cadence_y + cadence_h };
-            draw_rounded_card(mem_dc, cadence_rc, RGB(28, 33, 44), RGB(40, 48, 66), 8);
+            draw_rounded_card(mem_dc, cadence_rc, RGB(28, 33, 44), RGB(40, 48, 66), scale(6));
 
             SelectObject(mem_dc, state->font_bold);
             SetTextColor(mem_dc, RGB(241, 245, 249));
@@ -740,7 +748,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             int btn_h = scale(34); // Standard 34px dialog action button height matching Settings dialog
             int table_h = height - margin - btn_h - scale(12) - table_y;
             RECT table_rc = { margin, table_y, width - margin, table_y + table_h };
-            draw_rounded_card(mem_dc, table_rc, RGB(28, 33, 44), RGB(40, 48, 66), 8);
+            draw_rounded_card(mem_dc, table_rc, RGB(28, 33, 44), RGB(40, 48, 66), scale(6));
 
             // Table Title
             SelectObject(mem_dc, state->font_bold);

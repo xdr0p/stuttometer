@@ -807,26 +807,26 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
 
     SelectObject(mem_dc, g_theme.br_card);
     SelectObject(mem_dc, g_theme.pen_card_border);
-    RoundRect(mem_dc, L.c1_x, L.c1_y, L.c1_x + L.c1_w, L.c1_y + L.c1_h, scale_px(10, dpi), scale_px(10, dpi));
-    RoundRect(mem_dc, L.c3_x, L.c3_y, L.c3_x + L.c3_w, L.c3_y + L.c3_h, scale_px(10, dpi), scale_px(10, dpi));
-    RoundRect(mem_dc, L.c2_x, L.c2_y, L.c2_x + L.c2_w, L.c2_y + L.c2_h, scale_px(10, dpi), scale_px(10, dpi));
-    RoundRect(mem_dc, L.c4_x, L.c4_y, L.c4_x + L.c4_w, L.c4_y + L.c4_h, scale_px(10, dpi), scale_px(10, dpi));
+    RoundRect(mem_dc, L.c1_x, L.c1_y, L.c1_x + L.c1_w, L.c1_y + L.c1_h, scale_px(6, dpi), scale_px(6, dpi));
+    RoundRect(mem_dc, L.c3_x, L.c3_y, L.c3_x + L.c3_w, L.c3_y + L.c3_h, scale_px(6, dpi), scale_px(6, dpi));
+    RoundRect(mem_dc, L.c2_x, L.c2_y, L.c2_x + L.c2_w, L.c2_y + L.c2_h, scale_px(6, dpi), scale_px(6, dpi));
+    RoundRect(mem_dc, L.c4_x, L.c4_y, L.c4_x + L.c4_w, L.c4_y + L.c4_h, scale_px(6, dpi), scale_px(6, dpi));
 
-    // Section Headers
-    SelectObject(mem_dc, f_ui_sm_bold);
-    SetTextColor(mem_dc, COLOR_TEXT_LABEL);
+    // Section Headers (Title Case)
+    SelectObject(mem_dc, f_ui_bold);
+    SetTextColor(mem_dc, COLOR_TEXT_PRI);
 
-    RECT t1 = { L.c1_x + scale_px(14, dpi), L.c1_y + L.scale_y(8), L.c1_x + L.c1_w, L.c1_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"GENERAL PREFERENCES", -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT t1 = { L.c1_x + scale_px(14, dpi), L.c1_y + L.scale_y(6), L.c1_x + L.c1_w, L.c1_y + L.scale_y(24) };
+    DrawTextW(mem_dc, L"General Preferences", -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT t3 = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(8), L.c3_x + L.c3_w, L.c3_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"ADVANCED ENGINE & BUFFER TUNING", -1, &t3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT t3 = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(6), L.c3_x + L.c3_w, L.c3_y + L.scale_y(24) };
+    DrawTextW(mem_dc, L"Advanced Engine & Buffer Tuning", -1, &t3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT t2 = { L.c2_x + scale_px(14, dpi), L.c2_y + L.scale_y(8), L.c2_x + L.c2_w, L.c2_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"FRAME PACING & JUDDER TRIGGERS", -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT t2 = { L.c2_x + scale_px(14, dpi), L.c2_y + L.scale_y(6), L.c2_x + L.c2_w, L.c2_y + L.scale_y(24) };
+    DrawTextW(mem_dc, L"Frame Pacing & Judder Triggers", -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    RECT t4 = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(8), L.c4_x + L.c4_w, L.c4_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"KERNEL & SYSTEM ANOMALY THRESHOLDS", -1, &t4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT t4 = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(6), L.c4_x + L.c4_w, L.c4_y + L.scale_y(24) };
+    DrawTextW(mem_dc, L"Kernel & System Anomaly Thresholds", -1, &t4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Card 1 Labels (General Preferences)
     SelectObject(mem_dc, f_ui_bold);
@@ -866,7 +866,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SelectObject(mem_dc, f_ui_sm_bold);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
     RECT rc_sub_win = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(100), L.c3_x + L.c3_w, L.c3_y + L.scale_y(116) };
-    DrawTextW(mem_dc, L"EVENT CAPTURE WINDOWS", -1, &rc_sub_win, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, L"Event Capture Windows", -1, &rc_sub_win, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
@@ -1001,10 +1001,10 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
 
     RECT rc_sub_cpu = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(30), L.c4_x + scale_px(220, dpi), L.c4_y + L.scale_y(46) };
-    DrawTextW(mem_dc, L"CPU & GPU PIPELINE", -1, &rc_sub_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, L"CPU & GPU Pipeline", -1, &rc_sub_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT rc_sub_mem = { L.c4_x + scale_px(234, dpi), L.c4_y + L.scale_y(30), L.c4_x + L.c4_w - scale_px(14, dpi), L.c4_y + L.scale_y(46) };
-    DrawTextW(mem_dc, L"MEMORY & STORAGE", -1, &rc_sub_mem, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, L"Memory & Storage", -1, &rc_sub_mem, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
@@ -1559,6 +1559,13 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 add_hwnd_tool(state->h_chk_redact, L"Redacts user paths and identifiable details in exported reports.");
                 add_hwnd_tool(state->h_chk_audio, L"Enables audio buffer underrun glitch capture and correlation.");
                 add_hwnd_tool(state->h_chk_osd, L"Displays in-game toast notifications when stutters occur. May be suppressed by some games in exclusive fullscreen (borderless windowed mode ensures visibility).");
+            }
+
+            if (state && state->h_content) {
+                EnumChildWindows(state->h_content, [](HWND child, LPARAM) -> BOOL {
+                    SetPropW(child, L"OnCard", reinterpret_cast<HANDLE>(1));
+                    return TRUE;
+                }, 0);
             }
 
             return 0;
