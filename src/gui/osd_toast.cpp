@@ -261,8 +261,8 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
             current_data_.confidence = report.diagnoses[0].confidence;
             std::string sum = report.diagnoses[0].summary;
             if (report.redacted || report.attribution_redacted) {
-                auto ids = collect_report_ids(report);
-                sum = redact_text_with_ids(sum, ids);
+                const auto ids = collect_report_ids(report);
+                sum = redact_diagnosis_summary(report, report.diagnoses[0], ids);
             }
             current_data_.summary = std::move(sum);
         } else {

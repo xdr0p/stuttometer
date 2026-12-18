@@ -658,6 +658,53 @@ static void test_redact_addresses_scrubs_base_hex_in_extra_info() {
     std::cout << "  -> Base hex address scrubbing in extra_info (C3-12) PASSED.\n";
 }
 
+static void test_redact_diagnosis_summary_contract() {
+    std::cout << "[TEST] Verifying redact_diagnosis_summary masks modules/process without mangling prose...\n";
+
+    stuttometer::DiagnosticReport report{};
+    report.target_process = "Game (Beta).exe";
+    report.attribution_process = "hal.dll (System)";
+    report.trigger.target_pid = 4242;
+
+    stuttometer::Diagnosis diag{};
+    diag.hypothesis = "dpc_isr_spike";
+    diag.summary = "System (unresolved driver) hit hal.dll, dwm.exe, dwmcore.dll, nvlddmkm.sys, mm, and Game (Beta).exe on PID 4242";
+
+    stuttometer::EvidenceItem ev1{};
+    ev1.driver_module = "dwm.exe / dwmcore.dll";
+    stuttometer::EvidenceItem ev2{};
+    ev2.driver_module = "ntoskrnl.exe / mm";
+    stuttometer::EvidenceItem ev3{};
+    ev3.driver_module = "nvlddmkm.sys (System)";
+    diag.evidence.push_back(ev1);
+    diag.evidence.push_back(ev2);
+    diag.evidence.push_back(ev3);
+    report.diagnoses.push_back(diag);
+
+    const auto ids = stuttometer::collect_report_ids(report);
+    const std::string redacted = stuttometer::redact_diagnosis_summary(report, diag, ids);
+
+    STUTTO_ASSERT(redacted.find("hal.dll") == std::string::npos);
+    STUTTO_ASSERT(redacted.find("dwm.exe") == std::string::npos);
+    STUTTO_ASSERT(redacted.find("dwmcore.dll") == std::string::npos);
+    STUTTO_ASSERT(redacted.find("nvlddmkm.sys") == std::string::npos);
+    STUTTO_ASSERT(redacted.find("Game (Beta).exe") == std::string::npos);
+    STUTTO_ASSERT(redacted.find("4242") == std::string::npos);
+    STUTTO_ASSERT(redacted.find("module_REDACTED") != std::string::npos);
+    STUTTO_ASSERT(redacted.find("driver_REDACTED.sys") != std::string::npos);
+    STUTTO_ASSERT(redacted.find("Process_REDACTED") != std::string::npos);
+    STUTTO_ASSERT(redacted.find("System (unresolved driver)") != std::string::npos);
+    STUTTO_ASSERT(redacted.find(", mm,") != std::string::npos);
+
+    // AGENTS.md §4: JsonReporter::to_json(..., redact=true) must still preserve driver and game names
+    stuttometer::JsonReporter reporter;
+    const auto j = reporter.to_json(report, true);
+    STUTTO_ASSERT(j["trigger"]["target_process"] == "Game (Beta).exe");
+    STUTTO_ASSERT(j["attribution"]["process"] == "hal.dll (System)");
+
+    std::cout << "  -> redact_diagnosis_summary contract PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer JSON Schema & Redaction Tests ===\n";
     try {
@@ -675,6 +722,7 @@ int main() {
         test_apostrophe_in_path_redaction();
         test_invalid_utf8_does_not_throw();
         test_redact_addresses_scrubs_base_hex_in_extra_info();
+        test_redact_diagnosis_summary_contract();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

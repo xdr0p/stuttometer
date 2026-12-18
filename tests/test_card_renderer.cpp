@@ -163,38 +163,42 @@ static void test_png_encoding_and_sampling() {
         STUTTO_ASSERT(loaded_bmp.GetHeight() == 675);
 
         // Pixel Sampling Convention (A): The 1px inset accent border (#2a354b) is edge-occupying
-        // at the outer perimeter (1, 0), while the dark canvas background (#11151f) fills the interior
-        // sampled at (2, 2) and (10, 10) inside the top-left margins.
-        Gdiplus::Color bg_px;
-        loaded_bmp.GetPixel(2, 2, &bg_px);
-        STUTTO_ASSERT(bg_px.GetR() == 0x11 && bg_px.GetG() == 0x15 && bg_px.GetB() == 0x1F);
+        // at the outer perimeter (1, 0), while the full-bleed header band (#161a22) spans y=0..44
+        // and the dark canvas background (#111317) fills the margin below it.
+        Gdiplus::Color hdr_px;
+        loaded_bmp.GetPixel(2, 2, &hdr_px);
+        STUTTO_ASSERT(hdr_px.GetR() == 0x16 && hdr_px.GetG() == 0x1A && hdr_px.GetB() == 0x22);
 
-        loaded_bmp.GetPixel(10, 10, &bg_px);
-        STUTTO_ASSERT(bg_px.GetR() == 0x11 && bg_px.GetG() == 0x15 && bg_px.GetB() == 0x1F);
+        loaded_bmp.GetPixel(10, 10, &hdr_px);
+        STUTTO_ASSERT(hdr_px.GetR() == 0x16 && hdr_px.GetG() == 0x1A && hdr_px.GetB() == 0x22);
+
+        Gdiplus::Color bg_px;
+        loaded_bmp.GetPixel(10, 48, &bg_px);
+        STUTTO_ASSERT(bg_px.GetR() == 0x11 && bg_px.GetG() == 0x13 && bg_px.GetB() == 0x17);
 
         // Sample top edge (1, 0) for 1px accent inset border (#2a354b)
-        // With SmoothingModeAntiAlias, allow rasterizer tolerance and assert pixel is closer to border (#2a354b) than bg (#11151f)
+        // With SmoothingModeAntiAlias, allow rasterizer tolerance and assert pixel is closer to border (#2a354b) than header (#161a22)
         Gdiplus::Color border_px;
         loaded_bmp.GetPixel(1, 0, &border_px);
         int dist_border = std::abs(static_cast<int>(border_px.GetR()) - 0x2A) +
                           std::abs(static_cast<int>(border_px.GetG()) - 0x35) +
                           std::abs(static_cast<int>(border_px.GetB()) - 0x4B);
-        int dist_bg = std::abs(static_cast<int>(border_px.GetR()) - 0x11) +
-                      std::abs(static_cast<int>(border_px.GetG()) - 0x15) +
-                      std::abs(static_cast<int>(border_px.GetB()) - 0x1F);
-        STUTTO_ASSERT(dist_border < dist_bg && "Border pixel at (1, 0) must be distinctly closer to border accent (#2a354b) than canvas bg (#11151f)");
+        int dist_hdr = std::abs(static_cast<int>(border_px.GetR()) - 0x16) +
+                       std::abs(static_cast<int>(border_px.GetG()) - 0x1A) +
+                       std::abs(static_cast<int>(border_px.GetB()) - 0x22);
+        STUTTO_ASSERT(dist_border < dist_hdr && "Border pixel at (1, 0) must be distinctly closer to border accent (#2a354b) than header bg (#161a22)");
 
         // Regression Assertion: Scan plot area to ensure Emerald (#10B981) dominates over Sky Blue (#38BDF8)
         // Plot area geometry matching draw_card() at 1200x675
         int plot_x = 24 + 60; // side_margin (24) + 60 = 84
-        int plot_y = 232 + 36; // graph_y (232) + 36 = 268
+        int plot_y = 232 + 38; // graph_y (232) + 38 = 270
         int plot_w = (1200 - 48) - 76; // 1076
-        int plot_h = 398 - 60; // 338
+        int plot_h = 398 - 62; // 336
 
         size_t emerald_dominant = 0;
         size_t sky_dominant = 0;
-        for (int y = plot_y; y < plot_y + plot_h; y += 4) {
-            for (int x = plot_x; x < plot_x + plot_w; x += 4) {
+        for (int y = plot_y; y < plot_y + plot_h; y += 2) {
+            for (int x = plot_x; x < plot_x + plot_w; x += 2) {
                 Gdiplus::Color px;
                 loaded_bmp.GetPixel(x, y, &px);
                 int g = static_cast<int>(px.GetG());
@@ -611,93 +615,42 @@ static void test_ui_ux_regressions() {
         Gdiplus::Bitmap loaded_bmp(pStream);
         STUTTO_ASSERT(loaded_bmp.GetLastStatus() == Gdiplus::Ok);
 
-        // 2. Non-Circular Baseline Alignment Test
+        // 2. Banner Row Alignment Test (inline culprit left + inline attribution/confidence right)
         {
-            // Replicate FontFamily fallback logic from draw_card (Implementation Note 3)
-            Gdiplus::FontFamily sans_family(L"Segoe UI");
-            const Gdiplus::FontFamily* pSans = sans_family.IsAvailable() ? &sans_family : Gdiplus::FontFamily::GenericSansSerif();
-
-            Gdiplus::Bitmap dummy_bmp(1, 1, PixelFormat32bppARGB);
-            Gdiplus::Graphics g(&dummy_bmp);
-            const float s = 1.0f;
-            Gdiplus::Font font_tag(pSans, 10.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-
-            double top_confidence = report.diagnoses.empty() ? 0.0 : report.diagnoses[0].confidence;
-            std::wstringstream conf_ss;
-            conf_ss << std::fixed << std::setprecision(0)
-                    << std::lround(top_confidence * 100.0) << L"% CONFIDENCE";
-            std::wstring conf_str = conf_ss.str();
-
-            // banner_row1_top_y = 48.0f + 16.0f = 64.0f (matches 2-row layout when total_loss == 0)
-            auto banner_rects = detail::compute_banner_rects(
-                1200, 24.0f, 48.0f + 16.0f, 1.0f,
-                g, pSans, font_tag, conf_str
-            );
-
-            // Scan vertical columns in rc_pill_text across text pixels (skipping status dot)
-            std::vector<int> pill_bottom_ink;
-            int pill_x_start = std::lround(banner_rects.rc_pill_text.X);
-            int pill_x_end = std::lround(banner_rects.rc_pill_text.GetRight());
-            int pill_y_start = std::lround(banner_rects.rc_pill_text.Y);
-            int pill_y_end = std::lround(banner_rects.rc_pill_text.GetBottom());
-
-            for (int x = pill_x_start; x <= pill_x_end; ++x) {
-                int col_max_y = -1;
-                for (int y = pill_y_start; y <= pill_y_end; ++y) {
+            std::vector<int> culprit_ink_y;
+            for (int x = 40; x <= 260; ++x) {
+                for (int y = 64; y <= 88; ++y) {
                     Gdiplus::Color px;
                     loaded_bmp.GetPixel(x, y, &px);
-                    // Ink detection (text #f1f5f9 vs pill bg #1e293b / border #334155)
-                    if (px.GetR() > 120 && px.GetG() > 120) {
-                        if (y > col_max_y) col_max_y = y;
+                    if (px.GetR() > 160 && px.GetG() > 160 && px.GetB() > 160) {
+                        culprit_ink_y.push_back(y);
                     }
                 }
-                if (col_max_y != -1) {
-                    pill_bottom_ink.push_back(col_max_y);
-                }
             }
-            STUTTO_ASSERT(!pill_bottom_ink.empty() && "Must find ink pixels in rc_pill_text");
-            std::sort(pill_bottom_ink.begin(), pill_bottom_ink.end());
-            int y_pill_base = pill_bottom_ink[pill_bottom_ink.size() / 2];
+            STUTTO_ASSERT(!culprit_ink_y.empty() && "Culprit ink must be present in banner row 1");
 
-            // Scan every ink column in rc_culprit and compute the median of bottom-most ink pixels
-            std::vector<int> culprit_bottom_ink;
-            int culprit_x_start = std::lround(banner_rects.rc_culprit.X);
-            int culprit_x_end = std::lround(banner_rects.rc_culprit.GetRight());
-            int culprit_y_start = std::lround(banner_rects.rc_culprit.Y);
-            int culprit_y_end = std::lround(banner_rects.rc_culprit.GetBottom() + 10.0f); // Allow room for descenders/antialiasing
-
-            for (int x = culprit_x_start; x <= culprit_x_end; ++x) {
-                int col_max_y = -1;
-                for (int y = culprit_y_start; y <= culprit_y_end; ++y) {
+            std::vector<int> right_ink_y;
+            for (int x = 920; x <= 1160; ++x) {
+                for (int y = 64; y <= 88; ++y) {
                     Gdiplus::Color px;
                     loaded_bmp.GetPixel(x, y, &px);
-                    // Ink detection (text #ffffff vs card bg #1c212c)
-                    if (px.GetR() > 120 && px.GetG() > 120) {
-                        if (y > col_max_y) col_max_y = y;
+                    if (px.GetR() > 140 && px.GetG() > 140 && px.GetB() > 140) {
+                        right_ink_y.push_back(y);
                     }
                 }
-                if (col_max_y != -1) {
-                    culprit_bottom_ink.push_back(col_max_y);
-                }
             }
-            STUTTO_ASSERT(!culprit_bottom_ink.empty() && "Must find ink pixels in rc_culprit");
-            std::sort(culprit_bottom_ink.begin(), culprit_bottom_ink.end());
-            int y_culprit_base = culprit_bottom_ink[culprit_bottom_ink.size() / 2];
+            STUTTO_ASSERT(!right_ink_y.empty() && "Inline attribution/confidence ink must be present in banner row 1");
 
-            STUTTO_ASSERT(std::abs((y_culprit_base - y_pill_base) - 3) <= 2 &&
-                "Culprit text must be vertically centered in banner row");
+            std::sort(culprit_ink_y.begin(), culprit_ink_y.end());
+            std::sort(right_ink_y.begin(), right_ink_y.end());
+            int mid_culprit = culprit_ink_y[culprit_ink_y.size() / 2];
+            int mid_right   = right_ink_y[right_ink_y.size() / 2];
+            STUTTO_ASSERT(std::abs(mid_culprit - mid_right) <= 4 &&
+                "Culprit text and inline attribution/confidence must align in banner row 1");
         }
 
-        // 2b. Baseline Alignment with Telemetry Loss (Row 1 top edge shifted by -4px)
+        // 2b. Banner Alignment with Telemetry Loss
         {
-            Gdiplus::FontFamily sans_family(L"Segoe UI");
-            const Gdiplus::FontFamily* pSans = sans_family.IsAvailable() ? &sans_family : Gdiplus::FontFamily::GenericSansSerif();
-
-            Gdiplus::Bitmap dummy_bmp(1, 1, PixelFormat32bppARGB);
-            Gdiplus::Graphics g(&dummy_bmp);
-            const float s = 1.0f;
-            Gdiplus::Font font_tag(pSans, 10.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-
             auto report_loss = create_dummy_report();
             report_loss.dropped_events = 5;
             auto bytes_loss = CardRenderer::render_card_to_png_bytes(report_loss, opts);
@@ -716,56 +669,17 @@ static void test_ui_ux_regressions() {
                 Gdiplus::Bitmap bmp_loss(pStreamLoss);
                 STUTTO_ASSERT(bmp_loss.GetLastStatus() == Gdiplus::Ok);
 
-                std::wstring conf_str = L"92% CONFIDENCE";
-                auto banner_rects_loss = detail::compute_banner_rects(
-                    1200, 24.0f, 48.0f + 12.0f, 1.0f,
-                    g, pSans, font_tag, conf_str
-                );
-
-                std::vector<int> pill_bottom_ink_loss;
-                int px_start = std::lround(banner_rects_loss.rc_pill_text.X);
-                int px_end = std::lround(banner_rects_loss.rc_pill_text.GetRight());
-                int py_start = std::lround(banner_rects_loss.rc_pill_text.Y);
-                int py_end = std::lround(banner_rects_loss.rc_pill_text.GetBottom());
-
-                for (int x = px_start; x <= px_end; ++x) {
-                    int col_max_y = -1;
-                    for (int y = py_start; y <= py_end; ++y) {
+                int loss_amber = 0;
+                for (int y = 114; y <= 134; ++y) {
+                    for (int x = 40; x <= 420; ++x) {
                         Gdiplus::Color px;
                         bmp_loss.GetPixel(x, y, &px);
-                        if (px.GetR() > 120 && px.GetG() > 120) {
-                            if (y > col_max_y) col_max_y = y;
+                        if (px.GetR() > 180 && px.GetG() > 100 && px.GetR() > px.GetG() + 70) {
+                            ++loss_amber;
                         }
                     }
-                    if (col_max_y != -1) pill_bottom_ink_loss.push_back(col_max_y);
                 }
-                STUTTO_ASSERT(!pill_bottom_ink_loss.empty());
-                std::sort(pill_bottom_ink_loss.begin(), pill_bottom_ink_loss.end());
-                int y_pill_loss = pill_bottom_ink_loss[pill_bottom_ink_loss.size() / 2];
-
-                std::vector<int> culprit_bottom_ink_loss;
-                int cx_start = std::lround(banner_rects_loss.rc_culprit.X);
-                int cx_end = std::lround(banner_rects_loss.rc_culprit.GetRight());
-                int cy_start = std::lround(banner_rects_loss.rc_culprit.Y);
-                int cy_end = std::lround(banner_rects_loss.rc_culprit.GetBottom() + 10.0f);
-
-                for (int x = cx_start; x <= cx_end; ++x) {
-                    int col_max_y = -1;
-                    for (int y = cy_start; y <= cy_end; ++y) {
-                        Gdiplus::Color px;
-                        bmp_loss.GetPixel(x, y, &px);
-                        if (px.GetR() > 120 && px.GetG() > 120) {
-                            if (y > col_max_y) col_max_y = y;
-                        }
-                    }
-                    if (col_max_y != -1) culprit_bottom_ink_loss.push_back(col_max_y);
-                }
-                STUTTO_ASSERT(!culprit_bottom_ink_loss.empty());
-                std::sort(culprit_bottom_ink_loss.begin(), culprit_bottom_ink_loss.end());
-                int y_culprit_loss = culprit_bottom_ink_loss[culprit_bottom_ink_loss.size() / 2];
-
-                STUTTO_ASSERT(std::abs((y_culprit_loss - y_pill_loss) - 3) <= 2 &&
-                    "Culprit text must be vertically centered in banner row with telemetry loss");
+                STUTTO_ASSERT(loss_amber >= 10 && "Telemetry loss warning must render cleanly inside Row 3");
             }
             pStreamLoss->Release();
         }
@@ -798,7 +712,9 @@ static void test_ui_ux_regressions() {
             const float content_w = 1200.0f - (side_margin * 2.0f);
             const float plot_x = side_margin + 60.0f;
             const float plot_w = content_w - 76.0f;
-            float expected_x_100 = plot_x + (100.0f / 1023.0f) * plot_w;
+            const float data_x_min = plot_x + 10.0f;
+            const float data_w = plot_w - 20.0f;
+            float expected_x_100 = data_x_min + (100.0f / 1023.0f) * data_w;
             STUTTO_ASSERT(std::abs(p_non_trig.X - expected_x_100) < 0.01f &&
                           "compute_peak_pixel must select the highest sample when anchor duration is strictly smaller");
 
@@ -806,7 +722,7 @@ static void test_ui_ux_regressions() {
             auto report_equal_trigger = report;
             report_equal_trigger.frame_timeline[100].duration_ms = 45.5; // same as trigger at 512
             Gdiplus::PointF p_equal = detail::compute_peak_pixel(report_equal_trigger, 1200, 675, 1.0f);
-            float expected_x_512 = plot_x + (512.0f / 1023.0f) * plot_w;
+            float expected_x_512 = data_x_min + (512.0f / 1023.0f) * data_w;
             STUTTO_ASSERT(std::abs(p_equal.X - expected_x_512) < 0.01f &&
                           "compute_peak_pixel must prefer anchor frame when duration is at least as large as peak_dur");
         }
@@ -920,42 +836,8 @@ static void test_ui_ux_regressions() {
             }
         }
 
-        // 6. Dynamic Confidence Pill Width (Issue 4)
+        // 6. Inline Unconfirmed Attribution Rendering
         {
-            Gdiplus::FontFamily sans_family(L"Segoe UI");
-            const Gdiplus::FontFamily* pSans = sans_family.IsAvailable() ? &sans_family : Gdiplus::FontFamily::GenericSansSerif();
-
-            Gdiplus::Bitmap dummy_bmp(1, 1, PixelFormat32bppARGB);
-            Gdiplus::Graphics g(&dummy_bmp);
-            const float s = 1.0f;
-            Gdiplus::Font font_tag(pSans, 10.0f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-
-            auto banner_std = detail::compute_banner_rects(
-                1200, 24.0f, 64.0f, 1.0f,
-                g, pSans, font_tag, L"92% CONFIDENCE"
-            );
-            STUTTO_ASSERT(banner_std.rc_conf.Width >= 104.0f * s);
-            float expected_x_std = 1200.0f - 24.0f * s - 16.0f * s - banner_std.rc_conf.Width;
-            STUTTO_ASSERT(std::abs(banner_std.rc_conf.X - expected_x_std) < 0.01f);
-            float expected_culprit_w = (banner_std.rc_conf.X - 16.0f * s) - banner_std.rc_culprit.X;
-            STUTTO_ASSERT(std::abs(banner_std.rc_culprit.Width - expected_culprit_w) < 0.01f);
-
-            auto banner_long = detail::compute_banner_rects(
-                1200, 24.0f, 64.0f, 1.0f,
-                g, pSans, font_tag, L"100% HIGH CONFIDENCE DIAGNOSIS"
-            );
-            STUTTO_ASSERT(banner_long.rc_conf.Width > banner_std.rc_conf.Width &&
-                          "Longer confidence label must result in wider pill");
-            float expected_x_long = 1200.0f - 24.0f * s - 16.0f * s - banner_long.rc_conf.Width;
-            STUTTO_ASSERT(std::abs(banner_long.rc_conf.X - expected_x_long) < 0.01f);
-
-            auto banner_unconf = detail::compute_banner_rects(
-                1200, 24.0f, 64.0f, 1.0f,
-                g, pSans, font_tag, L"UNCONFIRMED"
-            );
-            STUTTO_ASSERT(banner_unconf.rc_conf.Width >= 104.0f * s);
-            STUTTO_ASSERT(banner_unconf.rc_culprit.Width > 0.0f && "rc_culprit.Width must remain valid");
-
             auto unconf_report = create_dummy_report();
             unconf_report.diagnoses.clear();
             auto unconf_bytes = CardRenderer::render_card_to_png_bytes(unconf_report, opts);
@@ -976,23 +858,23 @@ static void test_ui_ux_regressions() {
                 STUTTO_ASSERT(unconf_bmp.GetLastStatus() == Gdiplus::Ok);
 
                 auto is_muted_slate = [](const Gdiplus::Color& px) -> bool {
-                    return (px.GetR() >= 135 && px.GetR() <= 160 &&
-                            px.GetG() >= 150 && px.GetG() <= 175 &&
-                            px.GetB() >= 170 && px.GetB() <= 195);
+                    return (px.GetR() >= 135 && px.GetR() <= 165 &&
+                            px.GetG() >= 150 && px.GetG() <= 180 &&
+                            px.GetB() >= 170 && px.GetB() <= 200);
                 };
                 int muted_count = 0;
-                for (int x = std::lround(banner_unconf.rc_conf.X); x <= std::lround(banner_unconf.rc_conf.GetRight()); ++x) {
-                    for (int y = std::lround(banner_unconf.rc_conf.Y); y <= std::lround(banner_unconf.rc_conf.GetBottom()); ++y) {
+                for (int x = 1040; x <= 1160; ++x) {
+                    for (int y = 64; y <= 88; ++y) {
                         Gdiplus::Color px;
                         unconf_bmp.GetPixel(x, y, &px);
                         if (is_muted_slate(px)) ++muted_count;
                     }
                 }
-                STUTTO_ASSERT(muted_count >= 5 && "UNCONFIRMED pill must render ink in muted slate #94a3b8");
+                STUTTO_ASSERT(muted_count >= 5 && "Unconfirmed inline text must render ink in muted slate #94a3b8");
             }
             pStreamUnconf->Release();
 
-            // Also verify non-empty diagnoses with confidence <= 0.0 renders UNCONFIRMED
+            // Also verify non-empty diagnoses with confidence <= 0.0 renders Unconfirmed
             auto unconf_zero_report = create_dummy_report();
             unconf_zero_report.diagnoses[0].confidence = 0.0;
             auto unconf_zero_bytes = CardRenderer::render_card_to_png_bytes(unconf_zero_report, opts);
@@ -1013,19 +895,19 @@ static void test_ui_ux_regressions() {
                 STUTTO_ASSERT(zero_bmp.GetLastStatus() == Gdiplus::Ok);
 
                 auto is_muted_slate = [](const Gdiplus::Color& px) -> bool {
-                    return (px.GetR() >= 135 && px.GetR() <= 160 &&
-                            px.GetG() >= 150 && px.GetG() <= 175 &&
-                            px.GetB() >= 170 && px.GetB() <= 195);
+                    return (px.GetR() >= 135 && px.GetR() <= 165 &&
+                            px.GetG() >= 150 && px.GetG() <= 180 &&
+                            px.GetB() >= 170 && px.GetB() <= 200);
                 };
                 int muted_zero_count = 0;
-                for (int x = std::lround(banner_unconf.rc_conf.X); x <= std::lround(banner_unconf.rc_conf.GetRight()); ++x) {
-                    for (int y = std::lround(banner_unconf.rc_conf.Y); y <= std::lround(banner_unconf.rc_conf.GetBottom()); ++y) {
+                for (int x = 1040; x <= 1160; ++x) {
+                    for (int y = 64; y <= 88; ++y) {
                         Gdiplus::Color px;
                         zero_bmp.GetPixel(x, y, &px);
                         if (is_muted_slate(px)) ++muted_zero_count;
                     }
                 }
-                STUTTO_ASSERT(muted_zero_count >= 5 && "confidence <= 0.0 must also render UNCONFIRMED pill in muted slate #94a3b8");
+                STUTTO_ASSERT(muted_zero_count >= 5 && "Zero-confidence inline text must render ink in muted slate #94a3b8");
             }
             pStreamZero->Release();
         }
@@ -1098,11 +980,11 @@ static void test_ui_ux_regressions() {
                 Gdiplus::Bitmap audio_bmp(pStreamAudio);
                 STUTTO_ASSERT(audio_bmp.GetLastStatus() == Gdiplus::Ok);
 
-                // Sample culprit region for audiodg.exe (x in [200, 350], y in [60, 95])
+                // Sample culprit region for audiodg.exe (x in [40, 220], y in [64, 88])
                 int min_y = 9999;
                 int max_y = -1;
-                for (int y = 60; y <= 95; ++y) {
-                    for (int x = 200; x <= 350; ++x) {
+                for (int y = 64; y <= 88; ++y) {
+                    for (int x = 40; x <= 220; ++x) {
                         Gdiplus::Color px;
                         audio_bmp.GetPixel(x, y, &px);
                         if (px.GetR() > 120 && px.GetG() > 120 && px.GetB() > 120) {
@@ -1134,15 +1016,15 @@ static void test_ui_ux_regressions() {
                         px.GetR() > px.GetB() + 30);
             };
 
-            // Part A: Normal adjacency (peak in middle -> badge sits +10px to the right)
+            // Part A: Normal adjacency (peak in middle -> badge sits +(4.5 + 8.0)px to the right)
             {
                 Gdiplus::PointF peak = detail::compute_peak_pixel(report, 1200, 675, 1.0f);
-                float callout_x = peak.X + 10.0f;
-                float callout_y = peak.Y - 12.0f;
+                float callout_x = peak.X + 12.5f;
+                float callout_y = peak.Y - 11.0f;
 
                 int amber_right = 0;
-                for (int y = std::lround(callout_y + 4.0f); y <= std::lround(callout_y + 20.0f); ++y) {
-                    for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 70.0f); ++x) {
+                for (int y = std::lround(callout_y + 4.0f); y <= std::lround(callout_y + 18.0f); ++y) {
+                    for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 66.0f); ++x) {
                         Gdiplus::Color px;
                         loaded_bmp.GetPixel(x, y, &px);
                         if (is_amber(px)) ++amber_right;
@@ -1152,8 +1034,8 @@ static void test_ui_ux_regressions() {
 
                 // Region to the left of peak dot must be free of amber callout text
                 int amber_left = 0;
-                for (int y = std::lround(callout_y + 4.0f); y <= std::lround(callout_y + 20.0f); ++y) {
-                    for (int x = std::lround(peak.X - 86.0f); x <= std::lround(peak.X - 10.0f); ++x) {
+                for (int y = std::lround(callout_y + 4.0f); y <= std::lround(callout_y + 18.0f); ++y) {
+                    for (int x = std::lround(peak.X - 84.5f); x <= std::lround(peak.X - 12.5f); ++x) {
                         Gdiplus::Color px;
                         loaded_bmp.GetPixel(x, y, &px);
                         if (is_amber(px)) ++amber_left;
@@ -1186,12 +1068,12 @@ static void test_ui_ux_regressions() {
                     STUTTO_ASSERT(right_bmp.GetLastStatus() == Gdiplus::Ok);
 
                     Gdiplus::PointF peak_r = detail::compute_peak_pixel(right_rep, 1200, 675, 1.0f);
-                    float flipped_x = peak_r.X - 76.0f - 10.0f;
-                    float flipped_y = peak_r.Y - 12.0f;
+                    float flipped_x = peak_r.X - 72.0f - 12.5f;
+                    float flipped_y = peak_r.Y - 11.0f;
 
                     int amber_flipped = 0;
-                    for (int y = std::lround(flipped_y + 4.0f); y <= std::lround(flipped_y + 20.0f); ++y) {
-                        for (int x = std::lround(flipped_x + 6.0f); x <= std::lround(flipped_x + 70.0f); ++x) {
+                    for (int y = std::lround(flipped_y + 4.0f); y <= std::lround(flipped_y + 18.0f); ++y) {
+                        for (int x = std::lround(flipped_x + 6.0f); x <= std::lround(flipped_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             right_bmp.GetPixel(x, y, &px);
                             if (is_amber(px)) ++amber_flipped;
@@ -1201,8 +1083,8 @@ static void test_ui_ux_regressions() {
 
                     // Right of peak dot must have no amber badge text
                     int amber_overflow = 0;
-                    for (int y = std::lround(flipped_y + 4.0f); y <= std::lround(flipped_y + 20.0f); ++y) {
-                        for (int x = std::lround(peak_r.X + 10.0f); x <= std::lround(peak_r.X + 86.0f); ++x) {
+                    for (int y = std::lround(flipped_y + 4.0f); y <= std::lround(flipped_y + 18.0f); ++y) {
+                        for (int x = std::lround(peak_r.X + 12.5f); x <= std::lround(peak_r.X + 84.5f); ++x) {
                             if (x < 1200) {
                                 Gdiplus::Color px;
                                 right_bmp.GetPixel(x, y, &px);
@@ -1239,12 +1121,12 @@ static void test_ui_ux_regressions() {
                     STUTTO_ASSERT(top_bmp.GetLastStatus() == Gdiplus::Ok);
 
                     Gdiplus::PointF peak_t = detail::compute_peak_pixel(top_rep, 1200, 675, 1.0f);
-                    float callout_x = peak_t.X + 10.0f;
+                    float callout_x = peak_t.X + 12.5f;
 
-                    // Above clamped_y (y in [256, 271]), there must be no badge background or text
+                    // Above clamped_y (y in [258, 273]), there must be no badge background or text
                     int badge_ink_above = 0;
-                    for (int y = 256; y < 272; ++y) {
-                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 70.0f); ++x) {
+                    for (int y = 258; y < 274; ++y) {
+                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             top_bmp.GetPixel(x, y, &px);
                             if (is_amber(px) || (px.GetR() == 24 && px.GetG() == 30 && px.GetB() == 43)) {
@@ -1254,10 +1136,10 @@ static void test_ui_ux_regressions() {
                     }
                     STUTTO_ASSERT(badge_ink_above == 0 && "Peak callout badge must not protrude above plot_y + 4px clamp");
 
-                    // Inside clamped badge (y in [272, 296]), amber text must be present
+                    // Inside clamped badge (y in [278, 292]), amber text must be present
                     int amber_clamped = 0;
-                    for (int y = 276; y <= 292; ++y) {
-                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 70.0f); ++x) {
+                    for (int y = 278; y <= 292; ++y) {
+                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             top_bmp.GetPixel(x, y, &px);
                             if (is_amber(px)) ++amber_clamped;
@@ -1294,14 +1176,14 @@ static void test_ui_ux_regressions() {
                     STUTTO_ASSERT(bot_bmp.GetLastStatus() == Gdiplus::Ok);
 
                     Gdiplus::PointF peak_b = detail::compute_peak_pixel(bot_rep, 1200, 675, 1.0f);
-                    float callout_x = peak_b.X + 10.0f;
-                    // plot_y (268) + plot_h (338) - 8px margin = 598px max bottom edge
-                    // Callout height = 24px -> clamped callout_y = 574px
+                    float callout_x = peak_b.X + 12.5f;
+                    // plot_y (270) + plot_h (336) - 8px margin = 598px max bottom edge
+                    // Callout height = 22px -> clamped callout_y = 576px
 
                     // Below 598px (y in [599, 606]), there must be no badge background or text
                     int badge_ink_below = 0;
                     for (int y = 599; y <= 606; ++y) {
-                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 70.0f); ++x) {
+                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             bot_bmp.GetPixel(x, y, &px);
                             if (is_amber(px) || (px.GetR() == 24 && px.GetG() == 30 && px.GetB() == 43)) {
@@ -1311,10 +1193,10 @@ static void test_ui_ux_regressions() {
                     }
                     STUTTO_ASSERT(badge_ink_below == 0 && "Peak callout badge must not protrude below bottom 8px margin clamp");
 
-                    // Inside clamped badge (y in [576, 594]), amber text must be present
+                    // Inside clamped badge (y in [578, 594]), amber text must be present
                     int amber_bot = 0;
-                    for (int y = 576; y <= 594; ++y) {
-                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 70.0f); ++x) {
+                    for (int y = 578; y <= 594; ++y) {
+                        for (int x = std::lround(callout_x + 6.0f); x <= std::lround(callout_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             bot_bmp.GetPixel(x, y, &px);
                             if (is_amber(px)) ++amber_bot;
@@ -1349,12 +1231,12 @@ static void test_ui_ux_regressions() {
                     STUTTO_ASSERT(tr_bmp.GetLastStatus() == Gdiplus::Ok);
 
                     Gdiplus::PointF peak_tr = detail::compute_peak_pixel(tr_rep, 1200, 675, 1.0f);
-                    float flipped_x = peak_tr.X - 76.0f - 10.0f;
+                    float flipped_x = peak_tr.X - 72.0f - 12.5f;
 
-                    // Above clamped_y (y in [256, 271]), there must be no badge background or text
+                    // Above clamped_y (y in [258, 273]), there must be no badge background or text
                     int ink_above = 0;
-                    for (int y = 256; y < 272; ++y) {
-                        for (int x = std::lround(flipped_x + 6.0f); x <= std::lround(flipped_x + 70.0f); ++x) {
+                    for (int y = 258; y < 274; ++y) {
+                        for (int x = std::lround(flipped_x + 6.0f); x <= std::lround(flipped_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             tr_bmp.GetPixel(x, y, &px);
                             if (is_amber(px) || (px.GetR() == 24 && px.GetG() == 30 && px.GetB() == 43)) {
@@ -1364,10 +1246,10 @@ static void test_ui_ux_regressions() {
                     }
                     STUTTO_ASSERT(ink_above == 0 && "Simultaneous top-clamped and flipped badge must not protrude above plot_y + 4px");
 
-                    // Inside clamped and flipped badge (y in [276, 292], x in [flipped_x + 6, flipped_x + 70])
+                    // Inside clamped and flipped badge (y in [278, 292], x in [flipped_x + 6, flipped_x + 66])
                     int amber_tr = 0;
-                    for (int y = 276; y <= 292; ++y) {
-                        for (int x = std::lround(flipped_x + 6.0f); x <= std::lround(flipped_x + 70.0f); ++x) {
+                    for (int y = 278; y <= 292; ++y) {
+                        for (int x = std::lround(flipped_x + 6.0f); x <= std::lround(flipped_x + 66.0f); ++x) {
                             Gdiplus::Color px;
                             tr_bmp.GetPixel(x, y, &px);
                             if (is_amber(px)) ++amber_tr;
@@ -1488,6 +1370,117 @@ static void test_judder_card_y_axis_scaling() {
     std::cout << "  -> Judder CardRenderer Y-axis scaling PASSED.\n";
 }
 
+static void test_tier0_adaptive_bars_and_edge_cases() {
+    std::cout << "[TEST] Verifying Tier 0 adaptive bars (<=60), high-FPS Y-axis, anchor_lost, and edge trigger clamping...\n";
+    // 1. 34-frame high-FPS report (4.0 ms spike at right edge)
+    {
+        auto rep = create_dummy_report();
+        rep.target_process = "Overwatch.exe";
+        rep.trigger.duration_ms = 4.0;
+        rep.trigger.baseline_avg_ms = 1.6;
+        rep.trigger.baseline_fps = 619.2;
+        rep.trigger.spike_ratio = 2.5;
+        rep.present_threshold_ms = 16.67;
+        rep.frame_timeline.clear();
+        for (int i = 0; i < 34; ++i) {
+            FrameTimelinePoint pt{};
+            pt.frame_index = static_cast<uint32_t>(i);
+            pt.relative_index = i - 33;
+            pt.offset_from_trigger_ms = (i - 33) * 1.6;
+            pt.duration_ms = (i == 33) ? 4.0 : 1.6;
+            pt.is_trigger_frame = (i == 33);
+            rep.frame_timeline.push_back(pt);
+        }
+
+        const Gdiplus::PointF peak = detail::compute_peak_pixel(rep, 1200, 675, 1.0f);
+        // 4.0 ms on 0..6.0 ms auto-scaled Y-axis => ~67% height from bottom (y ~ 270 + 336 * 0.333 = 382)
+        STUTTO_ASSERT(peak.Y < 420.0f && "High-FPS 4.0 ms spike must auto-scale Y-axis instead of being squashed near 606px");
+
+        auto bytes = CardRenderer::render_card_to_png_bytes(rep);
+        STUTTO_ASSERT(!bytes.empty());
+    }
+
+    // 2. anchor_lost (strictly post-trigger frames, relative_index >= 1)
+    {
+        auto rep = create_dummy_report();
+        for (size_t i = 0; i < rep.frame_timeline.size(); ++i) {
+            rep.frame_timeline[i].relative_index = static_cast<int32_t>(i) + 1;
+            rep.frame_timeline[i].is_trigger_frame = false;
+            rep.frame_timeline[i].offset_from_trigger_ms = static_cast<double>(i + 1) * 1.6;
+        }
+        auto bytes = CardRenderer::render_card_to_png_bytes(rep);
+        STUTTO_ASSERT(!bytes.empty());
+    }
+
+    // 3. Judder with empty timeline (must not fabricate ~0.5 FPS)
+    {
+        auto rep = create_dummy_report();
+        rep.trigger.source = TriggerSource::FRAME_PACING_JUDDER;
+        rep.trigger.reason = TriggerReason::CADENCE_JUDDER;
+        rep.trigger.duration_ms = 2000.0;
+        rep.frame_timeline.clear();
+        auto bytes = CardRenderer::render_card_to_png_bytes(rep);
+        STUTTO_ASSERT(!bytes.empty());
+    }
+
+    // 4. Single-point timeline & non-finite duration guard
+    {
+        auto rep = create_dummy_report();
+        rep.frame_timeline.resize(1);
+        rep.frame_timeline[0].duration_ms = std::numeric_limits<double>::quiet_NaN();
+        auto bytes = CardRenderer::render_card_to_png_bytes(rep);
+        STUTTO_ASSERT(!bytes.empty());
+    }
+    std::cout << "  -> Tier 0 adaptive bars and edge cases PASSED.\n";
+}
+
+static void test_truthful_anchor_on_found_prec() {
+    std::cout << "[TEST] Verifying CardRenderer does not fabricate trigger anchor on found_prec (relative_index==0, is_trigger_frame==false)...\n";
+    auto rep = create_dummy_report();
+    rep.present_threshold_ms = 16.67;
+    rep.frame_timeline.clear();
+    for (int i = 0; i < 11; ++i) {
+        FrameTimelinePoint pt{};
+        pt.frame_index = static_cast<uint32_t>(i);
+        pt.relative_index = i - 2; // index 2 has relative_index == 0 (closest preceding)
+        pt.offset_from_trigger_ms = -50.0 + static_cast<double>(i) * 4.5;
+        pt.duration_ms = (i == 7) ? 42.0 : 12.0; // true peak is index 7, not index 2
+        pt.is_trigger_frame = false;             // AGENTS.md §3: found_prec has no trigger anchor
+        rep.frame_timeline.push_back(pt);
+    }
+
+    const Gdiplus::PointF peak = detail::compute_peak_pixel(rep, 1200, 675, 1.0f);
+    // plot_x = 16 + 44 = 60, plot_w = 1168 - 54 = 1114; index 7/10 => ~60 + 0.7 * 1114 = ~839.8
+    // index 2/10 would be ~60 + 0.2 * 1114 = ~282.8
+    STUTTO_ASSERT(peak.X > 700.0f && "Peak must track true max sample (index 7), not fabricated relative_index==0 anchor");
+
+    auto bytes = CardRenderer::render_card_to_png_bytes(rep);
+    STUTTO_ASSERT(!bytes.empty());
+    std::cout << "  -> Truthful anchor on found_prec PASSED.\n";
+}
+
+static void test_card_renderer_redacts_non_sys_summary() {
+    std::cout << "[TEST] Verifying CardRenderer non-.sys summary redaction...\n";
+    auto rep = create_dummy_report();
+    rep.redacted = false;
+    rep.attribution_redacted = false;
+    rep.attribution_process = "hal.dll (System)";
+    rep.diagnoses[0].summary = "Driver hal.dll stalled on Core 2";
+    EvidenceItem ev{};
+    ev.driver_module = "hal.dll";
+    rep.diagnoses[0].evidence.push_back(ev);
+
+    const std::string scrubbed = redact_diagnosis_summary(rep, rep.diagnoses[0], collect_report_ids(rep));
+    STUTTO_ASSERT(scrubbed.find("hal.dll") == std::string::npos);
+    STUTTO_ASSERT(scrubbed.find("module_REDACTED") != std::string::npos);
+
+    CardRenderOptions opts{};
+    opts.redact = true;
+    auto bytes = CardRenderer::render_card_to_png_bytes(rep, opts);
+    STUTTO_ASSERT(!bytes.empty());
+    std::cout << "  -> CardRenderer non-.sys summary redaction PASSED.\n";
+}
+
 int main() {
     _wsetlocale(LC_ALL, L"C");  // Pin C locale to match std::wstringstream behavior
     try {
@@ -1504,6 +1497,9 @@ int main() {
         test_file_export_and_errors();
         test_ui_ux_regressions();
         test_judder_card_y_axis_scaling();
+        test_tier0_adaptive_bars_and_edge_cases();
+        test_truthful_anchor_on_found_prec();
+        test_card_renderer_redacts_non_sys_summary();
 
         CardRenderer::shutdown();
 

@@ -231,6 +231,9 @@ static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM 
             return res;
         }
 
+        case WM_NCHITTEST:
+            return HTCLIENT;
+
         case WM_SETCURSOR: {
             SetCursor(LoadCursor(NULL, IDC_ARROW));
             return TRUE;

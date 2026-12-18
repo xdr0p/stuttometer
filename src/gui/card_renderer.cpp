@@ -54,31 +54,14 @@ static int GetEncoderClsid(const WCHAR* format, CLSID* pClsid) {
     return -1;
 }
 
-struct CachedFontMetrics {
-    float em_height{2048.0f};
-    float ascent_ratio{0.0f};
-    float line_spacing_ratio{0.0f};
-    bool  valid{false};
-};
-CachedFontMetrics g_sans_metrics{};
-
-void refresh_font_metrics(const Gdiplus::FontFamily* pSans) noexcept {
-    if (!pSans) pSans = Gdiplus::FontFamily::GenericSansSerif();
-    const UINT em = pSans->GetEmHeight(Gdiplus::FontStyleBold);
-    if (em > 0) {
-        g_sans_metrics.em_height = static_cast<float>(em);
-        g_sans_metrics.ascent_ratio = static_cast<float>(pSans->GetCellAscent(Gdiplus::FontStyleBold))
-                                    / g_sans_metrics.em_height;
-        g_sans_metrics.line_spacing_ratio = static_cast<float>(pSans->GetLineSpacing(Gdiplus::FontStyleBold))
-                                          / g_sans_metrics.em_height;
-        g_sans_metrics.valid = true;
-    }
-}
-
 [[nodiscard]] inline std::pair<int,int>
 compute_dib_dimensions(const CardRenderOptions& opts) noexcept {
-    return { static_cast<int>(std::lround(opts.base_width  * opts.dpi_scale)),
-             static_cast<int>(std::lround(opts.base_height * opts.dpi_scale)) };
+    int w = static_cast<int>(std::lround(opts.base_width  * opts.dpi_scale));
+    int h = static_cast<int>(std::lround(opts.base_height * opts.dpi_scale));
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
+        return { 0, 0 };
+    }
+    return { w, h };
 }
 
 namespace detail {
@@ -93,60 +76,12 @@ std::wstring format_offset(double ms) {
     return ss.str();
 }
 
-BannerRects compute_banner_rects(
-    int width, float side_margin, float banner_row1_top_y, float s,
-    Gdiplus::Graphics& g, const Gdiplus::FontFamily* pSans, const Gdiplus::Font& font_tag,
-    const std::wstring& conf_str
-) {
-    if (!pSans) {
-        pSans = Gdiplus::FontFamily::GenericSansSerif();
-    }
-
-    float ascent_ratio, line_spacing_ratio;
-    if (g_sans_metrics.valid) {
-        ascent_ratio       = g_sans_metrics.ascent_ratio;
-        line_spacing_ratio = g_sans_metrics.line_spacing_ratio;
-    } else {
-        float em_h = static_cast<float>(pSans->GetEmHeight(Gdiplus::FontStyleBold));
-        if (em_h <= 0.0f) em_h = 2048.0f;
-        ascent_ratio       = static_cast<float>(pSans->GetCellAscent(Gdiplus::FontStyleBold))  / em_h;
-        line_spacing_ratio = static_cast<float>(pSans->GetLineSpacing(Gdiplus::FontStyleBold)) / em_h;
-    }
-    const float ascent_10       = ascent_ratio       * 10.0f * s;
-    const float line_spacing_10 = line_spacing_ratio * 10.0f * s;
-    const float ascent_18       = ascent_ratio       * 18.0f * s;
-
-    Gdiplus::RectF rc_pill(side_margin + 16.0f * s, banner_row1_top_y, 160.0f * s, 24.0f * s);
-    Gdiplus::RectF rc_pill_text(rc_pill.X + 22.0f * s, rc_pill.Y, rc_pill.Width - 26.0f * s, rc_pill.Height);
-
-    Gdiplus::StringFormat fmt_center;
-    fmt_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-    fmt_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    fmt_center.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-    Gdiplus::RectF text_bounds;
-    g.MeasureString(conf_str.c_str(), -1, &font_tag, Gdiplus::PointF(0.0f, 0.0f), &fmt_center, &text_bounds);
-
-    const float pill_w = std::max(104.0f * s, text_bounds.Width + 20.0f * s);
-    const float pill_x = static_cast<float>(width) - side_margin - 16.0f * s - pill_w;
-    Gdiplus::RectF rc_conf(pill_x, banner_row1_top_y, pill_w, 24.0f * s);
-
-    const float pill_baseline_y = rc_pill.Y + (rc_pill.Height - line_spacing_10) * 0.5f + ascent_10;
-    const float culprit_y = pill_baseline_y - ascent_18;
-    const float culprit_x = rc_pill.GetRight() + 14.0f * s;
-    const float culprit_max_w = (rc_conf.X - 16.0f * s) - culprit_x;
-
-    Gdiplus::RectF rc_culprit(culprit_x, culprit_y, culprit_max_w, 24.0f * s);
-
-    return BannerRects{
-        rc_pill,
-        rc_pill_text,
-        rc_culprit,
-        rc_conf
-    };
+[[nodiscard]] inline double sanitize_ms(double v) noexcept {
+    return (std::isfinite(v) && v >= 0.0) ? v : 0.0;
 }
 
 struct AnchorAndPeak {
+    bool   has_trigger_anchor{false};
     size_t trig_idx{0};
     size_t peak_idx{0};
     double peak_dur{0.0};
@@ -154,60 +89,124 @@ struct AnchorAndPeak {
 
 static AnchorAndPeak find_anchor_and_peak(const DiagnosticReport& report) noexcept {
     const size_t pt_count = report.frame_timeline.size();
-    size_t trig_idx = pt_count / 2;
-    bool found_trig = false;
+    size_t trig_idx = 0;
+    bool has_trigger_anchor = false;
     for (size_t i = 0; i < pt_count; ++i) {
-        if (report.frame_timeline[i].relative_index == 0) {
+        if (report.frame_timeline[i].is_trigger_frame) {
             trig_idx = i;
-            found_trig = true;
+            has_trigger_anchor = true;
             break;
-        }
-    }
-    if (!found_trig) {
-        for (size_t i = 0; i < pt_count; ++i) {
-            if (report.frame_timeline[i].is_trigger_frame) {
-                trig_idx = i;
-                break;
-            }
         }
     }
 
     size_t peak_idx = 0;
     double peak_dur = -1.0;
     for (size_t i = 0; i < pt_count; ++i) {
-        if (report.frame_timeline[i].duration_ms > peak_dur) {
-            peak_dur = report.frame_timeline[i].duration_ms;
+        const double d = sanitize_ms(report.frame_timeline[i].duration_ms);
+        if (d > peak_dur) {
+            peak_dur = d;
             peak_idx = i;
         }
     }
+    if (peak_dur < 0.0) peak_dur = 0.0;
 
     // Prefer the anchor if it's the actual spike; else use the highest sample
-    if (trig_idx < pt_count && report.frame_timeline[trig_idx].duration_ms >= peak_dur) {
-        peak_idx = trig_idx;
-        peak_dur = report.frame_timeline[trig_idx].duration_ms;
+    if (has_trigger_anchor && trig_idx < pt_count) {
+        const double trig_d = sanitize_ms(report.frame_timeline[trig_idx].duration_ms);
+        if (trig_d >= peak_dur) {
+            peak_idx = trig_idx;
+            peak_dur = trig_d;
+        }
     }
 
-    return { trig_idx, peak_idx, peak_dur };
+    return { has_trigger_anchor, trig_idx, peak_idx, peak_dur };
 }
 
-static double compute_timeline_max_ms(const DiagnosticReport& report) noexcept {
-    double max_ms = 50.0;
-    if (report.present_threshold_ms * 1.5 > max_ms) {
-        max_ms = report.present_threshold_ms * 1.5;
-    }
+struct TimelineScale {
+    double max_ms{6.0};
+    double step_ms{2.0};
+};
+
+static TimelineScale compute_timeline_scale(const DiagnosticReport& report) noexcept {
     const bool is_judder =
         (report.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
          report.trigger.reason == TriggerReason::CADENCE_JUDDER);
-    if (!is_judder && report.trigger.duration_ms * 1.2 > max_ms) {
-        max_ms = report.trigger.duration_ms * 1.2;
+
+    double peak_dur = 0.0;
+    if (!is_judder) {
+        peak_dur = sanitize_ms(report.trigger.duration_ms);
     }
     for (const auto& pt : report.frame_timeline) {
-        if (pt.duration_ms * 1.15 > max_ms) {
-            max_ms = pt.duration_ms * 1.15;
+        const double d = sanitize_ms(pt.duration_ms);
+        if (d > peak_dur) peak_dur = d;
+    }
+
+    double raw_max = std::max(5.0, peak_dur * 1.30);
+    if (std::isfinite(report.present_threshold_ms) && report.present_threshold_ms > 0.0) {
+        if (peak_dur >= report.present_threshold_ms * 0.75) {
+            raw_max = std::max(raw_max, report.present_threshold_ms * 1.15);
         }
     }
-    if (max_ms > 5000.0) max_ms = 5000.0;
-    return max_ms;
+    raw_max = std::min(raw_max, 5000.0);
+
+    static constexpr double kSteps[] = {
+        1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0
+    };
+    double chosen_step = 1000.0;
+    for (double step : kSteps) {
+        if (std::ceil(raw_max / step) <= 5.0) {
+            chosen_step = step;
+            break;
+        }
+    }
+    double max_ms = std::min(5000.0, std::ceil(raw_max / chosen_step) * chosen_step);
+    if (max_ms < chosen_step) max_ms = chosen_step;
+    return { max_ms, chosen_step };
+}
+
+struct PlotGeom {
+    float side_margin;
+    float content_w;
+    float graph_y;
+    float graph_h;
+    float plot_x;
+    float plot_y;
+    float plot_w;
+    float plot_h;
+    float data_x_min;
+    float data_x_max;
+    float data_w;
+};
+
+[[nodiscard]] inline PlotGeom compute_plot_geom(int width, float s) noexcept {
+    const float side_margin = 24.0f * s;
+    const float content_w   = static_cast<float>(width) - (side_margin * 2.0f);
+    const float graph_y     = 232.0f * s;
+    const float graph_h     = 398.0f * s;
+    const float plot_x      = side_margin + 60.0f * s;
+    const float plot_y      = graph_y + 38.0f * s;
+    const float plot_w      = content_w - 76.0f * s;
+    const float plot_h      = graph_h - 62.0f * s;
+    const float pad_x       = 10.0f * s;
+    const float data_x_min  = plot_x + pad_x;
+    const float data_x_max  = plot_x + plot_w - pad_x;
+    const float data_w      = std::max(1.0f, data_x_max - data_x_min);
+    return {
+        side_margin, content_w, graph_y, graph_h,
+        plot_x, plot_y, plot_w, plot_h,
+        data_x_min, data_x_max, data_w
+    };
+}
+
+[[nodiscard]] inline float timeline_x_at(const PlotGeom& pg, size_t idx, size_t pt_count) noexcept {
+    if (pt_count <= 1) {
+        return pg.data_x_min + pg.data_w * 0.5f;
+    }
+    if (pt_count <= 60) {
+        const float slot_w = pg.data_w / static_cast<float>(pt_count);
+        return pg.data_x_min + (static_cast<float>(idx) + 0.5f) * slot_w;
+    }
+    return pg.data_x_min + (static_cast<float>(idx) / static_cast<float>(pt_count - 1)) * pg.data_w;
 }
 
 Gdiplus::PointF compute_peak_pixel(
@@ -217,28 +216,15 @@ Gdiplus::PointF compute_peak_pixel(
         return Gdiplus::PointF(0.0f, 0.0f);
     }
 
-    const float side_margin = 24.0f * s;
-    const float content_w   = static_cast<float>(width) - (side_margin * 2.0f);
-    const float graph_y     = 232.0f * s;
-    const float graph_h     = 398.0f * s;
-    const float plot_x      = side_margin + 60.0f * s;
-    const float plot_y      = graph_y + 36.0f * s;
-    const float plot_w      = content_w - 76.0f * s;
-    const float plot_h      = graph_h - 60.0f * s;
-
-    const double max_ms = compute_timeline_max_ms(report);
+    const PlotGeom pg = compute_plot_geom(width, s);
+    const TimelineScale scale = compute_timeline_scale(report);
 
     const size_t pt_count = report.frame_timeline.size();
     const AnchorAndPeak ap = find_anchor_and_peak(report);
 
-    auto x_at = [&](size_t i) -> float {
-        if (pt_count <= 1) return plot_x + plot_w / 2.0f;
-        return plot_x + (static_cast<float>(i) / static_cast<float>(pt_count - 1)) * plot_w;
-    };
-
-    float px = x_at(ap.peak_idx);
-    double d_clamp = std::clamp(report.frame_timeline[ap.peak_idx].duration_ms, 0.0, max_ms);
-    float py = plot_y + plot_h - static_cast<float>((d_clamp / max_ms) * plot_h);
+    const float px = timeline_x_at(pg, ap.peak_idx, pt_count);
+    const double d_clamp = std::clamp(sanitize_ms(report.frame_timeline[ap.peak_idx].duration_ms), 0.0, scale.max_ms);
+    const float py = pg.plot_y + pg.plot_h - static_cast<float>((d_clamp / scale.max_ms) * pg.plot_h);
     return Gdiplus::PointF(px, py);
 }
 
@@ -296,6 +282,27 @@ static std::wstring format_trigger_source_label(TriggerSource s) {
 // -----------------------------------------------------------------------------
 // Main rendering
 // -----------------------------------------------------------------------------
+static const wchar_t* attribution_title_label(AttributionTag tag) noexcept {
+    switch (tag) {
+        case AttributionTag::GAME_ENGINE:         return L"Game Engine";
+        case AttributionTag::DWM_COMPOSITION:     return L"DWM Composition";
+        case AttributionTag::EXTERNAL_CONTENTION: return L"External Contention";
+        case AttributionTag::UNKNOWN:
+        default:                                  return L"Unknown";
+    }
+}
+
+static std::wstring format_span_label(double ms) {
+    wchar_t buf[32]{};
+    const double abs_ms = std::abs(ms);
+    if (abs_ms >= 1000.0) {
+        wfmt(buf, L"%.1f s", abs_ms / 1000.0);
+    } else {
+        wfmt(buf, L"%.0f ms", abs_ms);
+    }
+    return buf;
+}
+
 static void draw_card(
     Gdiplus::Graphics& g,
     int width,
@@ -311,31 +318,28 @@ static void draw_card(
     g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-    // --- Palette (aligned with Stuttometer Fluent Zinc dark theme) ---
-    Color color_bg = to_gdiplus_color(COLOR_CANVAS_CARD);
-    Color color_card = to_gdiplus_color(COLOR_CARD_BG);
-    Color color_card_border = to_gdiplus_color(COLOR_CARD_BORDER);
-    Color color_inset_border = to_gdiplus_color(COLOR_INSET_BORDER);
-    Color color_text_bright = to_gdiplus_color(COLOR_TEXT_BRIGHT);
-    Color color_text_label = to_gdiplus_color(COLOR_TEXT_LABEL);
-    Color color_text_muted = to_gdiplus_color(COLOR_TEXT_MUTED);
+    // --- Palette (aligned with Stuttometer 0.14.x Fluent Zinc dark theme) ---
+    Color color_bg             = to_gdiplus_color(COLOR_BG);
+    Color color_header_bg      = to_gdiplus_color(COLOR_HEADER_BG);
+    Color color_header_border  = to_gdiplus_color(COLOR_HEADER_BORDER);
+    Color color_card           = to_gdiplus_color(COLOR_CARD_BG);
+    Color color_card_border    = to_gdiplus_color(COLOR_CARD_BORDER);
+    Color color_card_divider   = to_gdiplus_color(COLOR_CARD_DIVIDER);
+    Color color_input_bg       = to_gdiplus_color(COLOR_INPUT_BG);
+    Color color_inset_border   = to_gdiplus_color(COLOR_INSET_BORDER);
+    Color color_text_bright    = to_gdiplus_color(COLOR_TEXT_BRIGHT);
+    Color color_text_label     = to_gdiplus_color(COLOR_TEXT_LABEL);
+    Color color_text_muted     = to_gdiplus_color(COLOR_TEXT_MUTED);
+    Color color_text_dim       = to_gdiplus_color(COLOR_TEXT_DIM);
     Color color_accent_emerald = to_gdiplus_color(COLOR_ACCENT_EMERALD);
-    Color color_accent_amb = to_gdiplus_color(COLOR_SEV_WARNING);
+    Color color_accent_amb     = to_gdiplus_color(COLOR_SEV_WARNING);
 
-    // Attribution accent (unified 35% desaturated palette)
     Color color_attr = to_gdiplus_color(get_attribution_color(report.attribution));
-    std::wstring attr_label = attribution_display_label(report.attribution);
+    std::wstring attr_label = attribution_title_label(report.attribution);
 
     // ---- 1. Canvas Background ----
     SolidBrush bg_brush(color_bg);
     g.FillRectangle(&bg_brush, 0, 0, width, height);
-
-    // ---- 2. Outer 1px inset border (TEST-CRITICAL: pixel (1,0) must be closer to this than the bg) ----
-    // Draw at exactly the outer perimeter so pixel (0..1, 0) carries border color.
-    {
-        Pen border_pen(color_inset_border, 1.0f);
-        g.DrawRectangle(&border_pen, 0, 0, width - 1, height - 1);
-    }
 
     // --- Fonts ---
     FontFamily sans_family(L"Segoe UI");
@@ -344,14 +348,13 @@ static void draw_card(
     FontFamily mono_family(L"Consolas");
     const FontFamily* pMono = mono_family.IsAvailable() ? &mono_family : pSans;
 
-    Font font_title(pSans, 16.0f * s, FontStyleBold, UnitPixel);
-    Font font_tag(pSans, 10.0f * s, FontStyleBold, UnitPixel);
+    Font font_tag(pSans, 10.5f * s, FontStyleBold, UnitPixel);
     Font font_callout(pSans, 18.0f * s, FontStyleBold, UnitPixel);
-    Font font_regular(pSans, 11.0f * s, FontStyleRegular, UnitPixel);
-    Font font_bold(pSans, 11.0f * s, FontStyleBold, UnitPixel);
-    Font font_small(pSans, 9.5f * s, FontStyleRegular, UnitPixel);
-    Font font_small_bold(pSans, 9.5f * s, FontStyleBold, UnitPixel);
-    Font font_mono(pMono, 9.5f * s, FontStyleRegular, UnitPixel);
+    Font font_regular(pSans, 11.5f * s, FontStyleRegular, UnitPixel);
+    Font font_bold(pSans, 11.5f * s, FontStyleBold, UnitPixel);
+    Font font_small(pSans, 10.0f * s, FontStyleRegular, UnitPixel);
+    Font font_small_bold(pSans, 10.5f * s, FontStyleBold, UnitPixel);
+    Font font_mono(pMono, 10.0f * s, FontStyleRegular, UnitPixel);
 
     StringFormat fmt_left;
     fmt_left.SetAlignment(StringAlignmentNear);
@@ -370,102 +373,134 @@ static void draw_card(
     fmt_center.SetLineAlignment(StringAlignmentCenter);
     fmt_center.SetFormatFlags(StringFormatFlagsNoWrap);
 
+    StringFormat fmt_typo(StringFormat::GenericTypographic());
+    fmt_typo.SetLineAlignment(StringAlignmentCenter);
+    fmt_typo.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsMeasureTrailingSpaces);
+
     SolidBrush br_bright(color_text_bright);
     SolidBrush br_label(color_text_label);
     SolidBrush br_muted(color_text_muted);
+    SolidBrush br_dim(color_text_dim);
     SolidBrush br_card(color_card);
     Pen pen_card(color_card_border, 1.0f);
 
-    // =========================================================================
-    // 1. HEADER (y: 16..64)
-    // =========================================================================
-    const float top_margin  = 16.0f * s;
     const float side_margin = 24.0f * s;
-    const float content_w   = width - (side_margin * 2.0f);
-
-    // Version badge pill (rounded)
-    {
-        std::string ver = report.tool_version.empty() ? std::string(stuttometer::TOOL_VERSION) : report.tool_version;
-        std::wstring ver_badge = L"STUTTOMETER v" + utf8_to_wide(ver);
-        RectF rc_ver(side_margin, top_margin, 130.0f * s, 22.0f * s);
-
-        SolidBrush br_ver_bg(to_gdiplus_color(COLOR_BADGE_BG));
-        Pen pen_ver(to_gdiplus_color(COLOR_BADGE_BORDER), 1.0f);
-        fill_rounded_rect(g, rc_ver, 6.0f * s, &br_ver_bg, &pen_ver);
-
-        SolidBrush br_ver_txt(color_text_bright);
-        g.DrawString(ver_badge.c_str(), -1, &font_tag, rc_ver, &fmt_center, &br_ver_txt);
-    }
-
+    const float content_w   = static_cast<float>(width) - (side_margin * 2.0f);
     const bool effective_redact = options.redact || report.redacted;
 
-    // Target process name (subtractive header: "Target: <process>")
+    // =========================================================================
+    // 1. FULL-BLEED HEADER BAND (y: 0..44)
+    // =========================================================================
     {
-        std::string proc_name = effective_redact ? "Process_REDACTED" : report.target_process;
-        if (proc_name.empty()) proc_name = "System Telemetry Event";
-        std::wstring proc_w = L"Target: " + utf8_to_wide(proc_name);
-        RectF rc_proc(side_margin + 138.0f * s, top_margin, 600.0f * s, 22.0f * s);
-        g.DrawString(proc_w.c_str(), -1, &font_tag, rc_proc, &fmt_left, &br_label);
-    }
+        const float hdr_h = 44.0f * s;
+        SolidBrush br_hdr(color_header_bg);
+        g.FillRectangle(&br_hdr, 0.0f, 0.0f, static_cast<float>(width), hdr_h);
+        Pen pen_hdr(color_header_border, 1.0f);
+        g.DrawLine(&pen_hdr, 0.0f, hdr_h, static_cast<float>(width), hdr_h);
 
-    // Timestamp (right aligned)
-    {
+        // Right-aligned UTC timestamp
         std::wstring time_w = utf8_to_wide(report.timestamp_utc.empty() ? "N/A" : report.timestamp_utc);
-        RectF rc_time(width - side_margin - 300.0f * s, top_margin, 300.0f * s, 22.0f * s);
+        RectF time_meas;
+        g.MeasureString(time_w.c_str(), -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &time_meas);
+        const float time_w_px = std::min(320.0f * s, std::max(140.0f * s, time_meas.Width + 12.0f * s));
+        RectF rc_time(static_cast<float>(width) - side_margin - time_w_px, 0.0f, time_w_px, hdr_h);
         g.DrawString(time_w.c_str(), -1, &font_mono, rc_time, &fmt_right, &br_muted);
+
+        // Left: STUTTOMETER v<ver> · <target_process>
+        std::string ver = report.tool_version.empty() ? std::string(stuttometer::TOOL_VERSION) : report.tool_version;
+        std::wstring brand_w = L"STUTTOMETER";
+        std::wstring ver_w   = L"v" + utf8_to_wide(ver);
+
+        RectF brand_meas;
+        g.MeasureString(brand_w.c_str(), -1, &font_tag, PointF(0.0f, 0.0f), &fmt_typo, &brand_meas);
+        RectF rc_brand(side_margin, 0.0f, brand_meas.Width + 4.0f * s, hdr_h);
+        g.DrawString(brand_w.c_str(), -1, &font_tag, rc_brand, &fmt_typo, &br_bright);
+
+        RectF ver_meas;
+        g.MeasureString(ver_w.c_str(), -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &ver_meas);
+        const float ver_x = side_margin + brand_meas.Width + 8.0f * s;
+        RectF rc_ver(ver_x, 0.0f, ver_meas.Width + 4.0f * s, hdr_h);
+        g.DrawString(ver_w.c_str(), -1, &font_mono, rc_ver, &fmt_typo, &br_dim);
+
+        std::string proc_name = effective_redact ? "Process_REDACTED" : report.target_process;
+        if (!proc_name.empty() && report.target_process != report.attribution_process) {
+            std::wstring proc_w = L"\u00B7  " + utf8_to_wide(proc_name);
+            const float proc_x = ver_x + ver_meas.Width + 10.0f * s;
+            const float proc_max_w = (rc_time.X - 16.0f * s) - proc_x;
+            if (proc_max_w > 24.0f * s) {
+                RectF rc_proc(proc_x, 0.0f, proc_max_w, hdr_h);
+                g.DrawString(proc_w.c_str(), -1, &font_regular, rc_proc, &fmt_left, &br_label);
+            }
+        }
+    }
+
+    // ---- Outer 1px inset border (drawn AFTER header band so pixel (1,0) carries COLOR_INSET_BORDER) ----
+    {
+        Pen border_pen(color_inset_border, 1.0f);
+        g.DrawRectangle(&border_pen, 0, 0, width - 1, height - 1);
     }
 
     // =========================================================================
-    // 2. BLAME BANNER (y: 48..140)
+    // 2. BLAME BANNER (y: 54..140, h: 86)
     // =========================================================================
-    const float banner_y = 48.0f * s;
-    const float banner_h = 92.0f * s;
-    const float card_radius = 8.0f * s;
+    const float banner_y    = 54.0f * s;
+    const float banner_h    = 86.0f * s;
+    const float card_radius = 4.0f * s;
 
     RectF rc_banner(side_margin, banner_y, content_w, banner_h);
     fill_rounded_rect(g, rc_banner, card_radius, &br_card, &pen_card);
 
-    // Issue 10: Dynamic Banner Row Layout
     uint64_t total_loss = report.dropped_events + report.producer_dropped_events + report.etw_events_lost;
-    const float row1_top_y = (total_loss > 0) ? (banner_y + 12.0f * s) : (banner_y + 16.0f * s);
-    const float row2_top_y = (total_loss > 0) ? (banner_y + 44.0f * s) : (banner_y + 54.0f * s);
-    const float row3_top_y = banner_y + 68.0f * s;
+    const float row1_top_y = (total_loss > 0) ? (banner_y + 8.0f * s)  : (banner_y + 10.0f * s);
+    const float row2_top_y = (total_loss > 0) ? (banner_y + 35.0f * s) : (banner_y + 40.0f * s);
+    const float row3_top_y = banner_y + 62.0f * s;
 
-    bool is_unconfirmed = report.diagnoses.empty() || report.diagnoses[0].confidence <= 0.0;
+    const bool is_unconfirmed = report.diagnoses.empty() || report.diagnoses[0].confidence <= 0.0;
     std::wstring conf_str;
     if (is_unconfirmed) {
-        conf_str = L"UNCONFIRMED";
+        conf_str = L"Unconfirmed";
     } else {
         double top_confidence = report.diagnoses[0].confidence;
         wchar_t conf_buf[32]{};
-        if (wfmt(conf_buf, L"%lld%% CONFIDENCE", static_cast<long long>(std::lround(top_confidence * 100.0))) <= 0) {
-            conf_str = L"0% CONFIDENCE";
+        if (wfmt(conf_buf, L"%lld%% Confidence", static_cast<long long>(std::lround(top_confidence * 100.0))) <= 0) {
+            conf_str = L"0% Confidence";
         } else {
             conf_str = conf_buf;
         }
     }
 
-    auto banner_rects = detail::compute_banner_rects(
-        width, side_margin, row1_top_y, s,
-        g, pSans, font_tag, conf_str
-    );
-
-    // Attribution status-dot pill
+    // Row 1 Right: 6px colored dot + WCAG-safe neutral inline "<Category> · <Confidence>"
+    float right_block_x = rc_banner.GetRight() - 16.0f * s;
     {
-        SolidBrush br_pill_bg(to_gdiplus_color(COLOR_BADGE_BG));
-        Pen pen_pill(to_gdiplus_color(COLOR_BADGE_BORDER), 1.0f);
-        fill_rounded_rect(g, banner_rects.rc_pill, 6.0f * s, &br_pill_bg, &pen_pill);
+        const std::wstring sep_str = L"  \u00B7  ";
+        RectF attr_meas, sep_meas, conf_meas;
+        g.MeasureString(attr_label.c_str(), -1, &font_bold, PointF(0.0f, 0.0f), &fmt_typo, &attr_meas);
+        g.MeasureString(sep_str.c_str(),    -1, &font_regular, PointF(0.0f, 0.0f), &fmt_typo, &sep_meas);
+        g.MeasureString(conf_str.c_str(),   -1, &font_bold, PointF(0.0f, 0.0f), &fmt_typo, &conf_meas);
 
-        // Status dot (6px circle filled with desaturated category color)
-        RectF rc_dot(banner_rects.rc_pill.X + 10.0f * s, banner_rects.rc_pill.Y + (banner_rects.rc_pill.Height - 6.0f * s) / 2.0f, 6.0f * s, 6.0f * s);
+        const float dot_d = 6.0f * s;
+        const float dot_gap = 7.0f * s;
+        const float total_right_w = dot_d + dot_gap + attr_meas.Width + sep_meas.Width + conf_meas.Width;
+        right_block_x = rc_banner.GetRight() - 16.0f * s - total_right_w;
+
+        const float dot_y = row1_top_y + (24.0f * s - dot_d) * 0.5f;
         SolidBrush br_dot(color_attr);
-        g.FillEllipse(&br_dot, rc_dot);
+        g.FillEllipse(&br_dot, right_block_x, dot_y, dot_d, dot_d);
 
-        // Status text (bright white, right of dot)
-        g.DrawString(attr_label.c_str(), -1, &font_tag, banner_rects.rc_pill_text, &fmt_left, &br_bright);
+        float cur_x = right_block_x + dot_d + dot_gap;
+        RectF rc_attr(cur_x, row1_top_y, attr_meas.Width + 2.0f * s, 24.0f * s);
+        g.DrawString(attr_label.c_str(), -1, &font_bold, rc_attr, &fmt_typo, &br_bright);
+        cur_x += attr_meas.Width;
+
+        RectF rc_sep(cur_x, row1_top_y, sep_meas.Width + 2.0f * s, 24.0f * s);
+        g.DrawString(sep_str.c_str(), -1, &font_regular, rc_sep, &fmt_typo, &br_dim);
+        cur_x += sep_meas.Width;
+
+        RectF rc_conf_txt(cur_x, row1_top_y, conf_meas.Width + 2.0f * s, 24.0f * s);
+        g.DrawString(conf_str.c_str(), -1, &font_bold, rc_conf_txt, &fmt_typo, is_unconfirmed ? &br_muted : &br_label);
     }
 
-    // Culprit process / driver
+    // Row 1 Left: Culprit process / driver (bounded against right inline block)
     {
         std::string culprit = report.attribution_process;
         if (effective_redact || report.attribution_redacted) {
@@ -474,97 +509,115 @@ static void draw_card(
         if (culprit.empty()) culprit = "Unattributed Anomaly";
         std::wstring culprit_w = utf8_to_wide(culprit);
 
-        RectF rc_culprit = banner_rects.rc_culprit;
-        // Shift down for visual vertical centering of 18px font within the 24px banner row
-        rc_culprit.Y += 3.5f * s;
-
+        const float culprit_x = side_margin + 16.0f * s;
+        const float culprit_max_w = std::max(40.0f * s, (right_block_x - 16.0f * s) - culprit_x);
+        RectF rc_culprit(culprit_x, row1_top_y, culprit_max_w, 24.0f * s);
         g.DrawString(culprit_w.c_str(), -1, &font_callout, rc_culprit, &fmt_left, &br_bright);
     }
 
-    // Confidence badge (right)
-    {
-        SolidBrush br_conf_bg(to_gdiplus_color(COLOR_BADGE_BG));
-        Pen pen_conf(to_gdiplus_color(COLOR_BADGE_BORDER), 1.0f);
-        fill_rounded_rect(g, banner_rects.rc_conf, 6.0f * s, &br_conf_bg, &pen_conf);
-
-        SolidBrush br_conf_txt(color_text_bright);
-        // Shift down for optical vertical centering of uppercase label within pill
-        RectF rc_conf_txt(banner_rects.rc_conf.X, banner_rects.rc_conf.Y + 0.5f * s, banner_rects.rc_conf.Width, banner_rects.rc_conf.Height);
-        g.DrawString(conf_str.c_str(), -1, &font_tag, rc_conf_txt, &fmt_center, is_unconfirmed ? &br_muted : &br_conf_txt);
-    }
-
-    // Summary (row 2 of blame banner)
+    // Row 2: Diagnosis Summary
     {
         std::string summary = report.diagnoses.empty()
             ? "No conclusive diagnosis available for this event."
             : report.diagnoses[0].summary;
-        if (effective_redact || report.attribution_redacted) {
-            auto ids = collect_report_ids(report);
-            summary = redact_text_with_ids(summary, ids);
+        if (!report.diagnoses.empty() && (effective_redact || report.attribution_redacted)) {
+            const auto ids = collect_report_ids(report);
+            summary = redact_diagnosis_summary(report, report.diagnoses[0], ids);
         }
         std::wstring summary_w = utf8_to_wide(summary);
-        RectF rc_sum(side_margin + 16.0f * s, row2_top_y, content_w - 32.0f * s, 22.0f * s);
+        RectF rc_sum(side_margin + 16.0f * s, row2_top_y, content_w - 32.0f * s, 20.0f * s);
         g.DrawString(summary_w.c_str(), -1, &font_regular, rc_sum, &fmt_left, &br_label);
     }
 
-    // Telemetry loss warning (amber alert)
-    {
-        if (total_loss > 0) {
-            wchar_t loss_buf[128]{};
-            int loss_len = wfmt(loss_buf, L"[!] Telemetry Loss: %llu event(s) dropped upstream",
-                                static_cast<unsigned long long>(total_loss));
-            RectF rc_loss(side_margin + 16.0f * s, row3_top_y, content_w - 32.0f * s, 18.0f * s);
-            SolidBrush br_loss(color_accent_amb);
-            g.DrawString(loss_buf, loss_len, &font_small_bold, rc_loss, &fmt_left, &br_loss);
-        }
+    // Row 3: Telemetry loss warning (amber alert)
+    if (total_loss > 0) {
+        wchar_t loss_buf[128]{};
+        int loss_len = wfmt(loss_buf, L"[!] Telemetry Loss: %llu event(s) dropped upstream",
+                            static_cast<unsigned long long>(total_loss));
+        RectF rc_loss(side_margin + 16.0f * s, row3_top_y, content_w - 32.0f * s, 16.0f * s);
+        SolidBrush br_loss(color_accent_amb);
+        g.DrawString(loss_buf, loss_len, &font_small_bold, rc_loss, &fmt_left, &br_loss);
     }
 
     // =========================================================================
-    // 3. METRICS GRID (y: 148..224)
+    // 3. UNIFIED 4-COLUMN HAIRLINE KPI STRIP (y: 150..222, h: 72)
     // =========================================================================
-    const float grid_y   = 148.0f * s;
-    const float grid_h   = 76.0f * s;
-    const float card_gap = 10.0f * s;
-    const float cell_w   = (content_w - (card_gap * 3.0f)) / 4.0f;
+    const float grid_y = 150.0f * s;
+    const float grid_h = 72.0f * s;
+    const float col_w  = content_w / 4.0f;
 
-    auto draw_metric_tile = [&](int index,
-                                const wchar_t* title,
-                                const std::wstring& main_val,
-                                const std::wstring& sub_val,
-                                Color val_color) {
-        float cell_x = side_margin + index * (cell_w + card_gap);
-        RectF rc_cell(cell_x, grid_y, cell_w, grid_h);
-        fill_rounded_rect(g, rc_cell, card_radius, &br_card, &pen_card);
+    RectF rc_strip(side_margin, grid_y, content_w, grid_h);
+    fill_rounded_rect(g, rc_strip, card_radius, &br_card, &pen_card);
 
-        RectF rc_title(cell_x + 10.0f * s, grid_y + 8.0f * s, cell_w - 20.0f * s, 16.0f * s);
+    Pen pen_divider(color_card_divider, 1.0f);
+    for (int i = 1; i < 4; ++i) {
+        const float dx = side_margin + static_cast<float>(i) * col_w;
+        g.DrawLine(&pen_divider, dx, grid_y + 12.0f * s, dx, grid_y + grid_h - 12.0f * s);
+    }
+
+    auto draw_kpi_col = [&](int index,
+                            const wchar_t* title,
+                            const std::wstring& main_val,
+                            const std::wstring& sub_val,
+                            Color val_color) {
+        const float cell_x = side_margin + static_cast<float>(index) * col_w;
+        RectF rc_title(cell_x + 14.0f * s, grid_y + 8.0f * s, col_w - 24.0f * s, 16.0f * s);
         g.DrawString(title, -1, &font_small_bold, rc_title, &fmt_left, &br_muted);
 
         SolidBrush br_val(val_color);
-        RectF rc_main(cell_x + 10.0f * s, grid_y + 24.0f * s, cell_w - 20.0f * s, 26.0f * s);
+        RectF rc_main(cell_x + 14.0f * s, grid_y + 24.0f * s, col_w - 24.0f * s, 26.0f * s);
         g.DrawString(main_val.c_str(), -1, &font_callout, rc_main, &fmt_left, &br_val);
 
-        RectF rc_sub(cell_x + 10.0f * s, grid_y + 50.0f * s, cell_w - 20.0f * s, 18.0f * s);
-        g.DrawString(sub_val.c_str(), -1, &font_small, rc_sub, &fmt_left, &br_muted);
+        RectF rc_sub(cell_x + 14.0f * s, grid_y + 50.0f * s, col_w - 24.0f * s, 16.0f * s);
+        g.DrawString(sub_val.c_str(), -1, &font_small, rc_sub, &fmt_left, &br_dim);
     };
 
     const bool is_audio_event = (report.trigger.source == TriggerSource::AUDIO_GLITCH);
+    const bool is_judder =
+        (report.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
+         report.trigger.reason == TriggerReason::CADENCE_JUDDER);
 
-    // Tile 1: Stall Duration (matches Session Summary: > 50.0 ms is critical red)
+    // Col 1: Stall Duration / Judder Span
     {
+        const wchar_t* kpi1_title = is_judder ? L"Judder Span" : L"Stall Duration";
         std::wstring dur_main;
         std::wstring dur_sub;
         if (is_audio_event) {
             uint32_t gc = report.trigger.glitch_count > 0 ? report.trigger.glitch_count : 1;
             dur_main = L"Glitch (x" + std::to_wstring(gc) + L")";
             dur_sub  = L"Audio buffer underrun";
-        } else {
+        } else if (is_judder) {
             wchar_t dur_buf[32]{};
-            wfmt(dur_buf, L"%.1f ms", report.trigger.duration_ms);
+            wfmt(dur_buf, L"%.1f ms", detail::sanitize_ms(report.trigger.duration_ms));
             dur_main = dur_buf;
 
-            wchar_t ratio_buf[32]{};
-            wfmt(ratio_buf, L"%.2fx spike ratio", report.trigger.spike_ratio);
-            dur_sub = ratio_buf;
+            wchar_t j_buf[64]{};
+            wfmt(j_buf, L"%u alternations \u00B7 %u%% swing",
+                 report.trigger.judder_alternations,
+                 report.trigger.judder_max_swing_q100);
+            dur_sub = j_buf;
+        } else {
+            const double dur_ms = detail::sanitize_ms(report.trigger.duration_ms);
+            wchar_t dur_buf[32]{};
+            wfmt(dur_buf, L"%.1f ms", dur_ms);
+            dur_main = dur_buf;
+
+            const double base_ms = detail::sanitize_ms(report.trigger.baseline_avg_ms);
+            double ratio = (std::isfinite(report.trigger.spike_ratio) && report.trigger.spike_ratio > 0.0)
+                ? report.trigger.spike_ratio
+                : ((base_ms > 0.0) ? (dur_ms / base_ms) : 0.0);
+
+            if (ratio > 0.0 && base_ms > 0.0) {
+                wchar_t ratio_buf[64]{};
+                wfmt(ratio_buf, L"%.2fx over %.1f ms baseline", ratio, base_ms);
+                dur_sub = ratio_buf;
+            } else if (ratio > 0.0) {
+                wchar_t ratio_buf[32]{};
+                wfmt(ratio_buf, L"%.2fx spike ratio", ratio);
+                dur_sub = ratio_buf;
+            } else {
+                dur_sub = L"Single-frame stall";
+            }
         }
 
         const double vblank_ref = (report.hardware_vblank_ms > 0.0)
@@ -572,309 +625,427 @@ static void draw_card(
             : report.present_threshold_ms;
         MetricSeverity sev = stuttometer::classify_severity(report.trigger, vblank_ref);
         Color val_color = to_gdiplus_color(get_severity_color(sev));
-        draw_metric_tile(0, L"STALL DURATION", dur_main, dur_sub, val_color);
+        draw_kpi_col(0, kpi1_title, dur_main, dur_sub, val_color);
     }
 
-    // Tile 2: Effective Framerate (neutral slate label)
+    // Col 2: Effective Framerate
     {
         std::wstring fps_main;
         std::wstring fps_sub;
         Color val_color = color_text_bright;
-        if (is_audio_event || report.trigger.duration_ms <= 0.0) {
+        const double ref_dur_ms = is_judder
+            ? (report.frame_timeline.empty() ? 0.0 : detail::compute_peak_duration(report))
+            : detail::sanitize_ms(report.trigger.duration_ms);
+
+        if (is_audio_event || ref_dur_ms <= 0.0) {
             fps_main = L"N/A";
-            fps_sub  = is_audio_event ? L"Audio-only event" : L"Zero frame duration";
+            fps_sub  = is_audio_event
+                ? L"Audio-only event"
+                : (is_judder ? L"No frame timeline samples" : L"Zero frame duration");
             val_color = color_text_muted;
-        } else if (report.trigger.baseline_fps <= 0.0) {
-            const double stall_fps = 1000.0 / report.trigger.duration_ms;
+        } else if (!std::isfinite(report.trigger.baseline_fps) || report.trigger.baseline_fps <= 0.0) {
+            const double stall_fps = 1000.0 / ref_dur_ms;
             wchar_t fps_buf[48]{};
             wfmt(fps_buf, L"N/A \u2192 %.1f FPS", stall_fps);
             fps_main = fps_buf;
             fps_sub  = L"Baseline framerate unavailable";
-            val_color = color_text_bright;
         } else {
-            const double stall_fps = 1000.0 / report.trigger.duration_ms;
+            const double base_fps = report.trigger.baseline_fps;
+            const double stall_fps = 1000.0 / ref_dur_ms;
             wchar_t fps_buf[48]{};
-            wfmt(fps_buf, L"%.1f \u2192 %.1f FPS", report.trigger.baseline_fps, stall_fps);
+            wfmt(fps_buf, L"%.1f \u2192 %.1f FPS", base_fps, stall_fps);
             fps_main = fps_buf;
-            fps_sub  = L"Framerate drop";
-            val_color = color_text_bright;
+
+            if (stall_fps < base_fps) {
+                const double drop_pct = ((base_fps - stall_fps) / base_fps) * 100.0;
+                wchar_t drop_buf[48]{};
+                wfmt(drop_buf, L"-%.1f%% drop during stall", drop_pct);
+                fps_sub = drop_buf;
+            } else {
+                fps_sub = L"Within baseline";
+            }
         }
-        draw_metric_tile(1, L"EFFECTIVE FRAMERATE", fps_main, fps_sub, val_color);
+        draw_kpi_col(1, L"Effective Framerate", fps_main, fps_sub, val_color);
     }
 
-    // Tile 3: Trigger Classification (neutral slate label)
+    // Col 3: Trigger
     {
         std::wstring src_main = format_trigger_reason_label(report.trigger.reason);
         std::wstring src_sub  = format_trigger_source_label(report.trigger.source);
-        draw_metric_tile(2, L"TRIGGER CLASSIFICATION", src_main, src_sub, color_text_label);
+        if (report.event_context.classification == EventContextClass::LOADING_SCREEN) {
+            src_sub += L" \u00B7 Loading Screen";
+        } else if (report.event_context.classification == EventContextClass::STATE_TRANSITION) {
+            src_sub += L" \u00B7 State Transition";
+        }
+        draw_kpi_col(2, L"Trigger", src_main, src_sub, color_text_label);
     }
 
-    // Tile 4: Execution Thread (neutral slate label)
+    // Col 4: Execution Thread
     {
         std::wstring core_main = L"CPU Core " + std::to_wstring(static_cast<int>(report.trigger.cpu_index));
         std::wstring tid_sub;
         if (effective_redact) {
-            tid_sub = L"TID: [REDACTED]";
+            tid_sub = L"TID [REDACTED]";
         } else if (report.trigger.target_tid == 0) {
-            tid_sub = L"TID: N/A";
+            tid_sub = L"TID N/A";
         } else {
-            tid_sub = L"TID: " + std::to_wstring(report.trigger.target_tid);
+            tid_sub = L"TID " + std::to_wstring(report.trigger.target_tid);
         }
-        draw_metric_tile(3, L"EXECUTION THREAD", core_main, tid_sub, color_text_label);
+        draw_kpi_col(3, L"Execution Thread", core_main, tid_sub, color_text_label);
     }
 
     // =========================================================================
-    // 4. FRAME GRAPH CARD (y: 232..625)
+    // 4. FRAME GRAPH CARD (y: 232..630, h: 398)
     // =========================================================================
-    const float graph_y = 232.0f * s;
-    const float graph_h = 398.0f * s;
-    RectF rc_graph(side_margin, graph_y, content_w, graph_h);
+    const detail::PlotGeom pg = detail::compute_plot_geom(width, s);
+    RectF rc_graph(side_margin, pg.graph_y, pg.content_w, pg.graph_h);
     fill_rounded_rect(g, rc_graph, card_radius, &br_card, &pen_card);
 
-    // Title
+    const detail::TimelineScale scale = detail::compute_timeline_scale(report);
+
+    // Graph Header (left title + right truthful metadata)
     {
-        RectF rc_gh(side_margin + 14.0f * s, graph_y + 10.0f * s, 400.0f * s, 20.0f * s);
+        RectF rc_gh(side_margin + 16.0f * s, pg.graph_y + 10.0f * s, 260.0f * s, 20.0f * s);
         const wchar_t* hdr = is_audio_event
-            ? L"AUDIO UNDERRUN TIMELINE"
-            : L"FRAME PACING TIMELINE (1,024 SAMPLES)";
-        // Issue 5: Integer font size 10.0f * s with scoped TextRenderingHintClearType to optimize kerning.
-        // Fallback 1: Draw with ExtTextOutW on g.GetHDC() using explicit lpDx array.
-        // Fallback 2: Switch header font family to Segoe UI Semibold.
+            ? L"Audio Underrun Timeline"
+            : L"Frame Pacing Timeline";
         auto old_hint = g.GetTextRenderingHint();
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        g.DrawString(hdr, -1, &font_tag, rc_gh, &fmt_left, &br_muted);
+        g.DrawString(hdr, -1, &font_small_bold, rc_gh, &fmt_left, &br_label);
         g.SetTextRenderingHint(old_hint);
-    }
 
-    // Plot area
-    const float plot_x = side_margin + 60.0f * s;
-    const float plot_y = graph_y + 36.0f * s;
-    const float plot_w = content_w - 76.0f * s;
-    const float plot_h = graph_h - 60.0f * s;
+        if (!is_audio_event && !report.frame_timeline.empty()) {
+            const size_t n_frames = report.frame_timeline.size();
+            std::wstringstream meta_ss;
+            meta_ss << n_frames << (n_frames == 1 ? L" frame" : L" frames");
+
+            const double span_ms = std::abs(
+                report.frame_timeline.back().offset_from_trigger_ms -
+                report.frame_timeline.front().offset_from_trigger_ms
+            );
+            if (std::isfinite(span_ms) && span_ms > 0.0) {
+                meta_ss << L" \u00B7 " << format_span_label(span_ms) << L" window";
+            }
+            const double base_ms = detail::sanitize_ms(report.trigger.baseline_avg_ms);
+            if (base_ms > 0.0) {
+                wchar_t avg_buf[32]{};
+                wfmt(avg_buf, L" \u00B7 avg %.1f ms", base_ms);
+                meta_ss << avg_buf;
+            }
+            wchar_t max_buf[32]{};
+            if (scale.max_ms >= 100.0) {
+                wfmt(max_buf, L" \u00B7 0\u2013%.0f ms", scale.max_ms);
+            } else {
+                wfmt(max_buf, L" \u00B7 0\u2013%.1f ms", scale.max_ms);
+            }
+            meta_ss << max_buf;
+
+            std::wstring meta_str = meta_ss.str();
+            RectF rc_meta(side_margin + 280.0f * s, pg.graph_y + 10.0f * s, pg.content_w - 296.0f * s, 20.0f * s);
+            g.DrawString(meta_str.c_str(), -1, &font_mono, rc_meta, &fmt_right, &br_dim);
+        }
+    }
 
     if (is_audio_event) {
         // ---- Audio glitch visualization: a stylized waveform panel ----
-        RectF rc_inner(plot_x, plot_y, plot_w, plot_h);
-        SolidBrush br_inner(Color(255, 19, 22, 29));
-        fill_rounded_rect(g, rc_inner, 6.0f * s, &br_inner, nullptr);
+        RectF rc_inner(pg.plot_x, pg.plot_y, pg.plot_w, pg.plot_h);
+        SolidBrush br_inner(color_input_bg);
+        fill_rounded_rect(g, rc_inner, 4.0f * s, &br_inner, nullptr);
 
-        // Flat baseline in emerald
-        float mid_y = plot_y + plot_h * 0.5f;
+        float mid_y = pg.plot_y + pg.plot_h * 0.5f;
         Pen baseline_pen(color_accent_emerald, 1.5f * s);
-        g.DrawLine(&baseline_pen, plot_x + 20.0f * s, mid_y, plot_x + plot_w - 20.0f * s, mid_y);
+        g.DrawLine(&baseline_pen, pg.plot_x + 20.0f * s, mid_y, pg.plot_x + pg.plot_w - 20.0f * s, mid_y);
 
-        // Amplitude envelope at the trigger column (amber alert)
-        const float trig_x = plot_x + plot_w * 0.5f;
-
+        const float trig_x = pg.plot_x + pg.plot_w * 0.5f;
         Pen env_pen(Color(200, 245, 158, 11), 1.5f * s);
         env_pen.SetDashStyle(DashStyleDash);
-        g.DrawLine(&env_pen, trig_x, plot_y + 12.0f * s, trig_x, plot_y + plot_h - 12.0f * s);
+        g.DrawLine(&env_pen, trig_x, pg.plot_y + 12.0f * s, trig_x, pg.plot_y + pg.plot_h - 12.0f * s);
 
-        // Pulse spike at the trigger (amber alert)
         SolidBrush spike_br(color_accent_amb);
         RectF rc_pulse(trig_x - 6.0f * s, mid_y - 60.0f * s, 12.0f * s, 120.0f * s);
         fill_rounded_rect(g, rc_pulse, 3.0f * s, &spike_br, nullptr);
 
-        // Explanatory message in muted slate (positioned below the graph in the timeline card space)
-        RectF rc_msg(plot_x, plot_y + plot_h + 4.0f * s, plot_w, 16.0f * s);
+        RectF rc_msg(pg.plot_x, pg.plot_y + pg.plot_h + 4.0f * s, pg.plot_w, 16.0f * s);
         std::wstring msg = L"Audio buffer underrun captured via Microsoft-Windows-Audio (Event ID 11)";
         g.DrawString(msg.c_str(), -1, &font_regular, rc_msg, &fmt_center, &br_muted);
     } else {
         // ---- Normal frametime timeline ----
-        const double max_ms = detail::compute_timeline_max_ms(report);
+        const double max_ms = scale.max_ms;
 
-        // Horizontal gridlines
-        const double grid_steps[] = { stuttometer::DEFAULT_60HZ_VBLANK_MS, 33.33, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0 };
+        // Plot background (COLOR_INPUT_BG)
+        {
+            SolidBrush br_plot(color_input_bg);
+            g.FillRectangle(&br_plot, pg.plot_x, pg.plot_y, pg.plot_w, pg.plot_h);
+        }
+
+        // Evenly-spaced horizontal gridlines
         Pen grid_pen(Color(255, 30, 41, 59), 1.0f);
         grid_pen.SetDashStyle(DashStyleDash);
 
-        for (double ms_val : grid_steps) {
-            if (ms_val > max_ms * 0.95) continue;
-            float y_pos = plot_y + plot_h - static_cast<float>((ms_val / max_ms) * plot_h);
-            g.DrawLine(&grid_pen, plot_x, y_pos, plot_x + plot_w, y_pos);
+        for (int k = 1; k <= 6; ++k) {
+            const double ms_val = scale.step_ms * static_cast<double>(k);
+            if (ms_val > max_ms * 0.95) break;
+            float y_pos = pg.plot_y + pg.plot_h - static_cast<float>((ms_val / max_ms) * pg.plot_h);
+            g.DrawLine(&grid_pen, pg.plot_x, y_pos, pg.plot_x + pg.plot_w, y_pos);
 
             wchar_t ms_buf[32]{};
-            int ms_len = wfmt(ms_buf, L"%.1f ms", ms_val);
-            RectF rc_lbl(side_margin + 4.0f * s, y_pos - 8.0f * s, 52.0f * s, 16.0f * s);
-            g.DrawString(ms_buf, ms_len, &font_mono, rc_lbl, &fmt_right, &br_muted);
+            int ms_len = (ms_val >= 100.0)
+                ? wfmt(ms_buf, L"%.0f ms", ms_val)
+                : wfmt(ms_buf, L"%.1f ms", ms_val);
+            RectF rc_lbl(side_margin + 2.0f * s, y_pos - 8.0f * s, 54.0f * s, 16.0f * s);
+            g.DrawString(ms_buf, ms_len, &font_mono, rc_lbl, &fmt_right, &br_dim);
         }
 
-        // Baseline avg reference line (subtle dotted slate, slate label)
-        if (report.trigger.baseline_avg_ms > 0.0 && report.trigger.baseline_avg_ms < max_ms) {
-            float y_base = plot_y + plot_h - static_cast<float>((report.trigger.baseline_avg_ms / max_ms) * plot_h);
-            Pen base_pen(Color(180, 148, 163, 184), 1.0f);
+        // Baseline avg reference line (clean dashed line; value shown in header metadata)
+        const double base_avg_ms = detail::sanitize_ms(report.trigger.baseline_avg_ms);
+        if (base_avg_ms > 0.0 && base_avg_ms < max_ms * 0.95) {
+            float y_base = pg.plot_y + pg.plot_h - static_cast<float>((base_avg_ms / max_ms) * pg.plot_h);
+            Pen base_pen(Color(160, 100, 116, 139), 1.0f);
             base_pen.SetDashStyle(DashStyleDot);
-            g.DrawLine(&base_pen, plot_x, y_base, plot_x + plot_w, y_base);
-
-            RectF rc_base_lbl(plot_x + plot_w - 120.0f * s, y_base - 14.0f * s, 116.0f * s, 14.0f * s);
-            SolidBrush br_base_txt(color_text_muted);
-            g.DrawString(L"Baseline Avg", -1, &font_mono, rc_base_lbl, &fmt_right, &br_base_txt);
+            g.DrawLine(&base_pen, pg.plot_x, y_base, pg.plot_x + pg.plot_w, y_base);
         }
 
-        // Stutter threshold reference line (dashed amber, slate label)
-        if (report.present_threshold_ms > 0.0 && report.present_threshold_ms < max_ms) {
-            float y_thresh = plot_y + plot_h - static_cast<float>((report.present_threshold_ms / max_ms) * plot_h);
-            Pen thresh_pen(Color(180, 245, 158, 11), 1.0f);
+        // Stutter threshold reference line (dashed amber, no in-plot text)
+        if (std::isfinite(report.present_threshold_ms) &&
+            report.present_threshold_ms > 0.0 &&
+            report.present_threshold_ms < max_ms * 0.95) {
+            float y_thresh = pg.plot_y + pg.plot_h - static_cast<float>((report.present_threshold_ms / max_ms) * pg.plot_h);
+            Pen thresh_pen(Color(160, 245, 158, 11), 1.0f);
             thresh_pen.SetDashStyle(DashStyleDash);
-            g.DrawLine(&thresh_pen, plot_x, y_thresh, plot_x + plot_w, y_thresh);
-
-            RectF rc_thresh_lbl(plot_x + 10.0f * s, y_thresh - 14.0f * s, 160.0f * s, 14.0f * s);
-            SolidBrush br_thresh_txt(color_text_muted);
-            g.DrawString(L"Stutter Threshold", -1, &font_mono, rc_thresh_lbl, &fmt_left, &br_thresh_txt);
+            g.DrawLine(&thresh_pen, pg.plot_x, y_thresh, pg.plot_x + pg.plot_w, y_thresh);
         }
 
         if (report.frame_timeline.empty()) {
-            RectF rc_empty(plot_x, plot_y, plot_w, plot_h);
+            RectF rc_empty(pg.plot_x, pg.plot_y, pg.plot_w, pg.plot_h);
             g.DrawString(L"No frame timeline points recorded in retained window",
                          -1, &font_regular, rc_empty, &fmt_center, &br_muted);
         } else {
             const size_t pt_count = report.frame_timeline.size();
-            const size_t trig_idx = detail::find_anchor_and_peak(report).trig_idx;
+            const detail::AnchorAndPeak ap = detail::find_anchor_and_peak(report);
+            const float trig_x = detail::timeline_x_at(pg, ap.trig_idx, pt_count);
+            const PointF peak  = detail::compute_peak_pixel(report, width, height, s);
 
-            auto x_at = [&](size_t i) -> float {
-                if (pt_count <= 1) return plot_x + plot_w / 2.0f;
-                return plot_x + (static_cast<float>(i) / static_cast<float>(pt_count - 1)) * plot_w;
-            };
-
-            const float trig_x = x_at(trig_idx);
-
-            // ---- Single subtle dark gradient ----
-            {
-                LinearGradientBrush bg_grad(
-                    PointF(plot_x, plot_y),
-                    PointF(plot_x + plot_w, plot_y),
-                    Color(255, 19, 23, 31),
-                    Color(255, 22, 27, 36)
-                );
-                g.FillRectangle(&bg_grad, plot_x, plot_y, plot_w, plot_h);
+            // Subtle vertical trigger marker (low-alpha so it doesn't trip bright-amber upper-plot guards)
+            if (ap.has_trigger_anchor) {
+                Pen trig_pen(Color(60, 245, 158, 11), 1.0f * s);
+                trig_pen.SetDashStyle(DashStyleDash);
+                g.DrawLine(&trig_pen, trig_x, pg.plot_y, trig_x, pg.plot_y + pg.plot_h);
             }
 
-            // ---- Batch convert to PointF ----
-            std::vector<PointF> line_pts(pt_count);
-            for (size_t i = 0; i < pt_count; ++i) {
-                float px = x_at(i);
-                double d_clamp = std::clamp(report.frame_timeline[i].duration_ms, 0.0, max_ms);
-                float py = plot_y + plot_h - static_cast<float>((d_clamp / max_ms) * plot_h);
-                line_pts[i] = PointF(px, py);
-            }
+            const bool use_bars = (pt_count <= 60);
+            float bar_w = 0.0f;
 
-            // ---- Area fill with vertical gradient (Emerald fading to transparent at baseline) ----
-            if (pt_count > 1) {
-                std::vector<PointF> poly_pts;
-                poly_pts.reserve(pt_count + 2);
-                poly_pts.push_back(PointF(line_pts[0].X, plot_y + plot_h));
-                for (const auto& p : line_pts) poly_pts.push_back(p);
-                poly_pts.push_back(PointF(line_pts.back().X, plot_y + plot_h));
+            if (use_bars) {
+                const float slot_w = pg.data_w / static_cast<float>(pt_count);
+                bar_w = std::clamp(slot_w * 0.62f, 4.0f * s, 20.0f * s);
 
-                LinearGradientBrush area_grad(
-                    PointF(0.0f, plot_y),
-                    PointF(0.0f, plot_y + plot_h),
-                    Color(120, 16, 185, 129),
-                    Color(0,   16, 185, 129)
-                );
-                g.FillPolygon(&area_grad, poly_pts.data(), static_cast<INT>(poly_pts.size()));
-            }
+                SolidBrush br_bar_fill(Color(175, 42, 111, 98));
+                Pen pen_bar_edge(Color(140, 16, 185, 129), 1.0f);
+                SolidBrush br_bar_peak(color_accent_amb);
 
-            // ---- Curve (Emerald) ----
-            Pen curve_pen(color_accent_emerald, 1.5f * s);
-            curve_pen.SetLineJoin(Gdiplus::LineJoinRound);
-            curve_pen.SetStartCap(Gdiplus::LineCapRound);
-            curve_pen.SetEndCap(Gdiplus::LineCapRound);
-            if (pt_count > 1) {
-                g.DrawLines(&curve_pen, line_pts.data(), static_cast<INT>(line_pts.size()));
+                const float plot_bottom = pg.plot_y + pg.plot_h;
+                for (size_t i = 0; i < pt_count; ++i) {
+                    const float cx = detail::timeline_x_at(pg, i, pt_count);
+                    const double d_clamp = std::clamp(detail::sanitize_ms(report.frame_timeline[i].duration_ms), 0.0, max_ms);
+                    const float top_y = plot_bottom - static_cast<float>((d_clamp / max_ms) * pg.plot_h);
+                    const float bh = std::max(2.0f * s, plot_bottom - top_y);
+                    const float bx = cx - bar_w * 0.5f;
+                    const float by = std::min(top_y, plot_bottom - 2.0f * s);
+
+                    if (i == ap.peak_idx) {
+                        g.FillRectangle(&br_bar_peak, bx, by, bar_w, bh);
+                    } else {
+                        g.FillRectangle(&br_bar_fill, bx, by, bar_w, bh);
+                        g.DrawRectangle(&pen_bar_edge, bx, by, bar_w, bh);
+                    }
+                }
+                // Ensure exact peak pixel is solidly amber even at top edge
+                g.FillRectangle(&br_bar_peak, peak.X - 1.5f * s, peak.Y - 1.0f * s, 3.0f * s, 3.0f * s);
             } else {
-                g.FillEllipse(&br_bright, line_pts[0].X - 3.0f, line_pts[0].Y - 3.0f, 6.0f, 6.0f);
-            }
+                // Sharp unsmoothed line (> 60 frames), with 2px column min/max bucketing when dense
+                Pen curve_pen(color_accent_emerald, 1.5f * s);
+                curve_pen.SetLineJoin(Gdiplus::LineJoinMiter);
+                curve_pen.SetStartCap(Gdiplus::LineCapRound);
+                curve_pen.SetEndCap(Gdiplus::LineCapRound);
 
-            // ---- Peak marker dot ----
-            PointF peak = detail::compute_peak_pixel(report, width, height, s);
-            {
-                // Note: compute_peak_pixel is also used by Test 3; recomputing peak geometry here is a minor redundancy with no correctness impact.
+                const int num_cols = std::max(1, static_cast<int>(pg.data_w / (2.0f * s)));
+                if (pt_count > static_cast<size_t>(num_cols)) {
+                    struct ColBucket {
+                        bool  used{false};
+                        float first_y{0.0f};
+                        float min_y{0.0f};
+                        float max_y{0.0f};
+                        float last_y{0.0f};
+                    };
+                    std::vector<ColBucket> buckets(static_cast<size_t>(num_cols));
+                    for (size_t i = 0; i < pt_count; ++i) {
+                        const double d_clamp = std::clamp(detail::sanitize_ms(report.frame_timeline[i].duration_ms), 0.0, max_ms);
+                        const float py = pg.plot_y + pg.plot_h - static_cast<float>((d_clamp / max_ms) * pg.plot_h);
+                        const size_t col = std::min(
+                            static_cast<size_t>(num_cols - 1),
+                            (i * static_cast<size_t>(num_cols)) / pt_count
+                        );
+                        auto& b = buckets[col];
+                        if (!b.used) {
+                            b.used = true;
+                            b.first_y = b.min_y = b.max_y = b.last_y = py;
+                        } else {
+                            b.min_y = std::min(b.min_y, py);
+                            b.max_y = std::max(b.max_y, py);
+                            b.last_y = py;
+                        }
+                    }
+
+                    std::vector<PointF> poly_pts;
+                    poly_pts.reserve(static_cast<size_t>(num_cols) * 4);
+                    auto push_dedup = [&](float x, float y) {
+                        if (poly_pts.empty() ||
+                            std::abs(poly_pts.back().X - x) > 0.05f ||
+                            std::abs(poly_pts.back().Y - y) > 0.05f) {
+                            poly_pts.emplace_back(x, y);
+                        }
+                    };
+
+                    const float col_step = pg.data_w / static_cast<float>(num_cols);
+                    for (int c = 0; c < num_cols; ++c) {
+                        const auto& b = buckets[static_cast<size_t>(c)];
+                        if (!b.used) continue;
+                        const float cx = pg.data_x_min + (static_cast<float>(c) + 0.5f) * col_step;
+                        push_dedup(cx, b.first_y);
+                        push_dedup(cx, b.max_y);
+                        push_dedup(cx, b.min_y);
+                        push_dedup(cx, b.last_y);
+                    }
+                    if (poly_pts.size() > 1) {
+                        g.DrawLines(&curve_pen, poly_pts.data(), static_cast<INT>(poly_pts.size()));
+                    }
+                } else {
+                    std::vector<PointF> line_pts(pt_count);
+                    for (size_t i = 0; i < pt_count; ++i) {
+                        const float px = detail::timeline_x_at(pg, i, pt_count);
+                        const double d_clamp = std::clamp(detail::sanitize_ms(report.frame_timeline[i].duration_ms), 0.0, max_ms);
+                        const float py = pg.plot_y + pg.plot_h - static_cast<float>((d_clamp / max_ms) * pg.plot_h);
+                        line_pts[i] = PointF(px, py);
+                    }
+                    g.DrawLines(&curve_pen, line_pts.data(), static_cast<INT>(line_pts.size()));
+                }
+
+                // Peak marker dot
                 SolidBrush ring_fill(color_accent_amb);
                 g.FillEllipse(&ring_fill, peak.X - 4.5f * s, peak.Y - 4.5f * s, 9.0f * s, 9.0f * s);
             }
 
-            // ---- Floating peak callout badge ----
+            // ---- Floating peak callout badge (constant 8px clearance from marker outer edge) ----
             {
-                double peak_dur = detail::compute_peak_duration(report);
+                const double peak_dur = detail::compute_peak_duration(report);
                 wchar_t peak_buf[32]{};
                 int peak_len = wfmt(peak_buf, L"%.1f ms", peak_dur);
 
-                float callout_w = 76.0f * s;
-                float callout_h = 24.0f * s;
+                const float callout_w = 72.0f * s;
+                const float callout_h = 22.0f * s;
+                const float marker_half_w = use_bars ? (bar_w * 0.5f) : (4.5f * s);
+                const float callout_gap   = 8.0f * s;
 
-                // Position badge to the right of the peak dot, vertically centered.
-                // Flip logic assumes plot_w > callout_w + 14.0f * s (from callout_w + 10px offset + 4px left clamp).
-                float callout_x = peak.X + 10.0f * s;
-                float callout_y = peak.Y - (callout_h / 2.0f);
+                float callout_x = peak.X + marker_half_w + callout_gap;
+                float callout_y = peak.Y - (callout_h * 0.5f);
 
-                // If overflowing the right plot boundary, flip to the left of the dot
-                if (callout_x + callout_w > plot_x + plot_w - 4.0f * s) {
-                    callout_x = peak.X - callout_w - 10.0f * s;
+                if (callout_x + callout_w > pg.plot_x + pg.plot_w - 4.0f * s) {
+                    callout_x = peak.X - marker_half_w - callout_gap - callout_w;
                 }
-                // Clamp to left plot edge in extreme left-edge cases
-                if (callout_x < plot_x + 4.0f * s) {
-                    callout_x = plot_x + 4.0f * s;
+                if (callout_x < pg.plot_x + 4.0f * s) {
+                    callout_x = pg.plot_x + 4.0f * s;
                 }
-                // Vertical clamping: for extreme peaks near top, clamp to plot_y + 4px.
-                // Note: Badge sits +10px horizontally from dot, so dot remains fully visible.
-                if (callout_y < plot_y + 4.0f * s) {
-                    callout_y = plot_y + 4.0f * s;
+                if (callout_y < pg.plot_y + 4.0f * s) {
+                    callout_y = pg.plot_y + 4.0f * s;
                 }
-                // Bottom clamp with 8px margin to preserve breathing room above x-axis milestones
-                if (callout_y + callout_h > plot_y + plot_h - 8.0f * s) {
-                    callout_y = plot_y + plot_h - callout_h - 8.0f * s;
+                if (callout_y + callout_h > pg.plot_y + pg.plot_h - 8.0f * s) {
+                    callout_y = pg.plot_y + pg.plot_h - callout_h - 8.0f * s;
                 }
 
                 RectF rc_callout(callout_x, callout_y, callout_w, callout_h);
                 SolidBrush br_callout_bg(Color(255, 24, 30, 43));
                 Pen pen_callout(Color(255, 51, 65, 85), 1.0f);
-                fill_rounded_rect(g, rc_callout, 6.0f * s, &br_callout_bg, &pen_callout);
+                fill_rounded_rect(g, rc_callout, 3.0f * s, &br_callout_bg, &pen_callout);
 
                 SolidBrush br_peak_txt(color_accent_amb);
-                // Shift 1.0px down for optical vertical centering of 11px bold text inside the 24px badge
-                RectF rc_callout_txt(callout_x, callout_y + 1.0f * s, callout_w, callout_h);
+                RectF rc_callout_txt(callout_x, callout_y + 0.5f * s, callout_w, callout_h);
                 g.DrawString(peak_buf, peak_len, &font_bold, rc_callout_txt, &fmt_center, &br_peak_txt);
             }
 
-            // ---- Dynamic X-axis milestone labels ----
-            if (!report.frame_timeline.empty()) {
-                double max_abs_offset_ms = std::max(
-                    std::abs(report.frame_timeline.front().offset_from_trigger_ms),
-                    std::abs(report.frame_timeline.back().offset_from_trigger_ms)
-                );
-                std::wstring left_lbl   = detail::format_offset(report.frame_timeline.front().offset_from_trigger_ms);
-                std::wstring center_lbl = detail::format_center_label(max_abs_offset_ms);
-                std::wstring right_lbl  = detail::format_offset(report.frame_timeline.back().offset_from_trigger_ms);
+            // ---- Clamped & collision-free X-axis milestone labels ----
+            {
+                const float lbl_y = pg.plot_y + pg.plot_h + 4.0f * s;
+                const float lbl_h = 16.0f * s;
 
-                float lbl_y = plot_y + plot_h + 4.0f * s;
-                float lbl_h = 16.0f * s;
+                std::wstring left_lbl  = detail::format_offset(report.frame_timeline.front().offset_from_trigger_ms);
+                std::wstring right_lbl = detail::format_offset(report.frame_timeline.back().offset_from_trigger_ms);
 
-                RectF rc_left(plot_x, lbl_y, 80.0f * s, lbl_h);
-                g.DrawString(left_lbl.c_str(), -1, &font_mono, rc_left, &fmt_left, &br_muted);
+                RectF left_meas, right_meas;
+                g.MeasureString(left_lbl.c_str(),  -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &left_meas);
+                g.MeasureString(right_lbl.c_str(), -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &right_meas);
+                const float left_w  = std::min(100.0f * s, left_meas.Width + 6.0f * s);
+                const float right_w = std::min(100.0f * s, right_meas.Width + 6.0f * s);
 
-                RectF rc_center(trig_x - 60.0f * s, lbl_y, 120.0f * s, lbl_h);
-                g.DrawString(center_lbl.c_str(), -1, &font_mono, rc_center, &fmt_center, &br_muted);
+                bool show_left  = (pt_count > 1);
+                bool show_right = (pt_count > 1);
 
-                RectF rc_right(plot_x + plot_w - 80.0f * s, lbl_y, 80.0f * s, lbl_h);
-                g.DrawString(right_lbl.c_str(), -1, &font_mono, rc_right, &fmt_right, &br_muted);
+                if (ap.has_trigger_anchor) {
+                    const double max_abs_offset_ms = std::max(
+                        std::abs(report.frame_timeline.front().offset_from_trigger_ms),
+                        std::abs(report.frame_timeline.back().offset_from_trigger_ms)
+                    );
+                    std::wstring center_lbl = detail::format_center_label(max_abs_offset_ms);
+                    RectF center_meas;
+                    g.MeasureString(center_lbl.c_str(), -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &center_meas);
+                    const float center_w = std::min(150.0f * s, center_meas.Width + 8.0f * s);
+
+                    float center_x = trig_x - center_w * 0.5f;
+                    const StringFormat* p_center_fmt = &fmt_center;
+                    if (center_x < pg.plot_x) {
+                        center_x = pg.plot_x;
+                        p_center_fmt = &fmt_left;
+                    } else if (center_x + center_w > pg.plot_x + pg.plot_w) {
+                        center_x = pg.plot_x + pg.plot_w - center_w;
+                        p_center_fmt = &fmt_right;
+                    }
+
+                    const float min_gap = 8.0f * s;
+                    if (pg.plot_x + left_w + min_gap > center_x) {
+                        show_left = false;
+                    }
+                    if (center_x + center_w + min_gap > pg.plot_x + pg.plot_w - right_w) {
+                        show_right = false;
+                    }
+
+                    RectF rc_center(center_x, lbl_y, center_w, lbl_h);
+                    g.DrawString(center_lbl.c_str(), -1, &font_mono, rc_center, p_center_fmt, &br_bright);
+                }
+
+                if (show_left) {
+                    RectF rc_left(pg.plot_x, lbl_y, left_w, lbl_h);
+                    g.DrawString(left_lbl.c_str(), -1, &font_mono, rc_left, &fmt_left, &br_muted);
+                }
+                if (show_right) {
+                    RectF rc_right(pg.plot_x + pg.plot_w - right_w, lbl_y, right_w, lbl_h);
+                    g.DrawString(right_lbl.c_str(), -1, &font_mono, rc_right, &fmt_right, &br_muted);
+                }
             }
         }
     }
 
     // =========================================================================
-    // 5. FOOTER (y: 636..670)
+    // 5. FOOTER (y: 636..660)
     // =========================================================================
     {
         const float footer_y = 636.0f * s;
         RectF rc_fl(side_margin, footer_y, 600.0f * s, 24.0f * s);
         g.DrawString(
-            L"Stuttometer - Lightweight Real-Time Windows ETW Stutter & Glitch Diagnostic Utility",
-            -1, &font_small, rc_fl, &fmt_left, &br_muted);
+            L"Stuttometer \u2014 Real-Time Windows ETW Stutter & Glitch Diagnostic Utility",
+            -1, &font_small, rc_fl, &fmt_left, &br_dim);
 
-        RectF rc_fr(width - side_margin - 300.0f * s, footer_y, 300.0f * s, 24.0f * s);
+        RectF rc_fr(static_cast<float>(width) - side_margin - 300.0f * s, footer_y, 300.0f * s, 24.0f * s);
         g.DrawString(L"github.com/xdr0p/stuttometer",
-                     -1, &font_small, rc_fr, &fmt_right, &br_muted);
+                     -1, &font_small, rc_fr, &fmt_right, &br_dim);
     }
 }
 
@@ -900,9 +1071,6 @@ bool CardRenderer::initialize() noexcept {
         if (Gdiplus::GdiplusStartup(&g_gdiplus_token, &input, nullptr) == Gdiplus::Ok) {
             g_is_initialized = true;
             g_ever_initialized = true;
-            Gdiplus::FontFamily sans_family(L"Segoe UI");
-            refresh_font_metrics(sans_family.IsAvailable() ? &sans_family
-                                                           : Gdiplus::FontFamily::GenericSansSerif());
             return true;
         }
         return false;
@@ -916,7 +1084,6 @@ void CardRenderer::shutdown() noexcept {
         std::lock_guard<std::mutex> render_lock(g_render_mutex);
         std::lock_guard<std::mutex> init_lock(g_init_mutex);
         if (g_is_initialized) {
-            g_sans_metrics.valid = false;
             Gdiplus::GdiplusShutdown(g_gdiplus_token);
             g_is_initialized = false;
         }
@@ -1053,7 +1220,7 @@ std::vector<uint8_t> CardRenderer::render_card_to_dib_bytes(
         } // Flush Graphics
 
         HBITMAP hbm = nullptr;
-        if (bitmap.GetHBITMAP(Gdiplus::Color(0x11, 0x15, 0x1F), &hbm) != Gdiplus::Ok || !hbm) {
+        if (bitmap.GetHBITMAP(to_gdiplus_color(COLOR_BG), &hbm) != Gdiplus::Ok || !hbm) {
             return {};
         }
 

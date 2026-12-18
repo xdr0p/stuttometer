@@ -42,16 +42,15 @@ static HWND g_h_sev_tooltip = nullptr;
 static std::wstring g_sev_tooltip_text;
 
 static void update_severity_filter_tooltip() {
-    TriggerConfig tc{};
-    apply_detection_preset(g_settings_config.detection_preset, tc);
+    const ReportSeverity active_min_sev = g_settings_config.min_report_severity;
 
     g_sev_tooltip_text =
         L"Filters which captured reports are displayed in the list. "
         L"Detection sensitivity and minor-event capture are controlled by the Detection Preset in Settings.";
 
     if (g_settings_config.list_severity_filter == ReportSeverity::ALL &&
-        tc.min_report_severity > ReportSeverity::ALL) {
-        const wchar_t* gated_label = (tc.min_report_severity == ReportSeverity::DANGER)
+        active_min_sev > ReportSeverity::ALL) {
+        const wchar_t* gated_label = (active_min_sev == ReportSeverity::DANGER)
             ? L"events below Severe"
             : L"events below Noticeable";
         g_sev_tooltip_text += L"\nNote: The active preset gates out ";
@@ -313,11 +312,13 @@ static void update_inspector(int selected_index) {
         oss << L"   RANKED ROOT-CAUSE DIAGNOSES:\r\n";
         oss << L"  ------------------------------------------------------------------------------\r\n";
 
+        const bool redact_details = effective_redact || r.attribution_redacted;
+
         for (const auto& diag : r.diagnoses) {
             oss << L"   Rank #" << diag.rank << L": " << utf8_to_wide(display::hypothesis_display(diag.hypothesis)) << L"\r\n";
             oss << L"   Confidence: " << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
-            const std::string diag_summary = effective_redact
-                ? redact_text_with_ids(diag.summary, report_ids)
+            const std::string diag_summary = redact_details
+                ? redact_diagnosis_summary(r, diag, report_ids)
                 : diag.summary;
             oss << L"   Summary:    " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
 
@@ -325,7 +326,7 @@ static void update_inspector(int selected_index) {
                 oss << L"     Supporting Evidence Timeline (" << diag.evidence.size() << L" items):\r\n";
                 for (size_t i = 0; i < diag.evidence.size(); ++i) {
                     const auto& ev = diag.evidence[i];
-                    const std::string mod_name = effective_redact
+                    const std::string mod_name = redact_details
                         ? get_redacted_module_name(ev.driver_module, true)
                         : ev.driver_module;
                     oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | Module: " << utf8_to_wstring(mod_name);
@@ -335,8 +336,8 @@ static void update_inspector(int selected_index) {
                     oss << L" | Core: " << static_cast<int>(ev.cpu_core);
                     oss << L" | Offset: " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
                     if (!ev.extra_info.empty()) {
-                        const std::string extra = effective_redact
-                            ? redact_text_with_ids(ev.extra_info, report_ids)
+                        const std::string extra = redact_details
+                            ? mask_sys_tokens_in_text(redact_text_with_ids(ev.extra_info, report_ids))
                             : ev.extra_info;
                         oss << L" | " << utf8_to_wstring(extra);
                     }

@@ -164,7 +164,7 @@ void apply_edit_centered_padding(HWND hwnd, HFONT hFont) {
         RECT rc = { horz_pad, top_pad, rc_client.right - horz_pad, rc_client.bottom };
         SendMessageW(hwnd, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&rc));
     } else {
-        SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
 
@@ -180,6 +180,13 @@ LRESULT CALLBACK EditCenteredSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, L
             LONG style = GetWindowLongW(hwnd, GWL_STYLE);
             if (!(style & ES_MULTILINE) && wParam) {
                 return calc_edit_nc_size(hwnd, wParam, lParam);
+            }
+            break;
+        }
+
+        case WM_NCHITTEST: {
+            if (!(GetWindowLongW(hwnd, GWL_STYLE) & ES_MULTILINE)) {
+                return HTCLIENT;
             }
             break;
         }

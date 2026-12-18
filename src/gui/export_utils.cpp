@@ -103,15 +103,17 @@ void copy_selected_report_json(HWND hwnd) {
     }
 
     JsonReporter reporter;
-    const bool redact = g_settings_config.redact;
+    const bool effective_redact = g_settings_config.redact ||
+        std::any_of(selected_reports.begin(), selected_reports.end(),
+            [](const DiagnosticReport* r) { return r && r->redacted; });
     std::string json;
     if (selected_reports.size() == 1) {
-        json = reporter.to_json_string(*selected_reports[0], redact, 2);
+        json = reporter.to_json_string(*selected_reports[0], effective_redact, 2);
     } else {
         nlohmann::json arr = nlohmann::json::array();
         IdRemapper remapper;
         for (const DiagnosticReport* report : selected_reports) {
-            arr.push_back(reporter.to_json(*report, redact, redact ? &remapper : nullptr));
+            arr.push_back(reporter.to_json(*report, effective_redact, effective_redact ? &remapper : nullptr));
         }
         json = arr.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
     }
@@ -127,10 +129,13 @@ void copy_session_bundle(HWND hwnd) {
         return;
     }
 
+    const bool effective_redact = redact ||
+        std::any_of(reports.begin(), reports.end(),
+            [](const DiagnosticReport& r) { return r.redacted; });
     const nlohmann::json config_snapshot = serialize_gui_settings_to_json(g_settings_config, 0, 0, false);
     std::string json;
     bool ok = SessionBundleExporter::export_session_string(
-        json, reports, summary, redact, nullptr, &config_snapshot, &raw_windows
+        json, reports, summary, effective_redact, nullptr, &config_snapshot, &raw_windows
     );
     if (ok) {
         ok = copy_utf8_to_clipboard(hwnd, json);
@@ -153,12 +158,15 @@ void export_session_bundle(HWND hwnd) {
     wcsncpy_s(filename_buf, default_name.c_str(), _TRUNCATE);
     if (prompt_save_file(hwnd, L"JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0", L"json", filename_buf)) {
         const std::filesystem::path out_path(filename_buf);
+        const bool effective_redact = redact ||
+            std::any_of(reports.begin(), reports.end(),
+                [](const DiagnosticReport& r) { return r.redacted; });
         const nlohmann::json config_snapshot = serialize_gui_settings_to_json(g_settings_config, 0, 0, false);
         const bool ok = SessionBundleExporter::export_session(
             out_path,
             reports,
             summary,
-            redact,
+            effective_redact,
             nullptr,
             &config_snapshot,
             &raw_windows

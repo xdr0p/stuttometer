@@ -46,20 +46,6 @@ namespace detail {
         return MetricSeverity::NORMAL;
     }
 
-    struct BannerRects {
-        Gdiplus::RectF rc_pill;
-        Gdiplus::RectF rc_pill_text; // Text region only: X in [rc_pill.X + 22*s, rc_pill.GetRight() - 4*s]
-        Gdiplus::RectF rc_culprit;
-        Gdiplus::RectF rc_conf;
-    };
-
-    // banner_row1_top_y: top edge of Row 1's 24px control strip, in final bitmap pixel coordinates
-    [[nodiscard]] BannerRects compute_banner_rects(
-        int width, float side_margin, float banner_row1_top_y, float s,
-        Gdiplus::Graphics& g, const Gdiplus::FontFamily* pSans, const Gdiplus::Font& font_tag,
-        const std::wstring& conf_str
-    );
-
     /**
      * Computes exact peak PointF in bitmap pixels from report timeline geometry.
      * Follows the trigger-preference logic: prefers the anchor/trigger frame if its

@@ -231,9 +231,90 @@ inline std::string get_redacted_module_name(std::string_view module_name, bool r
             }
             return true;
         };
-        is_sys = ends_with_ci(module_name, ".sys");
+        std::string_view base = module_name;
+        const size_t paren_pos = module_name.find(" (");
+        if (paren_pos != std::string_view::npos) {
+            base = module_name.substr(0, paren_pos);
+        }
+        is_sys = ends_with_ci(base, ".sys");
     }
     return is_sys ? "driver_REDACTED.sys" : "module_REDACTED";
+}
+
+inline bool is_token_ident_char(unsigned char c) noexcept {
+    return std::isalnum(c) || c == '_';
+}
+
+inline bool is_driver_token_char(unsigned char c) noexcept {
+    return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+inline bool iequals_sv(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string replace_token_ci(std::string_view text, std::string_view needle, std::string_view replacement) {
+    if (text.empty() || needle.empty() || text.size() < needle.size()) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        if (i + needle.size() <= text.size() &&
+            iequals_sv(text.substr(i, needle.size()), needle)) {
+            const bool prev_ok = (i == 0) || !is_token_ident_char(static_cast<unsigned char>(text[i - 1]));
+            const bool next_ok = (i + needle.size() == text.size()) ||
+                                 !is_token_ident_char(static_cast<unsigned char>(text[i + needle.size()]));
+            if (prev_ok && next_ok) {
+                out.append(replacement);
+                i += needle.size();
+                continue;
+            }
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
+inline std::string mask_sys_tokens_in_text(std::string_view text) {
+    if (text.size() < 5) return std::string(text);
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        if (is_driver_token_char(static_cast<unsigned char>(text[i]))) {
+            size_t end = i;
+            while (end < text.size() && is_driver_token_char(static_cast<unsigned char>(text[end]))) {
+                ++end;
+            }
+            // Trim trailing dots that are sentence punctuation, not part of ".sys"
+            size_t tok_end = end;
+            while (tok_end > i && text[tok_end - 1] == '.') {
+                --tok_end;
+            }
+            std::string_view tok = text.substr(i, tok_end - i);
+            if (tok.size() > 4 && iequals_sv(tok.substr(tok.size() - 4), ".sys")) {
+                out.append("driver_REDACTED.sys");
+                out.append(text.substr(tok_end, end - tok_end));
+            } else {
+                out.append(text.substr(i, end - i));
+            }
+            i = end;
+        } else {
+            out.push_back(text[i]);
+            ++i;
+        }
+    }
+    return out;
 }
 
 inline void extract_ids_from_text(std::string_view text, std::vector<uint32_t>& out_ids) {
@@ -270,6 +351,58 @@ inline std::vector<uint32_t> collect_report_ids(const DiagnosticReport& report) 
         }
     }
     return ids;
+}
+
+inline std::string redact_diagnosis_summary(
+    const DiagnosticReport& report,
+    const Diagnosis& diag,
+    const std::vector<uint32_t>& ids_to_redact
+) {
+    std::string s = redact_text_with_ids(diag.summary, ids_to_redact);
+
+    auto mask_module_candidate = [&](std::string_view token) {
+        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
+        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
+        if (const size_t paren = token.find(" ("); paren != std::string_view::npos) {
+            std::string_view before_paren = token.substr(0, paren);
+            if (before_paren.find('.') != std::string_view::npos) {
+                token = before_paren; // Strip annotation suffix like " (System)" while preserving "Game (Beta).exe"
+            }
+        }
+        // Require a dot extension (e.g., .sys/.dll/.exe) so generic labels like
+        // "System", "Unknown", "NT Kernel", or "mm" are never replaced inside prose.
+        if (token.empty() || token.find('.') == std::string_view::npos) {
+            return;
+        }
+        s = replace_token_ci(s, token, get_redacted_module_name(token, true));
+    };
+
+    for (const auto& ev : diag.evidence) {
+        if (ev.driver_module.empty()) continue;
+        std::string_view mod = ev.driver_module;
+        // Split composite module strings such as "dwm.exe / dwmcore.dll" or "ntoskrnl.exe / mm"
+        size_t pos = 0;
+        while (pos < mod.size()) {
+            const size_t sep = mod.find(" / ", pos);
+            const std::string_view part = (sep == std::string_view::npos)
+                ? mod.substr(pos)
+                : mod.substr(pos, sep - pos);
+            mask_module_candidate(part);
+            if (sep == std::string_view::npos) break;
+            pos = sep + 3;
+        }
+    }
+
+    if (!report.attribution_process.empty()) {
+        mask_module_candidate(report.attribution_process);
+    }
+
+    if (!report.target_process.empty() &&
+        report.target_process.find('.') != std::string::npos) {
+        s = replace_token_ci(s, report.target_process, "Process_REDACTED");
+    }
+
+    return mask_sys_tokens_in_text(s);
 }
 
 } // namespace stuttometer
