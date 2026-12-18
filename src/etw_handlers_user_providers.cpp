@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string_view>
 #include "stuttometer/constants.hpp"
@@ -7,89 +8,169 @@
 
 namespace stuttometer {
 
-void EtwSessionManager::handle_audio_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
-    if (ctx.event_id == 11) { // AudioGlitch Event ID 11
-        rec.category = static_cast<uint16_t>(EventCategory::AUDIO);
-        rec.flags |= EventFlags::AUDIO_BUFFER_UNDERRUN;
-        uint32_t glitch_count = 1;
-        int32_t error_code = 0;
-        if (p_event->UserDataLength >= sizeof(uint32_t) && p_event->UserData) {
-            std::memcpy(&glitch_count, p_event->UserData, sizeof(uint32_t));
-            glitch_count = std::clamp(glitch_count, 1U, 1'000'000U);
-        }
-        if (p_event->UserDataLength >= (sizeof(uint32_t) + sizeof(int32_t)) && p_event->UserData) {
-            std::memcpy(&error_code, static_cast<const uint8_t*>(p_event->UserData) + sizeof(uint32_t), sizeof(int32_t));
-        }
-        rec.payload.audio.glitch_count = glitch_count;
-        rec.payload.audio.error_code = error_code;
-        rec.auxiliary_data = glitch_count;
-
-        emit_event(rec, true, RingLane::USER);
-
-        trigger_engine_.on_audio_glitch(ctx.pid, ctx.tid, glitch_count, ctx.timestamp, ctx.cpu);
-    }
+void EtwSessionManager::handle_audio_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& /*rec*/, const EventContext& /*ctx*/) noexcept {
+    // Microsoft-Windows-Audio Event ID 11 is AudioServer_Stream_Flags (dwAudioSrvStreamFlags),
+    // not an AudioGlitch event. Disable AUDIO_GLITCH trigger firing until Event ID 19
+    // (AudioPerf_Task_GlitchCounter) is live-verified on Windows 10 & 11 (Issue #3 audit, Q5=B).
 }
 
 void EtwSessionManager::handle_dwm_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
-    rec.category = static_cast<uint16_t>(EventCategory::DWM_GLITCH);
+    const DwmGlitchSchema& schema = dwm_glitch_schema_;
+    const uint8_t ev_ver = p_event->EventHeader.EventDescriptor.Version;
+    const uint16_t data_len = p_event->UserDataLength;
 
-    const double vblank_ms = (trigger_engine_.vblank_interval_ms() > 0.0) 
-        ? trigger_engine_.vblank_interval_ms() 
-        : DEFAULT_60HZ_VBLANK_MS;
-    uint32_t glitch_type = 0;
-    uint32_t missed_vblanks = 0;
-    if (p_event->UserDataLength >= 8 && p_event->UserData) {
-        const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
-        std::memcpy(&glitch_type, raw + 0, sizeof(uint32_t));
-        std::memcpy(&missed_vblanks, raw + 4, sizeof(uint32_t));
+    auto latch_dwm_drift = [&]() noexcept {
+        bool expected = false;
+        if (dwm_layout_drift_latched_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            dwm_layout_drift_event_id_.store(ctx.event_id, std::memory_order_relaxed);
+            dwm_layout_drift_version_.store(ev_ver, std::memory_order_relaxed);
+            dwm_layout_drift_len_.store(data_len, std::memory_order_relaxed);
+            dwm_layout_drift_pending_.store(true, std::memory_order_release);
+        }
+    };
+
+    // Fail closed on any schema, version, header, pointer, or length mismatch (never synthesize a fake stall).
+    if (!schema.valid ||
+        (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0 ||
+        p_event->UserData == nullptr ||
+        ev_ver != schema.expected_version ||
+        data_len < schema.min_payload_len ||
+        static_cast<size_t>(schema.offset_induced) + sizeof(uint32_t) > data_len ||
+        static_cast<size_t>(schema.offset_tglitch) + sizeof(uint64_t) > data_len ||
+        static_cast<size_t>(schema.offset_qpc_frequency) + sizeof(uint64_t) > data_len ||
+        static_cast<size_t>(schema.offset_qpc_period) + sizeof(uint64_t) > data_len) {
+        latch_dwm_drift();
+        return;
     }
-    rec.auxiliary_data = glitch_type;
-    const double raw_dur_ms = (missed_vblanks >= 1) ? (missed_vblanks * vblank_ms) : vblank_ms;
-    const double dur_ms = std::clamp(
-        raw_dur_ms,
-        DWM_MIN_GLITCH_DURATION_US / 1000.0,
-        static_cast<double>(KERNEL_SINGLE_EVENT_CAP_US) / 1000.0);
-    rec.duration_us = static_cast<uint32_t>(dur_ms * 1000.0);
 
-    bool is_dedup = false;
-    const uint64_t dedup_window_qpc = ms_to_qpc_delta(DWM_DEDUP_WINDOW_MS, qpc_freq_);
-    for (size_t i = 0; i < DWM_DEDUP_BUFFER_SIZE; ++i) {
-        uint64_t recent_ts = recent_dwm_glitches_qpc_[i].load(std::memory_order_acquire);
-        if (recent_ts > 0) {
-            const uint64_t delta_qpc = (ctx.timestamp >= recent_ts) ? (ctx.timestamp - recent_ts) : (recent_ts - ctx.timestamp);
-            if (delta_qpc < dedup_window_qpc) {
-                is_dedup = true;
-                break;
-            }
+    const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
+    uint32_t induced = 0;
+    uint64_t t_glitch_qpc = 0;
+    uint64_t ev_qpc_freq = 0;
+    uint64_t ev_qpc_period = 0;
+    std::memcpy(&induced, raw + schema.offset_induced, sizeof(uint32_t));
+    std::memcpy(&t_glitch_qpc, raw + schema.offset_tglitch, sizeof(uint64_t));
+    std::memcpy(&ev_qpc_freq, raw + schema.offset_qpc_frequency, sizeof(uint64_t));
+    std::memcpy(&ev_qpc_period, raw + schema.offset_qpc_period, sizeof(uint64_t));
+
+    constexpr uint64_t MIN_PLAUSIBLE_QPC_FREQ = 100'000ULL;        // 100 kHz
+    constexpr uint64_t MAX_PLAUSIBLE_QPC_FREQ = 10'000'000'000ULL; // 10 GHz
+    if (ev_qpc_freq != 0 &&
+        (ev_qpc_freq < MIN_PLAUSIBLE_QPC_FREQ || ev_qpc_freq > MAX_PLAUSIBLE_QPC_FREQ)) {
+        latch_dwm_drift();
+        return;
+    }
+    const uint64_t freq = (ev_qpc_freq > 0) ? ev_qpc_freq : qpc_freq_;
+    if (freq == 0) {
+        latch_dwm_drift();
+        return;
+    }
+
+    double vblank_ms = (trigger_engine_.vblank_interval_ms() > 0.0)
+        ? trigger_engine_.vblank_interval_ms()
+        : DEFAULT_60HZ_VBLANK_MS;
+    if (ev_qpc_period > 0) {
+        const double ev_vb_ms = (static_cast<double>(ev_qpc_period) * 1000.0) / static_cast<double>(freq);
+        if (std::isfinite(ev_vb_ms) && ev_vb_ms >= 0.5 && ev_vb_ms <= 100.0) {
+            vblank_ms = ev_vb_ms;
         }
     }
 
+    const double dur_ms = (static_cast<double>(t_glitch_qpc) * 1000.0) / static_cast<double>(freq);
+    if (!std::isfinite(dur_ms) || dur_ms < 0.0 || dur_ms > dwm_layout::schedule_glitch::MAX_PLAUSIBLE_GLITCH_MS) {
+        latch_dwm_drift();
+        return;
+    }
+
+    const uint32_t missed_vblanks = (vblank_ms > 0.0 && dur_ms > 0.0)
+        ? static_cast<uint32_t>(std::floor((dur_ms / vblank_ms) + 0.05))
+        : 0U;
+    const uint32_t vblank_us = static_cast<uint32_t>(std::clamp(vblank_ms * 1000.0, 0.0, 1'000'000.0));
+    const double clamped_dur_ms = std::min(dur_ms, static_cast<double>(KERNEL_SINGLE_EVENT_CAP_US) / 1000.0);
+
+    rec.category = static_cast<uint16_t>(EventCategory::DWM_GLITCH);
+    rec.duration_us = static_cast<uint32_t>(clamped_dur_ms * 1000.0);
+    rec.auxiliary_data = missed_vblanks;
+    rec.payload.dwm.missed_vblanks = missed_vblanks;
+    rec.payload.dwm.vblank_us = vblank_us;
+
+    // Q1=B: Induced glitches are diagnostic-only (NDJSON), never FlightRecorder or TriggerEngine.
+    if (induced != 0) {
+        emit_ndjson_only(rec);
+        return;
+    }
+
+    // Sub-minimum / zero-vblank glitches must not pollute the dedup ring or fire triggers.
+    if (missed_vblanks == 0 || rec.duration_us < DWM_MIN_GLITCH_DURATION_US) {
+        emit_ndjson_only(rec);
+        return;
+    }
+
+    // Q3=A: Single-consumer peak-retaining 50 ms deduplication (user_consumer_thread_ only).
+    // Full-ring scan avoids early-break escalation against a smaller slot when out-of-order events arrive.
+    const uint64_t dedup_window_qpc = ms_to_qpc_delta(DWM_DEDUP_WINDOW_MS, qpc_freq_);
+    size_t best_idx = DWM_DEDUP_BUFFER_SIZE;
+    uint32_t max_in_window_dur = 0;
+    for (size_t i = 0; i < DWM_DEDUP_BUFFER_SIZE; ++i) {
+        const DwmDedupEntry& entry = recent_dwm_glitches_[i];
+        if (entry.timestamp_qpc > 0) {
+            const uint64_t delta_qpc = (ctx.timestamp >= entry.timestamp_qpc)
+                ? (ctx.timestamp - entry.timestamp_qpc)
+                : (entry.timestamp_qpc - ctx.timestamp);
+            if (delta_qpc < dedup_window_qpc) {
+                if (best_idx == DWM_DEDUP_BUFFER_SIZE || entry.duration_us >= max_in_window_dur) {
+                    max_in_window_dur = entry.duration_us;
+                    best_idx = i;
+                }
+            }
+        }
+    }
+    bool is_dedup = false;
+    bool escalated = false;
+    if (best_idx != DWM_DEDUP_BUFFER_SIZE) {
+        if (rec.duration_us <= max_in_window_dur) {
+            is_dedup = true;
+        } else {
+            recent_dwm_glitches_[best_idx] = { ctx.timestamp, rec.duration_us };
+            escalated = true;
+        }
+    }
+
+    // Q4=A: Deduplicated events go to NDJSON only, never FlightRecorder.
     if (is_dedup) {
         rec.flags |= EventFlags::DWM_GLITCH_DEDUPLICATED;
-    } else {
-        uint32_t slot = (recent_dwm_glitch_idx_.fetch_add(1, std::memory_order_relaxed)) & (DWM_DEDUP_BUFFER_SIZE - 1);
-        recent_dwm_glitches_qpc_[slot].store(ctx.timestamp, std::memory_order_release);
+        emit_ndjson_only(rec);
+        return;
+    }
+
+    if (!escalated) {
+        const uint32_t slot = (recent_dwm_glitch_idx_++) & (DWM_DEDUP_BUFFER_SIZE - 1);
+        recent_dwm_glitches_[slot] = { ctx.timestamp, rec.duration_us };
     }
 
     emit_event(rec, true, RingLane::USER);
-
-    if (!is_dedup && missed_vblanks >= 1) {
-        trigger_engine_.on_dwm_glitch(ctx.pid, ctx.tid, missed_vblanks, dur_ms, ctx.timestamp, ctx.cpu);
-    }
+    trigger_engine_.on_dwm_glitch(ctx.pid, ctx.tid, missed_vblanks, clamped_dur_ms, ctx.timestamp, ctx.cpu, vblank_ms);
 }
 
 void EtwSessionManager::handle_power_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
-    if (ctx.event_id == 37) {
+    // Verified LongCapInfo37Args (Microsoft-Windows-Kernel-Processor-Power Task 7, Id 37, Op 0, Ver 0/1):
+    //   @0 Group (UINT16), @2 Number (UINT8), @3 CapDurationInSeconds (UINT32),
+    //   @7 PpcChanges (UINT32), @11 TpcChanges (UINT32), @15 PccChanges (UINT32) — 19 bytes total.
+    const auto& desc = p_event->EventHeader.EventDescriptor;
+    if (ctx.event_id == 37 && desc.Task == 7 && desc.Opcode == 0 && desc.Version <= 1) {
         rec.category = static_cast<uint16_t>(EventCategory::THERMAL_THROTTLE);
-        uint32_t core_number = 0;
-        uint32_t cap_duration_sec = 0;
         bool data_ok = false;
-        if (p_event->UserDataLength >= 24 && p_event->UserData) {
+        if (p_event->UserDataLength >= 19 && p_event->UserData) {
             const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
-            std::memcpy(&core_number, raw + 4, sizeof(uint32_t));
-            std::memcpy(&cap_duration_sec, raw + 8, sizeof(uint32_t));
-            if (core_number <= 1024 && cap_duration_sec <= 86400) {
-                rec.cpu_index = static_cast<uint8_t>(std::min(core_number, 255U));
+            uint16_t group = 0;
+            uint8_t proc_number = 0;
+            uint32_t cap_duration_sec = 0;
+            std::memcpy(&group, raw + 0, sizeof(uint16_t));
+            std::memcpy(&proc_number, raw + 2, sizeof(uint8_t));
+            std::memcpy(&cap_duration_sec, raw + 3, sizeof(uint32_t));
+            if (cap_duration_sec > 0 && cap_duration_sec <= 86400) {
+                const uint32_t flat_core = (static_cast<uint32_t>(group) * 64U) + proc_number;
+                rec.cpu_index = static_cast<uint8_t>(std::min(flat_core, 255U));
                 rec.auxiliary_data = cap_duration_sec;
                 rec.duration_us = 0;
                 data_ok = true;
@@ -138,16 +219,18 @@ bool extract_antimalware_stop_path(PEVENT_RECORD p_event, uint16_t event_id, wch
     const uint8_t* data = static_cast<const uint8_t*>(p_event->UserData);
     const size_t len = p_event->UserDataLength;
     const uint8_t ver = p_event->EventHeader.EventDescriptor.Version;
-    const size_t ptr_size = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) ? 8 : 4;
+    const uint16_t task = p_event->EventHeader.EventDescriptor.Task;
+    const bool is_32bit = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
+    const size_t ptr_size = is_32bit ? 4U : 8U;
 
     size_t path_byte_offset = SIZE_MAX;
-    if (event_id == 6) {
+    if (event_id == 6 && task == 4 && ver == 1) {
         // StreamScanRequestTask Stop (v1): Id (4B), Path (UnicodeString)
         if (len >= 4 + sizeof(wchar_t)) path_byte_offset = 4;
-    } else if (event_id == 31 || event_id == 33) {
-        // UfsScanFileTask / UfsScanProcTask Stop (v2/v3): EngineId (Pointer), FilePath (UnicodeString)
-        if (ver >= 2 && len >= ptr_size + sizeof(wchar_t)) path_byte_offset = ptr_size;
-    } else if (event_id == 2) {
+    } else if ((event_id == 31 && task == 17) || (event_id == 33 && task == 18)) {
+        // UfsScanFileTask / UfsScanProcTask Stop (v2/v3; v1 is GenericMessageTask Op=33)
+        if (ver >= 2 && ver <= 3 && len >= ptr_size + sizeof(wchar_t)) path_byte_offset = ptr_size;
+    } else if (event_id == 2 && task == 1 && ver >= 1 && ver <= 3) {
         // ScanRequestTask Stop (v1/v2/v3):
         // [EngineId (ptr, v2+)], Id (1B), Type (AnsiString), Flags/Source/Count (12B), FirstResourceType (UnicodeString), FirstResourcePath (UnicodeString)
         size_t off = (ver >= 2) ? ptr_size : 0;
@@ -217,16 +300,28 @@ bool extract_antimalware_stop_path(PEVENT_RECORD p_event, uint16_t event_id, wch
 } // namespace
 
 void EtwSessionManager::handle_antimalware_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
+    const auto& desc = p_event->EventHeader.EventDescriptor;
+    const uint16_t task = desc.Task;
+    // Filter to confirmed Defender scan tasks (1=ScanRequest, 4=StreamScanRequest, 17=UfsScanFile, 18=UfsScanProc).
+    const bool is_scan_task = (task == 1 || task == 4 || task == 17 || task == 18);
+    if (!is_scan_task) {
+        return;
+    }
+
     rec.category = static_cast<uint16_t>(EventCategory::ANTIMALWARE_SCAN);
 
-    uint64_t scan_key = 0;
+    uint64_t base_key = 0;
     const auto& act = p_event->EventHeader.ActivityId;
     if (!IsEqualGUID(act, GUID_NULL)) {
-        scan_key = activity_id_to_key(act);
+        base_key = activity_id_to_key(act);
     }
-    if (scan_key == 0) {
-        scan_key = (static_cast<uint64_t>(ctx.pid) << 32) | (ctx.tid != 0 ? ctx.tid : 1);
+    if (base_key == 0) {
+        base_key = (static_cast<uint64_t>(ctx.pid) << 32) | (ctx.tid != 0 ? ctx.tid : 1);
     }
+    // Mix task (shared by Start/Stop) to isolate nested scan tasks sharing an ActivityId or thread,
+    // but NEVER event_id (Start/Stop use different IDs: 1/2, 5/6, 30/31, 32/33).
+    uint64_t scan_key = base_key ^ (static_cast<uint64_t>(task) * 0x9E3779B97F4A7C15ULL);
+    if (scan_key == 0) scan_key = base_key;
 
     if (ctx.opcode == 1) { // win:Start
         in_flight_scans_.insert(scan_key, { ctx.timestamp, ctx.pid, ctx.tid });

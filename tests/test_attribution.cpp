@@ -1007,6 +1007,33 @@ static void test_classify_severity_non_finite_guards() {
     std::cout << "  -> classify_severity non-finite guards (C2-12) PASSED.\n";
 }
 
+static void test_dwm_mixed_refresh_severity_classification() {
+    using stuttometer::MetricSeverity;
+    using stuttometer::TriggerInfo;
+    using stuttometer::TriggerReason;
+    using stuttometer::TriggerSource;
+
+    // 200 Hz glitch (5.0 ms vblank, 3 missed = 15.0 ms, 3.0x) on 60 Hz primary (16.67 ms) -> DANGER
+    TriggerInfo t200{};
+    t200.source = TriggerSource::DWM_GLITCH;
+    t200.reason = TriggerReason::DWM_COMPOSITOR_GLITCH;
+    t200.baseline_avg_ms = 5.0;
+    t200.duration_ms = 15.0;
+    t200.spike_ratio = 3.0;
+    STUTTO_ASSERT(stuttometer::classify_severity(t200, 16.67) == MetricSeverity::DANGER);
+
+    // 60 Hz 2-vblank glitch (16.67 ms vblank, 33.34 ms, 2.0x) on 200 Hz primary (5.0 ms) -> WARNING
+    TriggerInfo t60{};
+    t60.source = TriggerSource::DWM_GLITCH;
+    t60.reason = TriggerReason::DWM_COMPOSITOR_GLITCH;
+    t60.baseline_avg_ms = 16.67;
+    t60.duration_ms = 33.34;
+    t60.spike_ratio = 2.0;
+    STUTTO_ASSERT(stuttometer::classify_severity(t60, 5.0) == MetricSeverity::WARNING);
+
+    std::cout << "  -> classify_severity mixed-refresh DWM_GLITCH PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Attribution Unit Tests ===\n";
     try {
@@ -1020,6 +1047,7 @@ int main() {
         test_cswitch_initiation_attribution_names_preemptor();
         test_cswitch_resumption_unresolved_preemptor_does_not_blame_victim();
         test_classify_severity_non_finite_guards();
+        test_dwm_mixed_refresh_severity_classification();
         std::cout << ">>> All Attribution tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

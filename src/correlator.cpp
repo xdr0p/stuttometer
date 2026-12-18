@@ -1,4 +1,5 @@
 #include "stuttometer/correlator.hpp"
+#include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/severity_scales.hpp"
 #include "stuttometer/internal/judder_thresholds.hpp"
 #include "stuttometer/internal/transition_thresholds.hpp"
@@ -16,6 +17,30 @@
 namespace stuttometer {
 
 namespace detail {
+
+[[nodiscard]] inline double resolve_dwm_record_vblank_ms(
+    const EtwEventRecord& rec, double fallback_vblank_ms
+) noexcept {
+    if (rec.payload.dwm.vblank_us >= 500 && rec.payload.dwm.vblank_us <= 100'000) {
+        return static_cast<double>(rec.payload.dwm.vblank_us) / 1000.0;
+    }
+    return (std::isfinite(fallback_vblank_ms) && fallback_vblank_ms > 0.0)
+        ? fallback_vblank_ms
+        : DEFAULT_60HZ_VBLANK_MS;
+}
+
+[[nodiscard]] inline uint32_t resolve_dwm_record_missed_vblanks(
+    const EtwEventRecord& rec, double ref_vblank_ms
+) noexcept {
+    if (rec.payload.dwm.missed_vblanks > 0) {
+        return rec.payload.dwm.missed_vblanks;
+    }
+    if (!std::isfinite(ref_vblank_ms) || ref_vblank_ms <= 0.0 || rec.duration_us == 0) {
+        return 0;
+    }
+    const double ratio = (static_cast<double>(rec.duration_us) / 1000.0) / ref_vblank_ms;
+    return saturating_double_to_u32(std::floor(ratio + 0.05));
+}
 
 // ── Scoring primitives: constexpr, zero-allocation, branch-free ──────────
 
@@ -254,7 +279,10 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
             return rel;
         }
 
-        const MetricSeverity abs = compute_duration_severity_fallback(trigger.duration_ms, vblank_ref);
+        const double abs_ref_ms = (trigger.source == TriggerSource::DWM_GLITCH)
+            ? trigger.baseline_avg_ms
+            : vblank_ref;
+        const MetricSeverity abs = compute_duration_severity_fallback(trigger.duration_ms, abs_ref_ms);
         // Safety property: std::min(rel, abs) is monotonically <= the legacy severity.
         // It suppresses sub-cadence micro-wobbles while preserving multi-frame stalls.
         return std::min(rel, abs);
@@ -310,8 +338,9 @@ AttributionResult compute_attribution(const DiagnosticReport& report, uint32_t c
             pid = report.trigger.target_pid;
             process = report.target_process.empty() ? "Target Process" : report.target_process;
         } else if (h == "dwm_compositor_stall") {
-            pid = (cached_dwm_pid != 0) ? cached_dwm_pid : 4;
-            process = (cached_dwm_pid != 0) ? "dwm.exe" : "dwm.exe (unresolved, System)";
+            const uint32_t dwm_pid = (ev_pid != 0) ? ev_pid : cached_dwm_pid;
+            pid = (dwm_pid != 0) ? dwm_pid : 4;
+            process = (dwm_pid != 0) ? "dwm.exe" : "dwm.exe (unresolved, System)";
         } else if (h == "page_fault_stall" || h == "vram_exhaustion_paging_stall" || h == "virtual_memory_allocation_stall") {
             // NOTE: attribution_tag_for_hypothesis() returns GAME_ENGINE as the default for
             // these three hypotheses, but the actual attribution is PID-dependent at runtime.
@@ -486,12 +515,19 @@ DiagnosticReport CorrelationEngine::correlate(
             case EventCategory::DXGKRNL_VSYNCDPC:
                 ++report.event_counts.dxgkrnl_vsyncdpc;
                 break;
-            case EventCategory::DWM_GLITCH:
+            case EventCategory::DWM_GLITCH: {
                 ++report.event_counts.dwm_glitch;
-                if (overlaps_corr_window && rec.duration_us > 0 && !(rec.flags & EventFlags::DWM_GLITCH_DEDUPLICATED)) {
+                const double dwm_ref_vb_ms = detail::resolve_dwm_record_vblank_ms(rec, report.hardware_vblank_ms);
+                const uint32_t dwm_missed = detail::resolve_dwm_record_missed_vblanks(rec, dwm_ref_vb_ms);
+                // Tighter post-boundary gating for DWM_GLITCH only (do not alter global overlaps_corr_window for PSO overlap).
+                const bool dwm_in_corr_window = (offset_ms <= corr_post_limit_ms + dwm_ref_vb_ms);
+                if (dwm_in_corr_window && rec.duration_us > 0 &&
+                    !(rec.flags & EventFlags::DWM_GLITCH_DEDUPLICATED) &&
+                    dwm_missed >= thresholds_.dwm_min_missed_vblanks) {
                     dwm_candidates.push_back({ rec, offset_ms });
                 }
                 break;
+            }
             case EventCategory::DPC:
                 ++report.event_counts.dpc;
                 if (overlaps_corr_window && rec.duration_us >= thresholds_.dpc_threshold_us) {
@@ -862,7 +898,15 @@ DiagnosticReport CorrelationEngine::correlate(
             [&](const MemVirtualAllocCandidate& c){ return is_target_pid_relevant(c.record.pid) && size_dominant(c.record.auxiliary_data, thresholds_.mem_alloc_threshold_mb); })
         || std::any_of(mem_trim_candidates.begin(), mem_trim_candidates.end(),
             [&](const MemTrimCandidate& c){ return is_target_pid_relevant(c.record.pid) && size_dominant(c.record.auxiliary_data, thresholds_.mem_trim_threshold_mb); })
-        || !dwm_candidates.empty()
+        || std::any_of(dwm_candidates.begin(), dwm_candidates.end(),
+            [&](const DwmCandidate& c) {
+                const double ref_vb_ms = detail::resolve_dwm_record_vblank_ms(c.record, report.hardware_vblank_ms);
+                const uint32_t missed = detail::resolve_dwm_record_missed_vblanks(c.record, ref_vb_ms);
+                const double dur_ms = static_cast<double>(c.record.duration_us) / 1000.0;
+                const bool dominant = (missed >= 2) || (dur_ms >= k * ref_vb_ms);
+                const bool adjacent = (c.offset_ms >= -(trigger.duration_ms + ref_vb_ms)) && (c.offset_ms <= ref_vb_ms);
+                return dominant && adjacent;
+            })
         || thermal.detected;
 
     if (is_gpu_candidate && 
@@ -930,20 +974,33 @@ DiagnosticReport CorrelationEngine::correlate(
         });
 
         double effective_dur_ms = trigger.duration_ms;
-        if (trigger.source != TriggerSource::DWM_GLITCH && !dwm_candidates.empty()) {
-            effective_dur_ms = dwm_candidates.front().record.duration_us / 1000.0;
+        double ref_vblank_ms = (report.hardware_vblank_ms > 0.0) ? report.hardware_vblank_ms : DEFAULT_60HZ_VBLANK_MS;
+        double dwm_offset_ms = 0.0;
+        if (trigger.source == TriggerSource::DWM_GLITCH) {
+            // Prefer the triggering event's own display vblank (set by on_dwm_glitch from qpcPeriod/qpcFrequency)
+            // so mixed-refresh multi-monitor glitches are never scored against another display's vblank.
+            if (std::isfinite(trigger.baseline_avg_ms) &&
+                trigger.baseline_avg_ms >= 0.5 && trigger.baseline_avg_ms <= 100.0) {
+                ref_vblank_ms = trigger.baseline_avg_ms;
+            } else if (!dwm_candidates.empty()) {
+                ref_vblank_ms = detail::resolve_dwm_record_vblank_ms(dwm_candidates.front().record, ref_vblank_ms);
+            }
+        } else if (!dwm_candidates.empty()) {
+            const auto& worst = dwm_candidates.front();
+            effective_dur_ms = worst.record.duration_us / 1000.0;
+            dwm_offset_ms = worst.offset_ms;
+            ref_vblank_ms = detail::resolve_dwm_record_vblank_ms(worst.record, ref_vblank_ms);
         }
 
-        const double ref_vblank_ms = (trigger.baseline_avg_ms > 0.0) 
-            ? trigger.baseline_avg_ms 
-            : ((report.hardware_vblank_ms > 0.0) ? report.hardware_vblank_ms : DEFAULT_60HZ_VBLANK_MS);
         const double duration_severity = detail::severity_linear(effective_dur_ms, detail::severity::DWM_REF_VBLANK_MULTIPLIER * ref_vblank_ms);
-        const double confidence = detail::confidence_weighted(0.50, 0.50, 0.75, 0.25, duration_severity);
+        const double temporal_proximity = detail::proximity_decay(dwm_offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
+        // Evaluates to the exact calibrated 0.50 + 0.25 * duration_severity at offset_ms == 0.0.
+        const double confidence = std::clamp(0.35 + 0.25 * duration_severity + 0.15 * temporal_proximity, 0.35, 0.75);
 
         Diagnosis diag;
         diag.hypothesis = "dwm_compositor_stall";
         diag.confidence = confidence;
-        diag.factors = { duration_severity, 0.0, 0.0 };
+        diag.factors = { duration_severity, 0.0, temporal_proximity };
 
         std::stringstream ss;
         ss << "Desktop Window Manager (DWM) compositor frame drop detected ("
@@ -962,7 +1019,10 @@ DiagnosticReport CorrelationEngine::correlate(
             auto ev = base_evidence(cand.record, cand.offset_ms, "DWM_GLITCH");
             ev.driver_module = "dwm.exe / dwmcore.dll";
             ev.routine_address = "0x0000000000000000";
-            ev.extra_info = "GlitchType: " + std::to_string(cand.record.auxiliary_data);
+            const uint32_t mv = (cand.record.payload.dwm.missed_vblanks > 0)
+                ? cand.record.payload.dwm.missed_vblanks
+                : static_cast<uint32_t>(cand.record.auxiliary_data);
+            ev.extra_info = "Missed vblanks: " + std::to_string(mv);
             diag.evidence.push_back(std::move(ev));
         }
 

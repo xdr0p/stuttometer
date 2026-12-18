@@ -73,7 +73,7 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
         }
         const bool data_ok =
             (unpack_res == DpcUnpackResult::Ok) &&
-            (initial_time > 0 || routine > 0);
+            (initial_time > 0);
 
         if (data_ok) {
             rec.payload.routine_addr = routine;
@@ -104,13 +104,15 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
     }
 
     if (ctx.opcode == 46 || (d.Task == 7 && ctx.opcode == 2)) { // Sampled Profile
-        rec.category = static_cast<uint16_t>(EventCategory::PROFILE);
-        if (p_event->UserDataLength >= sizeof(uint64_t) && p_event->UserData) {
-            uint64_t ip = 0;
-            std::memcpy(&ip, p_event->UserData, sizeof(uint64_t));
-            rec.payload.routine_addr = ip;
-            rec.auxiliary_data = ip;
+        if ((p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0 ||
+            p_event->UserDataLength < sizeof(uint64_t) || p_event->UserData == nullptr) {
+            return;
         }
+        rec.category = static_cast<uint16_t>(EventCategory::PROFILE);
+        uint64_t ip = 0;
+        std::memcpy(&ip, p_event->UserData, sizeof(uint64_t));
+        rec.payload.routine_addr = ip;
+        rec.auxiliary_data = ip;
         emit_event(rec);
     }
 }

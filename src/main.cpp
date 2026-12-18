@@ -337,7 +337,7 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
             }
         };
         warn_provider(ps.dxgi_enabled, etw_config.enable_dxgi, "DXGI");
-        warn_provider(ps.audio_enabled, etw_config.enable_audio, "Audio");
+        // Audio Event ID 11 disabled pending live verification of Event ID 19 (Q5=B).
         warn_provider(ps.dxgkrnl_enabled, etw_config.enable_dxgkrnl, "DxgKrnl");
         warn_provider(ps.dwm_core_enabled, etw_config.enable_dwm_core, "DWM-Core");
         warn_provider(ps.kernel_dpc_enabled, etw_config.enable_kernel_dpc, "Kernel DPC/ISR");

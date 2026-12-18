@@ -20,6 +20,7 @@
 #include "trigger_engine.hpp"
 #include "fixed_table.hpp"
 #include "internal/set_associative_cache.hpp"
+#include "internal/dwm_layout.hpp"
 #include "privilege_utils.hpp"
 #include "correlator.hpp"
 
@@ -42,7 +43,7 @@ inline constexpr GUID DWM_CORE_PROVIDER_GUID = {
 };
 
 inline constexpr GUID SYSTEM_TRACE_CONTROL_GUID = {
-    0x9E814069, 0x11A2, 0x47AE, { 0x99, 0xCC, 0x61, 0x04, 0x4B, 0x1E, 0x3E, 0x7C }
+    0x9E814AAD, 0x3204, 0x11D2, { 0x9A, 0x82, 0x00, 0x60, 0x08, 0xA8, 0x69, 0x39 }
 };
 
 inline constexpr GUID PERFINFO_GUID = {
@@ -629,6 +630,7 @@ private:
 
     void active_flush_worker_loop();
     void drain_hotpath_warnings();
+    bool validate_dwm_glitch_schema(DwmGlitchSchema& out_schema) noexcept;
     void user_trace_consumer_loop();
     void kernel_trace_consumer_loop();
 
@@ -642,8 +644,15 @@ private:
     alignas(64) std::atomic<uint64_t> user_last_processed_qpc_{0};
     alignas(64) std::atomic<uint64_t> kernel_last_processed_qpc_{0};
     alignas(64) std::atomic<uint64_t> test_last_processed_qpc_{0};
-    std::atomic<uint64_t> recent_dwm_glitches_qpc_[DWM_DEDUP_BUFFER_SIZE]{};
-    std::atomic<uint32_t> recent_dwm_glitch_idx_{0};
+
+    // Single-consumer (user_consumer_thread_) peak-retaining 50 ms dedup ring for DWM SCHEDULE_GLITCH.
+    struct DwmDedupEntry {
+        uint64_t timestamp_qpc{0};
+        uint32_t duration_us{0};
+    };
+    DwmDedupEntry recent_dwm_glitches_[DWM_DEDUP_BUFFER_SIZE]{};
+    uint32_t recent_dwm_glitch_idx_{0};
+    DwmGlitchSchema dwm_glitch_schema_{};
     std::atomic<uint64_t> sync_time_utc_{0};
     std::atomic<uint64_t> sync_time_qpc_{0};
     std::atomic<uint64_t> sync_time_seq_{0};
@@ -679,6 +688,12 @@ private:
     std::atomic<bool> process_start_layout_drift_pending_{false};
     std::atomic<uint8_t> process_start_layout_drift_version_{0};
     std::atomic<uint16_t> process_start_layout_drift_len_{0};
+
+    std::atomic<bool> dwm_layout_drift_latched_{false};
+    std::atomic<bool> dwm_layout_drift_pending_{false};
+    std::atomic<uint16_t> dwm_layout_drift_event_id_{0};
+    std::atomic<uint8_t> dwm_layout_drift_version_{0};
+    std::atomic<uint16_t> dwm_layout_drift_len_{0};
 
     std::atomic<bool> user_consumer_failed_{false};
     std::atomic<bool> kernel_consumer_failed_{false};

@@ -40,6 +40,7 @@ struct CorrelatorThresholds {
     uint32_t mem_alloc_threshold_mb{16};   // 16 MB
     uint32_t mem_trim_threshold_mb{4};     // 4 MB
     uint32_t mem_physical_latency_us{1000};// 1000 us (1 ms)
+    uint32_t dwm_min_missed_vblanks{2};    // Minimum missed vblanks for DWM_GLITCH correlation
 };
 
 struct ProviderContext {

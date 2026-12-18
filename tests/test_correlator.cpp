@@ -3499,6 +3499,70 @@ int main() {
             std::cout << "  -> CSwitch switch-out core_cswitch_preempt_us isolation PASSED.\n";
         }
 
+        // Mixed-refresh DWM_GLITCH scoring, non-adjacent DWM non-veto, and malformed saturation guard
+        {
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t trig_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(300.0, qpc_freq);
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::CorrelateOptions opts{};
+            opts.hardware_vblank_ms = 5.0; // 200 Hz primary
+
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+
+            // 1. DWM_GLITCH trigger on 60 Hz secondary (33.3ms, baseline_avg_ms=16.67) -> ~0.667, NOT 0.75
+            stuttometer::TriggerInfo trig_dwm{};
+            trig_dwm.source = stuttometer::TriggerSource::DWM_GLITCH;
+            trig_dwm.reason = stuttometer::TriggerReason::DWM_COMPOSITOR_GLITCH;
+            trig_dwm.trigger_timestamp_qpc = trig_qpc;
+            trig_dwm.duration_ms = 33.3;
+            trig_dwm.baseline_avg_ms = 16.67;
+            trig_dwm.glitch_count = 2;
+            auto rep_dwm = correlator.correlate({}, trig_dwm, qpc_freq, opts, pctx);
+            STUTTO_ASSERT(!rep_dwm.diagnoses.empty());
+            STUTTO_ASSERT(rep_dwm.diagnoses[0].hypothesis == "dwm_compositor_stall");
+            STUTTO_ASSERT(rep_dwm.diagnoses[0].confidence >= 0.65 && rep_dwm.diagnoses[0].confidence <= 0.68);
+
+            // 2. Non-adjacent DWM candidate (-150ms) does NOT veto gpu_pipeline_stall
+            stuttometer::TriggerInfo trig_dxgi{};
+            trig_dxgi.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig_dxgi.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+            trig_dxgi.trigger_timestamp_qpc = trig_qpc;
+            trig_dxgi.duration_ms = 30.0;
+            trig_dxgi.target_pid = 4242;
+
+            stuttometer::EtwEventRecord dwm_far{};
+            dwm_far.category = static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH);
+            dwm_far.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(150.0, qpc_freq);
+            dwm_far.duration_us = 20000;
+            dwm_far.payload.dwm = { 4, 5000 };
+            auto rep_far = correlator.correlate({dwm_far}, trig_dxgi, qpc_freq, opts, pctx);
+            bool saw_gpu_far = false;
+            for (const auto& d : rep_far.diagnoses) {
+                if (d.hypothesis == "gpu_pipeline_stall") saw_gpu_far = true;
+            }
+            STUTTO_ASSERT(saw_gpu_far);
+
+            // 3. Adjacent >=2-vblank DWM candidate DOES veto gpu_pipeline_stall
+            stuttometer::EtwEventRecord dwm_near = dwm_far;
+            dwm_near.qpc_timestamp = trig_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+            auto rep_near = correlator.correlate({dwm_near}, trig_dxgi, qpc_freq, opts, pctx);
+            for (const auto& d : rep_near.diagnoses) {
+                STUTTO_ASSERT(d.hypothesis != "gpu_pipeline_stall");
+            }
+
+            // 4. Malformed DWM record (missed_vblanks=0, vblank_us=1, duration_us=UINT32_MAX) -> no UB
+            stuttometer::EtwEventRecord dwm_bad{};
+            dwm_bad.category = static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH);
+            dwm_bad.qpc_timestamp = trig_qpc;
+            dwm_bad.duration_us = UINT32_MAX;
+            dwm_bad.payload.dwm = { 0, 1 };
+            auto rep_bad = correlator.correlate({dwm_bad}, trig_dxgi, qpc_freq, opts, pctx);
+            STUTTO_ASSERT(!rep_bad.diagnoses.empty());
+            std::cout << "  -> Mixed-refresh DWM scoring, non-adjacent non-veto & UB guard PASSED.\n";
+        }
+
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

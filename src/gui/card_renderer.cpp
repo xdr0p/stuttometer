@@ -766,7 +766,7 @@ static void draw_card(
         fill_rounded_rect(g, rc_pulse, 3.0f * s, &spike_br, nullptr);
 
         RectF rc_msg(pg.plot_x, pg.plot_y + pg.plot_h + 4.0f * s, pg.plot_w, 16.0f * s);
-        std::wstring msg = L"Audio buffer underrun captured via Microsoft-Windows-Audio (Event ID 11)";
+        std::wstring msg = L"Audio buffer underrun captured via Microsoft-Windows-Audio";
         g.DrawString(msg.c_str(), -1, &font_regular, rc_msg, &fmt_center, &br_muted);
     } else {
         // ---- Normal frametime timeline ----

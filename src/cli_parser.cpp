@@ -163,7 +163,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     app.add_flag("--transition-salience,!--no-transition-salience", enable_transition_salience,
         "Suppress loading-screen & state-transition stutters from OSD and benchmark totals (default: disabled)")
        ->group("Detection");
-    app.add_flag("--audio-trigger,!--no-audio", enable_audio, "Enable/disable AudioGlitch Event ID 11 trigger")
+    app.add_flag("--audio-trigger,!--no-audio", enable_audio, "Enable/disable audio glitch trigger (currently paused pending Event ID 19 verification)")
        ->group("Detection");
 
     // Group: Thresholds

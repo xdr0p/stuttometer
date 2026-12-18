@@ -550,7 +550,7 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
     );
 }
 
-bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t missed_vblanks, double duration_ms, uint64_t timestamp_qpc, uint8_t cpu_index) noexcept {
+bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t missed_vblanks, double duration_ms, uint64_t timestamp_qpc, uint8_t cpu_index, double event_vblank_ms) noexcept {
     if (!config_.enable_dwm_glitch) {
         return false;
     }
@@ -574,18 +574,22 @@ bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t m
         return false;
     }
 
+    const double vb = (std::isfinite(event_vblank_ms) && event_vblank_ms > 0.0)
+        ? event_vblank_ms
+        : vblank_interval_ms();
+    const double vblank_ms = (vb > 0.0) ? vb : DEFAULT_60HZ_VBLANK_MS;
+    const double spike_ratio = (vblank_ms > 0.0) ? (duration_ms / vblank_ms) : 1.0;
+
     if (missed_vblanks < config_.dwm_min_missed_vblanks) {
         record_filtered_event(
             TriggerSource::DWM_GLITCH,
             TriggerReason::DWM_COMPOSITOR_GLITCH,
-            timestamp_qpc, duration_ms, /*baseline_avg_ms=*/0.0, /*spike_ratio=*/1.0,
+            timestamp_qpc, duration_ms, vblank_ms, spike_ratio,
             effective_pid, effective_tid, cpu_index,
             FilterKind::VBLANK_FLOOR);
         return false;
     }
 
-    const double vb = vblank_interval_ms();
-    const double vblank_ms = (vb > 0.0) ? vb : DEFAULT_60HZ_VBLANK_MS;
     const double jitter_guard = std::max(0.5, vblank_ms * 0.05);
     const double effective_threshold = std::max(1.0, vblank_ms - jitter_guard);
 
@@ -594,13 +598,12 @@ bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t m
             TriggerSource::DWM_GLITCH,
             TriggerReason::DWM_COMPOSITOR_GLITCH,
             timestamp_qpc, duration_ms,
-            /*baseline_avg_ms=*/0.0, /*spike_ratio=*/1.0,
+            vblank_ms, spike_ratio,
             effective_pid, effective_tid, cpu_index,
             FilterKind::VBLANK_FLOOR);
         return false;
     }
 
-    const double spike_ratio = (vblank_ms > 0.0) ? (duration_ms / vblank_ms) : 1.0;
     const double baseline_fps = (vblank_ms > 0.0) ? (1000.0 / vblank_ms) : 60.0;
 
     return initiate_trigger_atomic(

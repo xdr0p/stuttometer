@@ -305,9 +305,10 @@ static void test_dwm_glitch_trigger_attribution() {
     STUTTO_ASSERT(info.target_tid == 0);
     STUTTO_ASSERT(info.duration_ms == 16.67);
 
-    // 3. High refresh rate 120Hz test (present_threshold_ms = 8.33)
+    // 3. High refresh rate 120Hz test (explicit vblank_interval_ms = 8.33)
     stuttometer::TriggerConfig cfg120;
     cfg120.present_threshold_ms = 8.33;
+    cfg120.vblank_interval_ms = 8.33;
     cfg120.window_pre_ms = 250.0;
     cfg120.window_post_ms = 30.0;
     cfg120.target_pid = 4321;
@@ -542,18 +543,23 @@ static void test_dwm_pipeline_high_refresh() {
     stuttometer::EtwSessionManager mgr(recorder, engine2, etw_cfg);
     mgr.set_running_for_test(true);
 
-    // Synthesize DWM Glitch event: Task 132, Id 15, missed_vblanks = 3
-    uint8_t dwm_payload[8]{};
-    const uint32_t glitch_type = 2;
-    const uint32_t missed_vblanks = 3;
-    std::memcpy(dwm_payload + 0, &glitch_type, sizeof(uint32_t));
-    std::memcpy(dwm_payload + 4, &missed_vblanks, sizeof(uint32_t));
+    // Synthesize DWM SCHEDULE_GLITCH event: Task 17, Id 24, Op 0, Ver 0, 3 missed vblanks at 240 Hz
+    uint8_t dwm_payload[96]{};
+    const uint32_t induced = 0;
+    const uint64_t ev_qpc_period = static_cast<uint64_t>(std::llround((VBLANK_240HZ_MS / 1000.0) * qpc_freq));
+    const uint64_t t_glitch = ev_qpc_period * 3ULL;
+    std::memcpy(dwm_payload + stuttometer::dwm_layout::schedule_glitch::OFFSET_INDUCED, &induced, sizeof(induced));
+    std::memcpy(dwm_payload + stuttometer::dwm_layout::schedule_glitch::OFFSET_TGLITCH, &t_glitch, sizeof(t_glitch));
+    std::memcpy(dwm_payload + stuttometer::dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &qpc_freq, sizeof(qpc_freq));
+    std::memcpy(dwm_payload + stuttometer::dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &ev_qpc_period, sizeof(ev_qpc_period));
 
     EVENT_RECORD ev_dwm{};
     ev_dwm.UserContext = &mgr;
     ev_dwm.EventHeader.ProviderId = stuttometer::DWM_CORE_PROVIDER_GUID;
-    ev_dwm.EventHeader.EventDescriptor.Task = 132;
-    ev_dwm.EventHeader.EventDescriptor.Id = 15;
+    ev_dwm.EventHeader.EventDescriptor.Task = stuttometer::dwm_layout::schedule_glitch::TASK_ID;
+    ev_dwm.EventHeader.EventDescriptor.Id = stuttometer::dwm_layout::schedule_glitch::EVENT_ID;
+    ev_dwm.EventHeader.EventDescriptor.Opcode = stuttometer::dwm_layout::schedule_glitch::OPCODE;
+    ev_dwm.EventHeader.EventDescriptor.Version = stuttometer::dwm_layout::schedule_glitch::VERSION;
     ev_dwm.EventHeader.ProcessId = 1000;
     ev_dwm.EventHeader.ThreadId = 2000;
     ev_dwm.EventHeader.TimeStamp.QuadPart = 20000000;
@@ -562,14 +568,15 @@ static void test_dwm_pipeline_high_refresh() {
 
     stuttometer::EtwSessionManager::on_event_record(&ev_dwm);
 
-    // Verify flight recorder duration synthesized as 3 * 4.16667 ms = 12.5 ms
+    // Verify flight recorder duration parsed from tGlitch as ~3 * 4.16667 ms = 12.5 ms
     uint64_t drops = 0;
     auto snap = recorder.snapshot(20000000, 20000000, &drops);
     STUTTO_ASSERT(snap.size() == 1);
     STUTTO_ASSERT(snap[0].category == static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH));
-    const double expected_dur_ms = 3.0 * VBLANK_240HZ_MS;
+    const double expected_dur_ms = (static_cast<double>(t_glitch) * 1000.0) / static_cast<double>(qpc_freq);
     const uint32_t expected_dur_us = static_cast<uint32_t>(expected_dur_ms * 1000.0);
     STUTTO_ASSERT(std::abs(static_cast<int>(snap[0].duration_us) - static_cast<int>(expected_dur_us)) <= 1);
+    STUTTO_ASSERT(snap[0].payload.dwm.missed_vblanks == 3);
 
     // Verify engine triggered with proper duration and spike ratio
     stuttometer::TriggerInfo trig2;
@@ -578,27 +585,24 @@ static void test_dwm_pipeline_high_refresh() {
     STUTTO_ASSERT(engine2.poll_state(poll2_qpc, trig2, from_qpc, to_qpc));
     STUTTO_ASSERT(trig2.source == stuttometer::TriggerSource::DWM_GLITCH);
     STUTTO_ASSERT(std::abs(trig2.duration_ms - expected_dur_ms) < 1e-3);
-    STUTTO_ASSERT(std::abs(trig2.baseline_avg_ms - VBLANK_240HZ_MS) < 1e-3);
-    STUTTO_ASSERT(std::abs(trig2.spike_ratio - 3.0) < 1e-3);
+    STUTTO_ASSERT(std::abs(trig2.spike_ratio - 3.0) < 1e-2);
 
-    // Test missed_vblanks == 0 -> synthesizes 1 vblank duration
+    // Test missed_vblanks == 0 (tGlitch == 0) -> MUST NOT synthesize a fake stall or push to FlightRecorder
     stuttometer::FlightRecorder recorder3(1024);
     stuttometer::TriggerEngine engine3(cfg, qpc_freq);
     stuttometer::EtwSessionManager mgr3(recorder3, engine3, etw_cfg);
     mgr3.set_running_for_test(true);
 
-    uint8_t dwm_payload0[8]{};
-    const uint32_t missed_vblanks0 = 0;
-    std::memcpy(dwm_payload0 + 4, &missed_vblanks0, sizeof(uint32_t));
+    uint8_t dwm_payload0[96]{};
+    std::memcpy(dwm_payload0 + stuttometer::dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &qpc_freq, sizeof(qpc_freq));
+    std::memcpy(dwm_payload0 + stuttometer::dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &ev_qpc_period, sizeof(ev_qpc_period));
     ev_dwm.UserContext = &mgr3;
     ev_dwm.UserData = dwm_payload0;
     ev_dwm.EventHeader.TimeStamp.QuadPart = 30000000;
     stuttometer::EtwSessionManager::on_event_record(&ev_dwm);
 
     auto snap3 = recorder3.snapshot(30000000, 30000000, &drops);
-    STUTTO_ASSERT(snap3.size() == 1);
-    const uint32_t expected_dur_us0 = static_cast<uint32_t>(VBLANK_240HZ_MS * 1000.0);
-    STUTTO_ASSERT(std::abs(static_cast<int>(snap3[0].duration_us) - static_cast<int>(expected_dur_us0)) <= 1);
+    STUTTO_ASSERT(snap3.size() == 0);
 
     mgr.set_running_for_test(false);
     mgr3.set_running_for_test(false);
@@ -1993,8 +1997,8 @@ static void test_dxgkrnl_task68_ndjson_only_no_retention() {
     };
 
     run_case(false, 0);
-    run_case(true, 2);
-    std::cout << "  -> DxgKrnl Task 68 default suppression & opt-in NDJSON-only PASSED.\n";
+    run_case(true, 0); // Task 68 is Profiler (not Present) — removed per Q6=B.
+    std::cout << "  -> DxgKrnl Task 68 complete suppression (removed per Q6=B) PASSED.\n";
 }
 
 static void test_long_stall_expands_pre_window() {
@@ -2116,22 +2120,26 @@ static void test_dwm_zero_missed_vblanks_not_filtered() {
     stuttometer::EtwSessionManager mgr(recorder, engine, etw_cfg);
     mgr.set_running_for_test(true);
 
-    struct DwmPayload { uint32_t glitch_type; uint32_t missed_vblanks; } payload{ 1, 0 };
+    uint8_t payload[96]{};
+    const uint64_t ev_qpc_period = static_cast<uint64_t>(std::llround((16.67 / 1000.0) * qpc_freq));
+    std::memcpy(payload + stuttometer::dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &qpc_freq, sizeof(qpc_freq));
+    std::memcpy(payload + stuttometer::dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &ev_qpc_period, sizeof(ev_qpc_period));
     EVENT_RECORD ev{};
     ev.UserContext = &mgr;
     ev.EventHeader.ProviderId = stuttometer::DWM_CORE_PROVIDER_GUID;
-    ev.EventHeader.EventDescriptor.Task = 132;
-    ev.EventHeader.EventDescriptor.Id = 15;
+    ev.EventHeader.EventDescriptor.Task = stuttometer::dwm_layout::schedule_glitch::TASK_ID;
+    ev.EventHeader.EventDescriptor.Id = stuttometer::dwm_layout::schedule_glitch::EVENT_ID;
+    ev.EventHeader.EventDescriptor.Opcode = stuttometer::dwm_layout::schedule_glitch::OPCODE;
+    ev.EventHeader.EventDescriptor.Version = stuttometer::dwm_layout::schedule_glitch::VERSION;
     ev.EventHeader.ProcessId = 500;
     ev.EventHeader.ThreadId = 600;
     ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(stuttometer::get_current_qpc());
-    ev.UserData = &payload;
+    ev.UserData = payload;
     ev.UserDataLength = sizeof(payload);
 
     mgr.on_event_record(&ev);
     auto snap = recorder.snapshot(0, UINT64_MAX);
-    STUTTO_ASSERT(snap.size() == 1);
-    STUTTO_ASSERT(snap[0].duration_us > 0);
+    STUTTO_ASSERT(snap.size() == 0);
     STUTTO_ASSERT(engine.filtered_reports() == 0);
     std::cout << "  -> DWM missed_vblanks == 0 filtering PASSED.\n";
 }

@@ -82,31 +82,9 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
     }
 }
 
-void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
-    // Only act on EventId 106 (Present_Stop / Opcode 2) when opt-in present stream is enabled. Ignore EventId 105 (Present_Start).
-    if (!config_.enable_dxgkrnl_present_stream || ctx.opcode != 2 || ctx.event_id != 106) {
-        return;
-    }
-
-    rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_PRESENT);
-
-    uint32_t present_id = 0;
-    if (p_event->UserDataLength >= sizeof(uint32_t) && p_event->UserData) {
-        std::memcpy(&present_id, p_event->UserData, sizeof(uint32_t));
-    }
-
-    rec.auxiliary_data = 0;
-    rec.payload.dxgi.present_flags = 0;
-    rec.payload.dxgi.frame_index = present_id;
-
-    emit_ndjson_only(rec);
-    // Task 68 / Event 106 = WDDM kernel present-completion callbacks distributed across
-    // driver worker/DPC pools. Correlation-inert: the correlator only counts this category
-    // and frame_timeline excludes it. Retention flooded the 262,144-slot ring (~300k-790k
-    // ev/s observed), evicting DXGI/correlation evidence within <1 s. Stream-only fidelity
-    // via emit_ndjson_only; no FlightRecorder push, no last_flip_table_ churn.
-    // Authoritative hardware flip pacing remains exclusively in handle_dxgkrnl_flip_event
-    // (Task 17 / Event 116). Do NOT re-introduce retention here without a ring-budget design.
+void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& /*rec*/, const EventContext& /*ctx*/) noexcept {
+    // Task 68 (Id 105/106) is Microsoft-Windows-DxgKrnl Profiler, not Present (Q6=B).
+    // Removed; EventCategory::DXGKRNL_PRESENT (21) remains reserved to preserve enum numbering.
 }
 
 void EtwSessionManager::handle_dxgkrnl_vsync_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& rec, const EventContext& /*ctx*/) noexcept {
@@ -116,10 +94,13 @@ void EtwSessionManager::handle_dxgkrnl_vsync_event(PEVENT_RECORD /*p_event*/, Et
 
 void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_VRAM_PAGING);
-    const uint16_t task = p_event->EventHeader.EventDescriptor.Task;
-    if (ctx.event_id == 370 || task == 222) {
+    const auto& desc = p_event->EventHeader.EventDescriptor;
+    if ((p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0) {
+        return;
+    }
+    if (ctx.event_id == 370 && desc.Task == 222 && desc.Opcode == 0 && desc.Version == 0) {
         bool data_ok = false;
-        if (p_event->UserDataLength >= 28 && p_event->UserData) {
+        if (p_event->UserDataLength >= 31 && p_event->UserData) {
             uint64_t commitment = 0;
             uint32_t process_id = 0;
             const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
@@ -136,7 +117,7 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
         emit_event(rec, data_ok, RingLane::USER);
         return;
     }
-    if (ctx.event_id == 367 || task == 219) {
+    if (ctx.event_id == 367 && desc.Task == 219 && desc.Opcode == 0 && desc.Version == 0) {
         if (p_event->UserDataLength >= 31 && p_event->UserData) {
             uint64_t new_usage = 0;
             uint32_t process_id = 0;
@@ -155,15 +136,21 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
         emit_ndjson_only(rec);
         return;
     }
-    emit_ndjson_only(rec);
 }
 
-void EtwSessionManager::handle_dxgkrnl_paging_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& /*ctx*/) noexcept {
+void EtwSessionManager::handle_dxgkrnl_paging_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
+    // Verified x64 PagingOpMapApertureSegment2 (Task 318, Id 510, Op 0, Ver 0):
+    // 56 bytes total, NumberOfPages (UINT64) @40, Flags (UINT32) @48.
+    const auto& desc = p_event->EventHeader.EventDescriptor;
+    if ((p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0 ||
+        ctx.event_id != 510 || desc.Task != 318 || desc.Opcode != 0 || desc.Version != 0) {
+        return;
+    }
     rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_VRAM_PAGING);
-    if (p_event->UserDataLength >= 64 && p_event->UserData) {
+    if (p_event->UserDataLength >= 56 && p_event->UserData) {
         uint64_t number_of_pages = 0;
         const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
-        std::memcpy(&number_of_pages, raw + 48, sizeof(uint64_t));
+        std::memcpy(&number_of_pages, raw + 40, sizeof(uint64_t));
 
         if (number_of_pages > 0) {
             rec.auxiliary_data = pages_to_bytes_saturated(number_of_pages);

@@ -100,6 +100,7 @@ struct EtwEventRecord {
         struct { uint32_t frame_index; uint32_t present_flags; } dxgi;
         struct { uint32_t sync_interval; uint32_t present_flags; } dxgi_present;
         struct { uint32_t glitch_count; int32_t  error_code; } audio;
+        struct { uint32_t missed_vblanks; uint32_t vblank_us; } dwm;
         uint64_t payload_u64;   // For ANTIMALWARE_SCAN: SplitMix64-hashed nonzero path_token (0 = absent), never raw PID/TID
     } payload;
 

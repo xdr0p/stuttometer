@@ -6,6 +6,18 @@
 
 namespace stuttometer {
 
+namespace {
+[[nodiscard]] inline uint64_t mix_d3d12_task_key(uint64_t base_key, uint16_t task) noexcept {
+    uint64_t k = base_key ^ (static_cast<uint64_t>(task) * 0x9E3779B97F4A7C15ULL);
+    k ^= (k >> 30);
+    k *= 0xBF58476D1CE4E5B9ULL;
+    k ^= (k >> 27);
+    k *= 0x94D049BB133111EBULL;
+    k ^= (k >> 31);
+    return (k != 0) ? k : 1ULL;
+}
+} // namespace
+
 void EtwSessionManager::handle_dxgi_event(
     PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx
 ) noexcept {
@@ -79,7 +91,8 @@ void EtwSessionManager::handle_dxgi_event(
             rec.payload.dxgi_present = { present_data.sync_interval, present_data.present_flags };
 
             int32_t present_result = 0;
-            if (p_event->UserDataLength >= sizeof(int32_t) && p_event->UserData) {
+            const bool has_result = (p_event->UserDataLength >= sizeof(int32_t) && p_event->UserData != nullptr);
+            if (has_result) {
                 std::memcpy(&present_result, p_event->UserData, sizeof(int32_t));
             }
             const bool is_present_test =
@@ -160,46 +173,65 @@ void EtwSessionManager::handle_d3d12_event(
     const auto& desc = p_event->EventHeader.EventDescriptor;
     const uint16_t task = desc.Task;
     const uint8_t op = desc.Opcode;
+    if (desc.Version != 0) return;
 
-    const bool is_pso_task = (task == 29 || task == 66 || task == 67 ||
-                              ctx.event_id == 63 || ctx.event_id == 64 ||
-                              ctx.event_id == 155 || ctx.event_id == 156 ||
-                              ctx.event_id == 157 || ctx.event_id == 158);
-    if (!is_pso_task) return;
+    // Exact manifest-verified Task/EventId/Opcode branches (no speculative offset guessing):
+    //   Task 29 (GraphicsPipelineState): Id 63 Op 1 Start, Id 64 Op 2 Stop — 2*ptr (Device@0, PSO@ptr_size)
+    //   Task 66 (CreatePipelineStateObject): Id 155 Op 1 Start, Id 156 Op 2 Stop — 0 bytes
+    //   Task 67 (CreateStateObject): Id 157 Op 1 Start, Id 158 Op 2 Stop — 0 bytes
+    const bool is_t29_start = (task == 29 && ctx.event_id == 63 && op == 1);
+    const bool is_t29_stop  = (task == 29 && ctx.event_id == 64 && op == 2);
+    const bool is_t66_start = (task == 66 && ctx.event_id == 155 && op == 1);
+    const bool is_t66_stop  = (task == 66 && ctx.event_id == 156 && op == 2);
+    const bool is_t67_start = (task == 67 && ctx.event_id == 157 && op == 1);
+    const bool is_t67_stop  = (task == 67 && ctx.event_id == 158 && op == 2);
+
+    const bool is_start = is_t29_start || is_t66_start || is_t67_start;
+    const bool is_stop  = is_t29_stop  || is_t66_stop  || is_t67_stop;
+    if (!is_start && !is_stop) return;
 
     rec.category = static_cast<uint16_t>(EventCategory::D3D12_PSO_CREATE);
     const bool is_32bit = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
     const size_t ptr_size = is_32bit ? 4U : 8U;
     uint64_t pso_ptr = 0;
-    if (p_event->UserDataLength >= ptr_size && p_event->UserData) {
+    if (is_t29_start || is_t29_stop) {
+        if (p_event->UserDataLength < (2 * ptr_size) || p_event->UserData == nullptr) {
+            return;
+        }
         const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
-        const size_t offset = (p_event->UserDataLength >= (2 * ptr_size)) ? ptr_size : 0U;
         if (is_32bit) {
             uint32_t ptr32 = 0;
-            std::memcpy(&ptr32, raw + offset, sizeof(uint32_t));
+            std::memcpy(&ptr32, raw + ptr_size, sizeof(uint32_t));
             pso_ptr = ptr32;
         } else {
-            std::memcpy(&pso_ptr, raw + offset, sizeof(uint64_t));
+            std::memcpy(&pso_ptr, raw + ptr_size, sizeof(uint64_t));
         }
     }
 
     uint64_t pso_key = 0;
     const auto& act = p_event->EventHeader.ActivityId;
     if (!IsEqualGUID(act, GUID_NULL)) {
-        pso_key = activity_id_to_key(act);
+        pso_key = mix_d3d12_task_key(activity_id_to_key(act), task);
+    } else if ((is_t29_start || is_t29_stop) && pso_ptr != 0) {
+        const uint64_t base = make_pso_key(ctx.tid, pso_ptr) ^ (static_cast<uint64_t>(ctx.pid) << 32);
+        pso_key = mix_d3d12_task_key(base, task);
+    } else if ((is_t66_start || is_t66_stop || is_t67_start || is_t67_stop) && ctx.tid != 0) {
+        // Synchronous per-thread 0-byte API calls (CreatePipelineStateObject / CreateStateObject)
+        const uint64_t base = (static_cast<uint64_t>(ctx.pid) << 32) | ctx.tid;
+        pso_key = mix_d3d12_task_key(base, task);
     }
-    if (pso_key == 0 || pso_key == 1ULL) {
-        pso_key = make_pso_key(ctx.tid, pso_ptr);
+    if (pso_key == 0) {
+        return;
     }
 
     uint16_t flags = EventFlags::NONE;
-    if (task == 29 || ctx.event_id == 63 || ctx.event_id == 64) {
+    if (task == 29) {
         flags |= EventFlags::D3D12_GRAPHICS_PSO;
-    } else if (task == 67 || ctx.event_id == 157 || ctx.event_id == 158) {
+    } else if (task == 67) {
         flags |= EventFlags::D3D12_COMPUTE_PSO;
     }
 
-    if (op == 1 || ctx.event_id == 63 || ctx.event_id == 155 || ctx.event_id == 157) { // win:Start
+    if (is_start) { // win:Start
         in_flight_pso_table_.insert(pso_key, { ctx.timestamp, ctx.pid, ctx.tid, pso_ptr, flags });
         rec.flags = flags;
         rec.auxiliary_data = pso_ptr;
@@ -207,25 +239,19 @@ void EtwSessionManager::handle_d3d12_event(
         return;
     }
 
-    if (op == 2 || ctx.event_id == 64 || ctx.event_id == 156 || ctx.event_id == 158) { // win:Stop
-        PsoInFlight pso_data{};
-        const bool found = in_flight_pso_table_.find_and_erase(pso_key, pso_data);
-        if (found) {
-            rec.duration_us = clamped_qpc_delta_us(
-                ctx.timestamp, pso_data.start_qpc, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
-            if (flags == EventFlags::NONE) flags = pso_data.flags;
-            if (pso_ptr == 0) pso_ptr = pso_data.pso_ptr;
-        }
-        rec.flags = flags;
-        rec.auxiliary_data = pso_ptr;
-        const bool data_ok = found && (rec.duration_us > 0);
-        emit_event(rec, data_ok, RingLane::USER);
-        return;
+    // win:Stop
+    PsoInFlight pso_data{};
+    const bool found = in_flight_pso_table_.find_and_erase(pso_key, pso_data);
+    if (found) {
+        rec.duration_us = clamped_qpc_delta_us(
+            ctx.timestamp, pso_data.start_qpc, qpc_freq_, KERNEL_SINGLE_EVENT_CAP_US);
+        if (flags == EventFlags::NONE) flags = pso_data.flags;
+        if (pso_ptr == 0) pso_ptr = pso_data.pso_ptr;
     }
-
     rec.flags = flags;
     rec.auxiliary_data = pso_ptr;
-    emit_ndjson_only(rec);
+    const bool data_ok = found && (rec.duration_us > 0);
+    emit_event(rec, data_ok, RingLane::USER);
 }
 
 } // namespace stuttometer

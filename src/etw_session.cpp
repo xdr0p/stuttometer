@@ -24,9 +24,9 @@ static constexpr const wchar_t* KERNEL_SESSION_NAME = KERNEL_LOGGER_NAMEW;
 // Named ETW Provider Keywords
 constexpr uint64_t ETW_KEYWORD_DXGI_DEFAULT             = 0x0000000000000003ULL;
 constexpr uint64_t ETW_KEYWORD_AUDIO_GLITCH             = 0x4000000000000000ULL;
-constexpr uint64_t ETW_KEYWORD_DXGKRNL_DEFAULT          = 0x00000000000004A7ULL | 0x0000000008000000ULL; // 0x080004A7: DriverEvents | Memory | Cdd | References | Profiler | Base | Present (bit 27, required for Task 17 MMIOFlip & Task 4 VSyncDPC)
-constexpr uint64_t ETW_KEYWORD_DWM_CORE_GLITCH          = 0x0000000000000001ULL;
-constexpr uint64_t ETW_KEYWORD_KERNEL_PROCESSOR_POWER   = 0x0000000000000085ULL;
+constexpr uint64_t ETW_KEYWORD_DXGKRNL_DEFAULT          = 0x00000000000004A5ULL | 0x0000000008000000ULL; // 0x080004A5: DriverEvents | Memory | Cdd | References | Base | Present (bit 27; Profiler 0x2 intentionally excluded)
+constexpr uint64_t ETW_KEYWORD_DWM_CORE_GLITCH          = dwm_layout::schedule_glitch::KEYWORD; // 0x4: FrameDrawInconsistencyInformation
+constexpr uint64_t ETW_KEYWORD_KERNEL_PROCESSOR_POWER   = 0x8000000000000085ULL; // Include System channel bit 63 for Event 37 (LongCapInfo)
 constexpr uint64_t ETW_KEYWORD_ANTIMALWARE_ALL          = 0x00000000FFFFFFFFULL;
 constexpr uint64_t ETW_KEYWORD_D3D12_DEFAULT            = 0x0000000000000C80ULL; // ObjectLifetime (0x80) | APIs (0x400) | SODB (0x800)
 constexpr uint64_t ETW_KEYWORD_KERNEL_MEMORY_DEFAULT    = 0x0000000000000280ULL; // WS_SWAP (0x80) | PHYSICAL_ALLOC (0x200)
@@ -105,8 +105,8 @@ EtwSessionManager::EtwSessionManager(
     , config_(config)
     , qpc_freq_(get_qpc_frequency())
 {
-    for (size_t i = 0; i < 16; ++i) {
-        recent_dwm_glitches_qpc_[i].store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < DWM_DEDUP_BUFFER_SIZE; ++i) {
+        recent_dwm_glitches_[i] = {};
     }
 }
 
@@ -129,6 +129,10 @@ SessionStartResult EtwSessionManager::start() {
     user_last_processed_qpc_.store(0, std::memory_order_release);
     kernel_last_processed_qpc_.store(0, std::memory_order_release);
     test_last_processed_qpc_.store(0, std::memory_order_release);
+    for (auto& e : recent_dwm_glitches_) {
+        e = {};
+    }
+    recent_dwm_glitch_idx_ = 0;
 
     FILETIME ft{};
     GetSystemTimePreciseAsFileTime(&ft);
@@ -147,8 +151,9 @@ SessionStartResult EtwSessionManager::start() {
     ProviderStatus local_status{};
     const std::wstring user_session_name = get_user_session_name();
 
-    // 1. Configure User-Mode Trace Session (DXGI, Audio, DxgKrnl, DWM-Core, Power, Antimalware, D3D12, Kernel-Memory, Kernel-Process)
-    const bool user_requested = config_.enable_dxgi || config_.enable_audio || 
+    // 1. Configure User-Mode Trace Session (DXGI, DxgKrnl, DWM-Core, Power, Antimalware, D3D12, Kernel-Memory, Kernel-Process)
+    // Note: AUDIO_PROVIDER_GUID intentionally excluded until Event ID 19 is live-verified (Issue #3 audit, Q5=B).
+    const bool user_requested = config_.enable_dxgi ||
                                 config_.enable_dxgkrnl || config_.enable_dwm_core ||
                                 config_.enable_processor_power || config_.enable_antimalware ||
                                 config_.enable_d3d12 || config_.enable_kernel_memory ||
@@ -197,17 +202,8 @@ SessionStartResult EtwSessionManager::start() {
                     any_user_provider_enabled = true;
                 }
             }
-            if (config_.enable_audio) {
-                // Enable audio glitch channel
-                ULONG en_status = EnableTraceEx2(local_user_handle, &AUDIO_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                                                 TRACE_LEVEL_INFORMATION, ETW_KEYWORD_AUDIO_GLITCH, 0, 0, nullptr);
-                if (en_status != ERROR_SUCCESS) {
-                    std::cerr << "[ETW] Warning: Failed to enable Audio provider (Error " << en_status << ")\n";
-                } else {
-                    local_status.audio_enabled = true;
-                    any_user_provider_enabled = true;
-                }
-            }
+            // AUDIO_PROVIDER_GUID intentionally not enabled while handle_audio_event is a no-op
+            // (Event ID 11 is AudioServer_Stream_Flags; awaiting live verification of Event ID 19).
             if (config_.enable_dxgkrnl) {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &DXGKRNL_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DXGKRNL_DEFAULT, 0, 0, nullptr);
@@ -219,14 +215,44 @@ SessionStartResult EtwSessionManager::start() {
                 }
             }
             if (config_.enable_dwm_core) {
-                // Strict keyword masking: DWM Schedule/Glitch only with TRACE_LEVEL_INFORMATION
-                ULONG en_status = EnableTraceEx2(local_user_handle, &DWM_CORE_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                                                 TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DWM_CORE_GLITCH, 0, 0, nullptr);
-                if (en_status != ERROR_SUCCESS) {
-                    std::cerr << "[ETW] Warning: Failed to enable DWM-Core provider (Error " << en_status << ")\n";
+                if (!validate_dwm_glitch_schema(dwm_glitch_schema_)) {
+                    dwm_glitch_schema_.valid = false;
+                    std::cerr << "[ETW] Warning: DWM-Core SCHEDULE_GLITCH schema validation failed on this Windows build; disabling DWM glitch ingestion.\n";
                 } else {
-                    local_status.dwm_core_enabled = true;
-                    any_user_provider_enabled = true;
+                    // Strict keyword + Event ID filtering for SCHEDULE_GLITCH (Task 17, Id 24, Kw 0x4).
+                    struct SingleEventIdFilter {
+                        BOOLEAN FilterIn;
+                        UCHAR   Reserved;
+                        USHORT  Count;
+                        USHORT  Events[1];
+                    } id_filter{};
+                    id_filter.FilterIn = TRUE;
+                    id_filter.Count = 1;
+                    id_filter.Events[0] = dwm_glitch_schema_.event_id;
+
+                    EVENT_FILTER_DESCRIPTOR filter_desc{};
+                    filter_desc.Ptr = reinterpret_cast<ULONGLONG>(&id_filter);
+                    filter_desc.Size = sizeof(id_filter);
+                    filter_desc.Type = EVENT_FILTER_TYPE_EVENT_ID;
+
+                    ENABLE_TRACE_PARAMETERS enable_params{};
+                    enable_params.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+                    enable_params.FilterDescCount = 1;
+                    enable_params.EnableFilterDesc = &filter_desc;
+
+                    ULONG en_status = EnableTraceEx2(local_user_handle, &DWM_CORE_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                                     TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DWM_CORE_GLITCH, 0, 0, &enable_params);
+                    if (en_status != ERROR_SUCCESS) {
+                        // Graceful fallback if OS rejects the Event ID filter descriptor.
+                        en_status = EnableTraceEx2(local_user_handle, &DWM_CORE_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                                   TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DWM_CORE_GLITCH, 0, 0, nullptr);
+                    }
+                    if (en_status != ERROR_SUCCESS) {
+                        std::cerr << "[ETW] Warning: Failed to enable DWM-Core provider (Error " << en_status << ")\n";
+                    } else {
+                        local_status.dwm_core_enabled = true;
+                        any_user_provider_enabled = true;
+                    }
                 }
             }
             if (config_.enable_processor_power) {
@@ -300,7 +326,7 @@ SessionStartResult EtwSessionManager::start() {
         std::vector<uint8_t> kernel_props_buf(prop_size, 0);
         auto p_kernel_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(kernel_props_buf.data());
         p_kernel_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
-        p_kernel_props->Wnode.Guid = {0x9E814AAD, 0x3204, 0x11D2, {0x9A, 0x82, 0x00, 0x60, 0x08, 0xA8, 0x69, 0x39}};
+        p_kernel_props->Wnode.Guid = SYSTEM_TRACE_CONTROL_GUID;
         p_kernel_props->Wnode.ClientContext = 1; // QPC Clock
         p_kernel_props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         p_kernel_props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
@@ -511,6 +537,138 @@ void EtwSessionManager::drain_hotpath_warnings() {
         std::cerr << "[ETW] Warning: Kernel-Process ProcessStart (Event 1, v"
                   << static_cast<uint32_t>(ver) << ", UserDataLength=" << len
                   << ") ImageName failed layout sanity checks. Suspected Windows manifest drift.\n";
+    }
+    if (dwm_layout_drift_pending_.exchange(false, std::memory_order_acq_rel)) {
+        const uint16_t ev_id = dwm_layout_drift_event_id_.load(std::memory_order_relaxed);
+        const uint8_t ver = dwm_layout_drift_version_.load(std::memory_order_relaxed);
+        const uint16_t len = dwm_layout_drift_len_.load(std::memory_order_relaxed);
+        std::cerr << "[ETW] Warning: DWM-Core event " << ev_id << " (v"
+                  << static_cast<uint32_t>(ver) << ", UserDataLength=" << len
+                  << ") failed SCHEDULE_GLITCH schema/plausibility checks. Event ignored (fail-closed).\n";
+    }
+}
+
+bool EtwSessionManager::validate_dwm_glitch_schema(DwmGlitchSchema& out_schema) noexcept {
+    // Cold-path TDH manifest validation & property-name offset resolution (called once in start()).
+    try {
+        EVENT_DESCRIPTOR desc{};
+        desc.Id      = dwm_layout::schedule_glitch::EVENT_ID;
+        desc.Version = dwm_layout::schedule_glitch::VERSION;
+        desc.Channel = 16; // Microsoft-Windows-Dwm-Core/Diagnostic
+        desc.Level   = TRACE_LEVEL_INFORMATION;
+        desc.Opcode  = dwm_layout::schedule_glitch::OPCODE;
+        desc.Task    = dwm_layout::schedule_glitch::TASK_ID;
+        desc.Keyword = 0x8000000000000000ULL | dwm_layout::schedule_glitch::KEYWORD;
+
+        GUID prov_guid = DWM_CORE_PROVIDER_GUID;
+        ULONG buf_size = 0;
+        ULONG status = TdhGetManifestEventInformation(&prov_guid, &desc, nullptr, &buf_size);
+        if (status != ERROR_INSUFFICIENT_BUFFER || buf_size == 0 || buf_size > (1U << 20)) {
+            return false;
+        }
+        std::vector<uint8_t> buf(buf_size);
+        auto* tei = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
+        status = TdhGetManifestEventInformation(&prov_guid, &desc, tei, &buf_size);
+        if (status != ERROR_SUCCESS) {
+            return false;
+        }
+        if ((tei->EventDescriptor.Keyword & dwm_layout::schedule_glitch::KEYWORD) == 0) {
+            return false;
+        }
+
+        auto fixed_intype_size = [](USHORT in_type) -> uint16_t {
+            switch (in_type) {
+                case TDH_INTYPE_INT8:
+                case TDH_INTYPE_UINT8:      return 1;
+                case TDH_INTYPE_INT16:
+                case TDH_INTYPE_UINT16:     return 2;
+                case TDH_INTYPE_INT32:
+                case TDH_INTYPE_UINT32:
+                case TDH_INTYPE_FLOAT:
+                case TDH_INTYPE_BOOLEAN:
+                case TDH_INTYPE_HEXINT32:   return 4;
+                case TDH_INTYPE_INT64:
+                case TDH_INTYPE_UINT64:
+                case TDH_INTYPE_DOUBLE:
+                case TDH_INTYPE_POINTER:
+                case TDH_INTYPE_FILETIME:
+                case TDH_INTYPE_HEXINT64:   return 8;
+                case TDH_INTYPE_GUID:
+                case TDH_INTYPE_SYSTEMTIME: return 16;
+                default:                    return 0;
+            }
+        };
+
+        bool found_induced = false;
+        bool found_tglitch = false;
+        bool found_qpc_freq = false;
+        bool found_qpc_period = false;
+        uint16_t off_induced = 0;
+        uint16_t off_tglitch = 0;
+        uint16_t off_qpc_freq = 0;
+        uint16_t off_qpc_period = 0;
+        uint32_t running_off = 0;
+
+        for (ULONG i = 0; i < tei->TopLevelPropertyCount; ++i) {
+            const EVENT_PROPERTY_INFO& pi = tei->EventPropertyInfoArray[i];
+            if ((pi.Flags & PropertyStruct) != 0 ||
+                (pi.Flags & PropertyParamCount) != 0 ||
+                (pi.Flags & PropertyParamLength) != 0) {
+                // Stop walking once we reach the trailing variable struct array (e.g. rgcDXRefresh).
+                break;
+            }
+            const USHORT in_type = pi.nonStructType.InType;
+            const uint16_t elem_size = fixed_intype_size(in_type);
+            if (elem_size == 0 || pi.count != 1) {
+                break;
+            }
+            if (pi.NameOffset > 0 && pi.NameOffset < buf_size) {
+                const wchar_t* prop_name = reinterpret_cast<const wchar_t*>(buf.data() + pi.NameOffset);
+                const bool is_u32_or_bool = (in_type == TDH_INTYPE_BOOLEAN ||
+                                             in_type == TDH_INTYPE_UINT32 ||
+                                             in_type == TDH_INTYPE_INT32);
+                const bool is_u64_int     = (in_type == TDH_INTYPE_UINT64 ||
+                                             in_type == TDH_INTYPE_INT64 ||
+                                             in_type == TDH_INTYPE_HEXINT64);
+                if (std::wcscmp(prop_name, L"Induced") == 0 && is_u32_or_bool) {
+                    off_induced = static_cast<uint16_t>(running_off);
+                    found_induced = true;
+                } else if (std::wcscmp(prop_name, L"tGlitch") == 0 && is_u64_int) {
+                    off_tglitch = static_cast<uint16_t>(running_off);
+                    found_tglitch = true;
+                } else if (std::wcscmp(prop_name, L"qpcFrequency") == 0 && is_u64_int) {
+                    off_qpc_freq = static_cast<uint16_t>(running_off);
+                    found_qpc_freq = true;
+                } else if (std::wcscmp(prop_name, L"qpcPeriod") == 0 && is_u64_int) {
+                    off_qpc_period = static_cast<uint16_t>(running_off);
+                    found_qpc_period = true;
+                }
+            }
+            running_off += elem_size;
+            if (running_off > UINT16_MAX) {
+                return false;
+            }
+        }
+
+        if (!found_induced || !found_tglitch || !found_qpc_freq || !found_qpc_period) {
+            return false;
+        }
+
+        DwmGlitchSchema resolved{};
+        resolved.valid                = true;
+        resolved.task                 = tei->EventDescriptor.Task;
+        resolved.event_id             = tei->EventDescriptor.Id;
+        resolved.opcode               = tei->EventDescriptor.Opcode;
+        resolved.expected_version     = tei->EventDescriptor.Version;
+        resolved.min_payload_len      = static_cast<uint16_t>(running_off);
+        resolved.offset_induced       = off_induced;
+        resolved.offset_tglitch       = off_tglitch;
+        resolved.offset_qpc_frequency = off_qpc_freq;
+        resolved.offset_qpc_period    = off_qpc_period;
+        out_schema = resolved;
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 
@@ -740,17 +898,20 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
             // Unknown Task 17 payload; forward to raw NDJSON only stamped as DXGKRNL_MMIOFLIP
             rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_MMIOFLIP);
             mgr->emit_ndjson_only(rec);
-        } else if (task == 68) { // Task 68 = WDDM 2.x+ Present (Event 105=Start, Event 106=Stop)
-            mgr->handle_dxgkrnl_present_event(p_event, rec, ctx);
-        } else if (task == 4 && (opcode == 17 || opcode == 1)) {
+        } else if (task == 11 && event_id == 17 && opcode == 0) { // Task 11 = VSyncDPC (Event 17)
             mgr->handle_dxgkrnl_vsync_event(p_event, rec, ctx);
-        } else if (event_id == 370 || task == 222 || event_id == 367 || task == 219) {
+        } else if ((event_id == 370 && task == 222) || (event_id == 367 && task == 219)) {
             mgr->handle_dxgkrnl_vidmm_event(p_event, rec, ctx);
-        } else if (event_id == 510 || task == 33) {
+        } else if (event_id == 510 && task == 318 && opcode == 0) {
             mgr->handle_dxgkrnl_paging_event(p_event, rec, ctx);
         }
     } else if (IsEqualGUID(prov_guid, DWM_CORE_PROVIDER_GUID)) {
-        if (p_event->EventHeader.EventDescriptor.Task == 132 || event_id == 15 || event_id == 16) {
+        const DwmGlitchSchema& schema = mgr->dwm_glitch_schema_;
+        // Do NOT filter on Version here: let handle_dwm_event reject mismatched versions and latch drift.
+        if (schema.valid &&
+            p_event->EventHeader.EventDescriptor.Task == schema.task &&
+            event_id == schema.event_id &&
+            opcode == schema.opcode) {
             mgr->handle_dwm_event(p_event, rec, ctx);
         }
     } else if (IsEqualGUID(prov_guid, ANTIMALWARE_ENGINE_GUID)) {
@@ -763,16 +924,15 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
         mgr->handle_kernel_memory_event(p_event, rec, ctx);
     } else if (IsEqualGUID(prov_guid, KERNEL_PROCESS_PROVIDER_GUID)) {
         mgr->handle_process_event(p_event, rec, ctx);
-    } else if (IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID) ||
-               IsEqualGUID(prov_guid, PERFINFO_GUID) ||
+    } else if (IsEqualGUID(prov_guid, PERFINFO_GUID) ||
                IsEqualGUID(prov_guid, PERFINFO_MOF_GUID) ||
                IsEqualGUID(prov_guid, THREAD_GUID) ||
                IsEqualGUID(prov_guid, DISK_IO_GUID) ||
                IsEqualGUID(prov_guid, PAGE_FAULT_GUID)) {
-        const bool is_perfinfo  = IsEqualGUID(prov_guid, PERFINFO_GUID) || IsEqualGUID(prov_guid, PERFINFO_MOF_GUID) || IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID);
-        const bool is_thread    = IsEqualGUID(prov_guid, THREAD_GUID) || IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID);
-        const bool is_disk      = IsEqualGUID(prov_guid, DISK_IO_GUID) || IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID);
-        const bool is_pagefault = IsEqualGUID(prov_guid, PAGE_FAULT_GUID) || IsEqualGUID(prov_guid, SYSTEM_TRACE_CONTROL_GUID);
+        const bool is_perfinfo  = IsEqualGUID(prov_guid, PERFINFO_GUID) || IsEqualGUID(prov_guid, PERFINFO_MOF_GUID);
+        const bool is_thread    = IsEqualGUID(prov_guid, THREAD_GUID);
+        const bool is_disk      = IsEqualGUID(prov_guid, DISK_IO_GUID);
+        const bool is_pagefault = IsEqualGUID(prov_guid, PAGE_FAULT_GUID);
 
         if (IsEqualGUID(prov_guid, THREAD_GUID) &&
             opcode >= KERNEL_OPCODE_THREAD_START && opcode <= KERNEL_OPCODE_THREAD_DCEND) {
@@ -890,7 +1050,7 @@ bool run_environment_self_check(std::ostream& out) {
         const ProviderCheck checks[] = {
             { &DXGI_PROVIDER_GUID, "Microsoft-Windows-DXGI", ProviderSeverity::TIER_REQUIRED },
             { &DXGKRNL_PROVIDER_GUID, "Microsoft-Windows-DxgKrnl", ProviderSeverity::TIER_REQUIRED },
-            { &DWM_CORE_PROVIDER_GUID, "Microsoft-Windows-Dwm-Core", ProviderSeverity::TIER_REQUIRED },
+            { &DWM_CORE_PROVIDER_GUID, "Microsoft-Windows-Dwm-Core", ProviderSeverity::TIER_STANDARD },
             { &AUDIO_PROVIDER_GUID, "Microsoft-Windows-Audio", ProviderSeverity::TIER_STANDARD },
             { &DIRECT3D12_PROVIDER_GUID, "Microsoft-Windows-Direct3D12", ProviderSeverity::TIER_STANDARD },
             { &KERNEL_MEMORY_PROVIDER_GUID, "Microsoft-Windows-Kernel-Memory", ProviderSeverity::TIER_STANDARD },

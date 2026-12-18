@@ -51,6 +51,7 @@ template <typename ConfigT>
     thresholds.mem_alloc_threshold_mb = cfg.mem_alloc_threshold_mb;
     thresholds.mem_trim_threshold_mb = cfg.mem_trim_threshold_mb;
     thresholds.mem_physical_latency_us = cfg.mem_physical_latency_us;
+    thresholds.dwm_min_missed_vblanks = cfg.dwm_min_missed_vblanks;
     if (cfg.smi_threshold_manual || cfg.smi_severity_threshold_ms != 33.3) {
         thresholds.auto_scale_smi = false;
     }

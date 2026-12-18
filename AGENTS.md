@@ -21,7 +21,7 @@ This document defines standing invariants and operational constraints for automa
 
 - **Hot paths must never allocate.** `classify_severity`, `evaluate_frame_pacing`, `record_filtered_event`, and `FilteredEventRing::push` run directly on ETW callback producer threads. They must perform zero heap allocations, zero blocking synchronization, and no Win32 calls.
 - **`classify_severity` is strictly allocation-free and lock-free.** It evaluates candidates on the ETW producer thread and must never take locks or allocate memory.
-- **Task 68 (`DXGKRNL_PRESENT` / Event 106) is NDJSON-only.** `handle_dxgkrnl_present_event` must never push to `FlightRecorder` or insert into `last_flip_table_` without an explicit ring-budget design.
+- **Task 68 (`DXGKRNL_PRESENT` / Event 106) removed:** `Microsoft-Windows-DxgKrnl` Task 68 (`Id=105/106`) is `Profiler`, not `Present`. `handle_dxgkrnl_present_event` is now a no-op and `EventCategory::DXGKRNL_PRESENT` (`21`) remains reserved to preserve enum numbering.
 - **`ProcessWatcher` reconciliation must route through idempotent `try_attach`/`try_detach`.** Log-only divergence pathways that bypass GUI attach/detach notifications are forbidden.
 - **`FilteredEventRing` is MPSC lock-free.**
   - Producers claim a monotonic write ticket via `write_pos_.fetch_add(1, std::memory_order_relaxed)`.
@@ -89,6 +89,7 @@ This document defines standing invariants and operational constraints for automa
 ## 7. Protected Core Files & Workflow Tooling
 
 - **Workspace Tooling Invariant:** `repomix.config.json` and `split_codebase.ps1` in the repository root are permanent, core developer workflow files. Never delete, relocate, or modify them during cleanups or refactorings unless explicitly instructed by the user.
+- **Local Backlog Notes:** `improvements.txt` in the repository root is a gitignored symlink to the author's personal Stuttometer backlog (`E:\Projects\I I\improvements\stuttometer.txt`). Read or update it when asked about planned improvements or tracked feedback.
 
 ---
 

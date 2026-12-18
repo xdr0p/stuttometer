@@ -472,12 +472,12 @@ static void test_packed_atomic_target_state() {
     STUTTO_ASSERT(engine.active_target_pid() == 5678);
     STUTTO_ASSERT(!engine.is_target_waiting());
 
-    // Test dynamic vblank interval accessor
+    // Test dynamic vblank interval accessor: unset vblank_interval_ms falls back to 60Hz (not present_threshold_ms)
     STUTTO_ASSERT(engine.vblank_interval_ms() > 0.0);
-    cfg.present_threshold_ms = 8.33; // 120 FPS
+    cfg.present_threshold_ms = 8.33; // 120 FPS manual floor
     cfg.vblank_interval_ms = 0.0;
     stuttometer::TriggerEngine engine120(cfg, 10000000);
-    STUTTO_ASSERT(std::abs(engine120.vblank_interval_ms() - 8.33) < 0.01);
+    STUTTO_ASSERT(std::abs(engine120.vblank_interval_ms() - stuttometer::DEFAULT_60HZ_VBLANK_MS) < 0.01);
 
     // Explicit vblank_interval_ms overrides present_threshold_ms
     cfg.present_threshold_ms = 16.67;
@@ -1054,24 +1054,32 @@ static void test_etw_session_ndjson_streaming() {
     mgr.set_ndjson_writer(writer.get());
     mgr.set_running_for_test(true);
 
-    // 1. Audio Glitch event
-    struct AudioPayload {
-        uint32_t glitch_count{7};
-        int32_t error_code{-100};
-    } audio_data;
+    // 1. DWM SCHEDULE_GLITCH event (Task 17, Id 24, Ver 0, 96-byte fixed prefix)
+    uint8_t dwm_data[96]{};
+    const uint32_t induced = 0;
+    const uint64_t ev_qpc_freq = 10000000ULL;
+    const uint64_t ev_qpc_period = 166667ULL; // ~60 Hz (16.6667 ms)
+    const uint64_t t_glitch = ev_qpc_period * 7ULL; // 7 missed vblanks
+    std::memcpy(dwm_data + dwm_layout::schedule_glitch::OFFSET_INDUCED, &induced, sizeof(induced));
+    std::memcpy(dwm_data + dwm_layout::schedule_glitch::OFFSET_TGLITCH, &t_glitch, sizeof(t_glitch));
+    std::memcpy(dwm_data + dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &ev_qpc_freq, sizeof(ev_qpc_freq));
+    std::memcpy(dwm_data + dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &ev_qpc_period, sizeof(ev_qpc_period));
 
-    EVENT_RECORD ev_audio{};
-    ev_audio.UserContext = &mgr;
-    ev_audio.EventHeader.ProviderId = AUDIO_PROVIDER_GUID;
-    ev_audio.EventHeader.EventDescriptor.Id = 11;
-    ev_audio.EventHeader.ProcessId = 1234;
-    ev_audio.EventHeader.ThreadId = 5678;
-    ev_audio.BufferContext.ProcessorNumber = 2;
-    ev_audio.EventHeader.TimeStamp.QuadPart = 10000000;
-    ev_audio.UserData = &audio_data;
-    ev_audio.UserDataLength = sizeof(audio_data);
+    EVENT_RECORD ev_dwm{};
+    ev_dwm.UserContext = &mgr;
+    ev_dwm.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
+    ev_dwm.EventHeader.EventDescriptor.Task = dwm_layout::schedule_glitch::TASK_ID;
+    ev_dwm.EventHeader.EventDescriptor.Id = dwm_layout::schedule_glitch::EVENT_ID;
+    ev_dwm.EventHeader.EventDescriptor.Opcode = dwm_layout::schedule_glitch::OPCODE;
+    ev_dwm.EventHeader.EventDescriptor.Version = dwm_layout::schedule_glitch::VERSION;
+    ev_dwm.EventHeader.ProcessId = 1234;
+    ev_dwm.EventHeader.ThreadId = 5678;
+    ev_dwm.BufferContext.ProcessorNumber = 2;
+    ev_dwm.EventHeader.TimeStamp.QuadPart = 10000000;
+    ev_dwm.UserData = dwm_data;
+    ev_dwm.UserDataLength = sizeof(dwm_data);
 
-    EtwSessionManager::on_event_record(&ev_audio);
+    EtwSessionManager::on_event_record(&ev_dwm);
 
     // 2. DXGI Present Start event
     uint64_t swapchain = 0xDEADBEEF00ULL;
@@ -1148,12 +1156,11 @@ static void test_etw_session_ndjson_streaming() {
     STUTTO_ASSERT(lines[0].find("\"time_domain\":\"qpc\"") != std::string::npos);
     STUTTO_ASSERT(lines[0].find("\"qpc_freq\":") != std::string::npos);
 
-    // Check Audio Glitch line
+    // Check DWM SCHEDULE_GLITCH line (Audio Id=11 was disabled in Phase 1 / Q5=B)
     STUTTO_ASSERT(lines[1].find("\"v\":3") != std::string::npos);
     STUTTO_ASSERT(lines[1].find("\"op\":") != std::string::npos);
-    STUTTO_ASSERT(lines[1].find("\"cat\":\"AUDIO\"") != std::string::npos);
-    STUTTO_ASSERT(lines[1].find("\"flags\":" + std::to_string(EventFlags::AUDIO_BUFFER_UNDERRUN)) != std::string::npos);
-    STUTTO_ASSERT(lines[1].find("\"aux\":7") != std::string::npos); // glitch_count = 7
+    STUTTO_ASSERT(lines[1].find("\"cat\":\"DWM_GLITCH\"") != std::string::npos);
+    STUTTO_ASSERT(lines[1].find("\"aux\":7") != std::string::npos); // missed_vblanks = 7
     STUTTO_ASSERT(lines[1].find("\"pid\":1234") != std::string::npos);
 
     // Check DXGI Present Start line
@@ -1178,7 +1185,15 @@ static void test_etw_session_ndjson_streaming() {
 }
 
 static void test_dwm_glitch_deduplication_flag_verification() {
-    std::cout << "[TEST] Validating DWM Glitch Deduplication Flag & Duration Parsing...\n";
+    std::cout << "[TEST] Validating DWM Glitch Deduplication (NDJSON-only dups) & Peak Escalation...\n";
+
+    const std::string test_dir = "temp/test_dwm_dedup_ndjson";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    std::filesystem::path ndjson_path = std::filesystem::path(test_dir) / "dwm.ndjson";
+    auto writer = NdjsonWriter::create_for_file(ndjson_path, 1024 * 1024, 3);
+    STUTTO_ASSERT(writer != nullptr);
 
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg;
@@ -1188,70 +1203,109 @@ static void test_dwm_glitch_deduplication_flag_verification() {
 
     EtwSessionConfig sess_cfg;
     EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_ndjson_writer(writer.get());
     mgr.set_running_for_test(true);
 
-    struct DwmGlitchPayload {
-        uint32_t glitch_type{1};
-        uint32_t missed_vblanks{2};
-    } dwm_payload;
+    auto make_dwm_payload = [&](uint8_t (&buf)[96], uint32_t missed, uint32_t induced) {
+        std::memset(buf, 0, sizeof(buf));
+        const uint64_t ev_qpc_period = 166667ULL;
+        const uint64_t t_glitch = ev_qpc_period * missed;
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_INDUCED, &induced, sizeof(induced));
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_TGLITCH, &t_glitch, sizeof(t_glitch));
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &qpc_freq, sizeof(qpc_freq));
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &ev_qpc_period, sizeof(ev_qpc_period));
+    };
+
+    auto make_dwm_ev = [&](EVENT_RECORD& ev, uint8_t* payload, uint64_t ts) {
+        ev = {};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = dwm_layout::schedule_glitch::TASK_ID;
+        ev.EventHeader.EventDescriptor.Id = dwm_layout::schedule_glitch::EVENT_ID;
+        ev.EventHeader.EventDescriptor.Opcode = dwm_layout::schedule_glitch::OPCODE;
+        ev.EventHeader.EventDescriptor.Version = dwm_layout::schedule_glitch::VERSION;
+        ev.EventHeader.ProcessId = 1234;
+        ev.EventHeader.ThreadId = 5678;
+        ev.BufferContext.ProcessorNumber = 1;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = payload;
+        ev.UserDataLength = 96;
+    };
+
+    uint8_t p2[96]{}, p2_dup[96]{}, p5_esc[96]{}, p_induced[96]{};
+    make_dwm_payload(p2, 2, 0);
+    make_dwm_payload(p2_dup, 2, 0);
+    make_dwm_payload(p5_esc, 5, 0);
+    make_dwm_payload(p_induced, 4, 1);
 
     const uint64_t ts1 = 10000000ULL;
-    const uint64_t ts2 = ts1 + ms_to_qpc_delta(10.0, qpc_freq); // 10ms later (< 50ms dedup window)
+    const uint64_t ts2 = ts1 + ms_to_qpc_delta(10.0, qpc_freq); // 10ms later -> equal severity -> dedup (NDJSON-only)
+    const uint64_t ts3 = ts1 + ms_to_qpc_delta(20.0, qpc_freq); // 20ms later -> worse severity (5 > 2) -> escalates
+    const uint64_t ts4 = ts1 + ms_to_qpc_delta(80.0, qpc_freq); // Induced=1 -> NDJSON-only
 
-    // First DWM Glitch
-    EVENT_RECORD ev1{};
-    ev1.UserContext = &mgr;
-    ev1.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
-    ev1.EventHeader.EventDescriptor.Task = 132;
-    ev1.EventHeader.ProcessId = 1234;
-    ev1.EventHeader.ThreadId = 5678;
-    ev1.BufferContext.ProcessorNumber = 1;
-    ev1.EventHeader.TimeStamp.QuadPart = ts1;
-    ev1.UserData = &dwm_payload;
-    ev1.UserDataLength = sizeof(dwm_payload);
+    EVENT_RECORD ev1{}, ev2{}, ev3{}, ev4{};
+    make_dwm_ev(ev1, p2, ts1);
+    make_dwm_ev(ev2, p2_dup, ts2);
+    make_dwm_ev(ev3, p5_esc, ts3);
+    make_dwm_ev(ev4, p_induced, ts4);
 
     EtwSessionManager::on_event_record(&ev1);
-
-    // Second DWM Glitch (10ms later)
-    EVENT_RECORD ev2{};
-    ev2.UserContext = &mgr;
-    ev2.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
-    ev2.EventHeader.EventDescriptor.Task = 132;
-    ev2.EventHeader.ProcessId = 1234;
-    ev2.EventHeader.ThreadId = 5678;
-    ev2.BufferContext.ProcessorNumber = 1;
-    ev2.EventHeader.TimeStamp.QuadPart = ts2;
-    ev2.UserData = &dwm_payload;
-    ev2.UserDataLength = sizeof(dwm_payload);
-
     EtwSessionManager::on_event_record(&ev2);
+    EtwSessionManager::on_event_record(&ev3);
+    EtwSessionManager::on_event_record(&ev4);
 
+    // Issue #3 exact repro: routine SCHEDULE_PRESENT Id=15/16 with 64-bit QPC (high32 == 80) MUST be ignored.
+    uint64_t fake_qpc = 0x0000005012345678ULL;
+    EVENT_RECORD ev_bad15{};
+    ev_bad15.UserContext = &mgr;
+    ev_bad15.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
+    ev_bad15.EventHeader.EventDescriptor.Task = 13;
+    ev_bad15.EventHeader.EventDescriptor.Id = 15;
+    ev_bad15.EventHeader.EventDescriptor.Opcode = 1;
+    ev_bad15.EventHeader.ProcessId = 1234;
+    ev_bad15.EventHeader.ThreadId = 5678;
+    ev_bad15.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts4 + 10000);
+    ev_bad15.UserData = &fake_qpc;
+    ev_bad15.UserDataLength = sizeof(fake_qpc);
+    EtwSessionManager::on_event_record(&ev_bad15);
+
+    writer->stop();
     mgr.set_running_for_test(false);
+    mgr.set_ndjson_writer(nullptr);
 
     uint64_t drops = 0;
-    auto snap = recorder.snapshot(ts1 - 100, ts2 + 100, &drops);
+    auto snap = recorder.snapshot(ts1 - 100, ts4 + 20000, &drops);
+    // FlightRecorder gets ONLY ev1 (2 vblanks) and escalated ev3 (5 vblanks).
     STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[0].category == static_cast<uint16_t>(EventCategory::DWM_GLITCH));
+    STUTTO_ASSERT((snap[0].flags & EventFlags::DWM_GLITCH_DEDUPLICATED) == 0);
+    STUTTO_ASSERT(snap[0].auxiliary_data == 2);
+    STUTTO_ASSERT(snap[0].payload.dwm.missed_vblanks == 2);
+    STUTTO_ASSERT(snap[1].category == static_cast<uint16_t>(EventCategory::DWM_GLITCH));
+    STUTTO_ASSERT((snap[1].flags & EventFlags::DWM_GLITCH_DEDUPLICATED) == 0);
+    STUTTO_ASSERT(snap[1].auxiliary_data == 5);
+    STUTTO_ASSERT(snap[1].payload.dwm.missed_vblanks == 5);
+    STUTTO_ASSERT(snap[1].duration_us > snap[0].duration_us);
 
-    const auto& rec1 = snap[0];
-    const auto& rec2 = snap[1];
+    // Verify NDJSON captured the deduplicated event (flag set) and induced event, NOT bad Id=15.
+    std::ifstream file(ndjson_path);
+    std::string line;
+    size_t dwm_lines = 0;
+    bool saw_dedup_flag = false;
+    while (std::getline(file, line)) {
+        if (line.find("\"cat\":\"DWM_GLITCH\"") != std::string::npos) {
+            ++dwm_lines;
+            if (line.find("\"flags\":" + std::to_string(EventFlags::DWM_GLITCH_DEDUPLICATED)) != std::string::npos) {
+                saw_dedup_flag = true;
+            }
+        }
+    }
+    STUTTO_ASSERT(dwm_lines == 4);
+    STUTTO_ASSERT(saw_dedup_flag);
 
-    STUTTO_ASSERT(rec1.category == static_cast<uint16_t>(EventCategory::DWM_GLITCH));
-    STUTTO_ASSERT(rec2.category == static_cast<uint16_t>(EventCategory::DWM_GLITCH));
-
-    // First event must NOT have DWM_GLITCH_DEDUPLICATED
-    STUTTO_ASSERT((rec1.flags & EventFlags::DWM_GLITCH_DEDUPLICATED) == 0);
-
-    // Second event MUST have DWM_GLITCH_DEDUPLICATED
-    STUTTO_ASSERT((rec2.flags & EventFlags::DWM_GLITCH_DEDUPLICATED) != 0);
-
-    // Both must have valid parsed durations and aux data
-    STUTTO_ASSERT(rec1.duration_us > 0);
-    STUTTO_ASSERT(rec2.duration_us > 0);
-    STUTTO_ASSERT(rec1.duration_us == rec2.duration_us);
-    STUTTO_ASSERT(rec1.auxiliary_data == 1);
-    STUTTO_ASSERT(rec2.auxiliary_data == 1);
-
-    std::cout << "  -> DWM glitch deduplication flag & duration verification PASSED.\n";
+    file.close();
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> DWM glitch dedup (NDJSON-only), peak escalation, Induced, and Issue #3 repro PASSED.\n";
 }
 
 static void test_clock_resync_seqlock_concurrency() {
@@ -1340,22 +1394,20 @@ static void test_synthetic_ordered_drain_invariant() {
     constexpr size_t EVENT_COUNT = 500;
     const uint64_t base_ts = 1000000ULL;
 
-    struct AudioPayload {
-        uint32_t glitch_count{1};
-        int32_t error_code{0};
-    } audio_data;
+    // Use orphaned DXGI Present Stop events (Audio Id=11 was disabled in Phase 1 / Q5=B).
+    int32_t present_result = 0; // S_OK
 
     for (size_t i = 0; i < EVENT_COUNT; ++i) {
         EVENT_RECORD ev{};
         ev.UserContext = &mgr;
-        ev.EventHeader.ProviderId = AUDIO_PROVIDER_GUID;
-        ev.EventHeader.EventDescriptor.Id = 11;
+        ev.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Id = 43;
         ev.EventHeader.ProcessId = 1234;
         ev.EventHeader.ThreadId = 5678;
         ev.BufferContext.ProcessorNumber = 0;
         ev.EventHeader.TimeStamp.QuadPart = base_ts + (i * 1000);
-        ev.UserData = &audio_data;
-        ev.UserDataLength = sizeof(audio_data);
+        ev.UserData = &present_result;
+        ev.UserDataLength = sizeof(present_result);
 
         EtwSessionManager::on_event_record(&ev);
 
@@ -1679,6 +1731,9 @@ static void test_working_set_trim_cross_thread_correlation() {
     EVENT_RECORD ev_start{};
     ev_start.EventHeader.ProviderId = KERNEL_MEMORY_PROVIDER_GUID;
     ev_start.EventHeader.EventDescriptor.Id = 4;
+    ev_start.EventHeader.EventDescriptor.Task = 4;
+    ev_start.EventHeader.EventDescriptor.Opcode = 1;
+    ev_start.EventHeader.EventDescriptor.Version = 1;
     ev_start.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(start_qpc);
     ev_start.EventHeader.ProcessId = 4; // System process executing trim
     ev_start.EventHeader.ThreadId = 101;
@@ -1698,6 +1753,9 @@ static void test_working_set_trim_cross_thread_correlation() {
     EVENT_RECORD ev_stop{};
     ev_stop.EventHeader.ProviderId = KERNEL_MEMORY_PROVIDER_GUID;
     ev_stop.EventHeader.EventDescriptor.Id = 5;
+    ev_stop.EventHeader.EventDescriptor.Task = 4;
+    ev_stop.EventHeader.EventDescriptor.Opcode = 2;
+    ev_stop.EventHeader.EventDescriptor.Version = 1;
     ev_stop.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(stop_qpc);
     ev_stop.EventHeader.ProcessId = 4;
     ev_stop.EventHeader.ThreadId = 202; // Cross-thread completion
@@ -2570,6 +2628,11 @@ static void test_antimalware_userdata_path_extraction() {
         ev.EventHeader.ActivityId = act;
         ev.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER;
         ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.EventDescriptor.Task =
+            (id == 1 || id == 2) ? 1 :
+            (id == 5 || id == 6) ? 4 :
+            (id == 30 || id == 31) ? 17 :
+            (id == 32 || id == 33) ? 18 : 0;
         ev.EventHeader.EventDescriptor.Version = ver;
         ev.EventHeader.EventDescriptor.Opcode = opcode;
         ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
@@ -3870,14 +3933,14 @@ static void test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc(
     ev367.UserDataLength = sizeof(vidmm_buf);
     EtwSessionManager::on_event_record(&ev367);
 
-    uint8_t paging_buf[64]{};
+    uint8_t paging_buf[56]{};
     uint64_t max_pages = UINT64_MAX;
-    std::memcpy(paging_buf + 48, &max_pages, sizeof(max_pages));
+    std::memcpy(paging_buf + 40, &max_pages, sizeof(max_pages));
     EVENT_RECORD ev510{};
     ev510.UserContext = &mgr;
     ev510.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
     ev510.EventHeader.EventDescriptor.Id = 510;
-    ev510.EventHeader.EventDescriptor.Task = 33;
+    ev510.EventHeader.EventDescriptor.Task = 318;
     ev510.EventHeader.ProcessId = 1234;
     ev510.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 20);
     ev510.UserData = paging_buf;
@@ -3892,16 +3955,17 @@ static void test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc(
     ev370.EventHeader.ProcessId = 1234;
     ev370.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(t0 + 30);
     ev370.UserData = vidmm_buf;
-    ev370.UserDataLength = 28;
+    ev370.UserDataLength = 31;
     EtwSessionManager::on_event_record(&ev370);
 
-    // 3. 32-bit WOW64 D3D12 PSO Create (Start/Stop with GUID_NULL ActivityId)
-    uint32_t pso_32_start[2]{ 0x1111U, 0xABCD1234U }; // 2 * 4B -> pso_ptr at +4
-    uint32_t pso_32_stop[1]{ 0xABCD1234U };           // 1 * 4B -> pso_ptr at +0
+    // 3. 32-bit WOW64 D3D12 PSO Create (Start Id=63 / Stop Id=64, 2*4B -> pso_ptr at +4)
+    uint32_t pso_32_start[2]{ 0x1111U, 0xABCD1234U };
+    uint32_t pso_32_stop[2]{ 0x1111U, 0xABCD1234U };
     EVENT_RECORD d3d_s{};
     d3d_s.UserContext = &mgr;
     d3d_s.EventHeader.ProviderId = DIRECT3D12_PROVIDER_GUID;
     d3d_s.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+    d3d_s.EventHeader.EventDescriptor.Id = 63;
     d3d_s.EventHeader.EventDescriptor.Task = 29;
     d3d_s.EventHeader.EventDescriptor.Opcode = 1;
     d3d_s.EventHeader.ProcessId = 1234;
@@ -3915,6 +3979,7 @@ static void test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc(
     d3d_e.UserContext = &mgr;
     d3d_e.EventHeader.ProviderId = DIRECT3D12_PROVIDER_GUID;
     d3d_e.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+    d3d_e.EventHeader.EventDescriptor.Id = 64;
     d3d_e.EventHeader.EventDescriptor.Task = 29;
     d3d_e.EventHeader.EventDescriptor.Opcode = 2;
     d3d_e.EventHeader.ProcessId = 1234;
@@ -3939,6 +4004,358 @@ static void test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc(
     STUTTO_ASSERT(snap[1].duration_us >= 1900 && snap[1].duration_us <= 2100);
 
     std::cout << "  -> Task 17 guard, page saturation, 32-bit D3D12 PSO, VidMm routing & zero-alloc PASSED.\n";
+}
+
+static void test_d3d12_task66_task67_null_and_nested_activity_id() {
+    std::cout << "[TEST] Validating D3D12 Task 66/67 (GUID_NULL & nested ActivityId isolation)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_d3d12 = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    auto emit_d3d = [&](uint16_t task, uint16_t id, uint8_t op, const GUID& act,
+                        uint32_t tid, uint64_t qpc, void* ud, USHORT len) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DIRECT3D12_PROVIDER_GUID;
+        ev.EventHeader.ActivityId = act;
+        ev.EventHeader.EventDescriptor.Task = task;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.EventDescriptor.Opcode = op;
+        ev.EventHeader.EventDescriptor.Version = 0;
+        ev.EventHeader.ProcessId = 4000;
+        ev.EventHeader.ThreadId = tid;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        ev.UserData = ud;
+        ev.UserDataLength = len;
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 10000000ULL;
+    // Task 66 (0B, GUID_NULL) -> 3 ms
+    emit_d3d(66, 155, 1, GUID_NULL, 101, t0, nullptr, 0);
+    emit_d3d(66, 156, 2, GUID_NULL, 101, t0 + ms_to_qpc_delta(3.0, qpc_freq), nullptr, 0);
+    // Task 67 (0B, GUID_NULL) -> 5 ms, D3D12_COMPUTE_PSO
+    emit_d3d(67, 157, 1, GUID_NULL, 102, t0 + ms_to_qpc_delta(10.0, qpc_freq), nullptr, 0);
+    emit_d3d(67, 158, 2, GUID_NULL, 102, t0 + ms_to_qpc_delta(15.0, qpc_freq), nullptr, 0);
+    // Nested Task 66 wrapping Task 29 sharing the same non-null ActivityId
+    const GUID shared_act = { 0xCAFEBABE, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA } };
+    uint64_t t29_buf[2]{ 0x1000ULL, 0x2000ULL };
+    emit_d3d(66, 155, 1, shared_act, 103, t0 + ms_to_qpc_delta(20.0, qpc_freq), nullptr, 0);
+    emit_d3d(29, 63,  1, shared_act, 103, t0 + ms_to_qpc_delta(21.0, qpc_freq), t29_buf, sizeof(t29_buf));
+    emit_d3d(29, 64,  2, shared_act, 103, t0 + ms_to_qpc_delta(24.0, qpc_freq), t29_buf, sizeof(t29_buf));
+    emit_d3d(66, 156, 2, shared_act, 103, t0 + ms_to_qpc_delta(28.0, qpc_freq), nullptr, 0);
+
+    mgr.set_running_for_test(false);
+    auto snap = recorder.snapshot(t0, t0 + ms_to_qpc_delta(40.0, qpc_freq));
+    STUTTO_ASSERT(snap.size() == 4);
+    STUTTO_ASSERT(snap[0].duration_us >= 2950 && snap[0].duration_us <= 3050);
+    STUTTO_ASSERT((snap[1].flags & EventFlags::D3D12_COMPUTE_PSO) != 0);
+    STUTTO_ASSERT(snap[1].duration_us >= 4950 && snap[1].duration_us <= 5050);
+    STUTTO_ASSERT((snap[2].flags & EventFlags::D3D12_GRAPHICS_PSO) != 0);
+    STUTTO_ASSERT(snap[2].duration_us >= 2950 && snap[2].duration_us <= 3050);
+    STUTTO_ASSERT(snap[3].duration_us >= 7950 && snap[3].duration_us <= 8050);
+    std::cout << "  -> D3D12 Task 66/67 GUID_NULL & nested ActivityId isolation PASSED.\n";
+}
+
+static void test_antimalware_nested_tasks_shared_activity_id() {
+    std::cout << "[TEST] Validating Antimalware nested tasks sharing ActivityId...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_antimalware = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    const GUID shared_act = { 0xDEAD1234, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0x01 } };
+    auto emit_am = [&](uint16_t task, uint16_t id, uint8_t ver, uint8_t op, uint64_t qpc) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = ANTIMALWARE_ENGINE_GUID;
+        ev.EventHeader.ActivityId = shared_act;
+        ev.EventHeader.EventDescriptor.Task = task;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.EventDescriptor.Version = ver;
+        ev.EventHeader.EventDescriptor.Opcode = op;
+        ev.EventHeader.ProcessId = 4444;
+        ev.EventHeader.ThreadId = 5555;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 10000000ULL;
+    emit_am(1,  1,  2, 1, t0);
+    emit_am(17, 30, 2, 1, t0 + ms_to_qpc_delta(1.0, qpc_freq));
+    emit_am(17, 31, 2, 2, t0 + ms_to_qpc_delta(4.0, qpc_freq));
+    emit_am(1,  2,  2, 2, t0 + ms_to_qpc_delta(8.0, qpc_freq));
+
+    mgr.set_running_for_test(false);
+    auto snap = recorder.snapshot(t0, t0 + ms_to_qpc_delta(15.0, qpc_freq));
+    STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[0].duration_us >= 2950 && snap[0].duration_us <= 3050);
+    STUTTO_ASSERT(snap[1].duration_us >= 7950 && snap[1].duration_us <= 8050);
+    std::cout << "  -> Antimalware nested tasks shared ActivityId PASSED.\n";
+}
+
+static void test_dwm_drift_latch_and_out_of_order_dedup() {
+    std::cout << "[TEST] Validating DWM drift latches & full-ring out-of-order dedup...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_dwm_core = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    auto make_payload = [&](uint8_t (&buf)[96], uint32_t missed, uint64_t freq) {
+        std::memset(buf, 0, sizeof(buf));
+        const uint64_t period = 166667ULL;
+        const uint64_t t_glitch = period * missed;
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_TGLITCH, &t_glitch, sizeof(t_glitch));
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &freq, sizeof(freq));
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &period, sizeof(period));
+    };
+
+    // 1. Version mismatch (v1) must fail closed AND trigger one-shot drift warning on stop().
+    uint8_t good_p[96]{};
+    make_payload(good_p, 2, qpc_freq);
+    EVENT_RECORD ev_v1{};
+    ev_v1.UserContext = &mgr;
+    ev_v1.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
+    ev_v1.EventHeader.EventDescriptor.Task = dwm_layout::schedule_glitch::TASK_ID;
+    ev_v1.EventHeader.EventDescriptor.Id = dwm_layout::schedule_glitch::EVENT_ID;
+    ev_v1.EventHeader.EventDescriptor.Opcode = dwm_layout::schedule_glitch::OPCODE;
+    ev_v1.EventHeader.EventDescriptor.Version = 1;
+    ev_v1.EventHeader.ProcessId = 1234;
+    ev_v1.EventHeader.TimeStamp.QuadPart = 10000000LL;
+    ev_v1.UserData = good_p;
+    ev_v1.UserDataLength = sizeof(good_p);
+
+    std::ostringstream err_buf;
+    auto* old_rdbuf = std::cerr.rdbuf(err_buf.rdbuf());
+    EtwSessionManager::on_event_record(&ev_v1);
+    mgr.stop();
+    std::cerr.rdbuf(old_rdbuf);
+
+    STUTTO_ASSERT(recorder.snapshot(0, UINT64_MAX).empty());
+    STUTTO_ASSERT(err_buf.str().find("SCHEDULE_GLITCH") != std::string::npos);
+
+    // 2. Reject 32-bit header, short payload, and bogus qpcFrequency
+    mgr.set_running_for_test(true);
+    EVENT_RECORD ev_32 = ev_v1;
+    ev_32.EventHeader.EventDescriptor.Version = 0;
+    ev_32.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+    EtwSessionManager::on_event_record(&ev_32);
+
+    EVENT_RECORD ev_short = ev_v1;
+    ev_short.EventHeader.EventDescriptor.Version = 0;
+    ev_short.UserDataLength = 32;
+    EtwSessionManager::on_event_record(&ev_short);
+
+    uint8_t bad_freq_lo[96]{}, bad_freq_hi[96]{};
+    make_payload(bad_freq_lo, 2, 1ULL);
+    make_payload(bad_freq_hi, 2, 0xFFFFF80000000000ULL);
+    EVENT_RECORD ev_bf = ev_v1;
+    ev_bf.EventHeader.EventDescriptor.Version = 0;
+    ev_bf.UserData = bad_freq_lo;
+    EtwSessionManager::on_event_record(&ev_bf);
+    ev_bf.UserData = bad_freq_hi;
+    EtwSessionManager::on_event_record(&ev_bf);
+    STUTTO_ASSERT(recorder.snapshot(0, UINT64_MAX).empty());
+
+    // 3. Full-ring out-of-order dedup: 100ms (2vb) and 160ms (5vb), then 130ms (3vb) -> deduped against 5vb peak
+    FlightRecorder rec2(1024);
+    TriggerEngine eng2(trig_cfg, qpc_freq);
+    EtwSessionManager mgr2(rec2, eng2, sess_cfg);
+    mgr2.set_running_for_test(true);
+
+    uint8_t p2[96]{}, p3[96]{}, p5[96]{};
+    make_payload(p2, 2, qpc_freq);
+    make_payload(p3, 3, qpc_freq);
+    make_payload(p5, 5, qpc_freq);
+
+    auto send_dwm = [&](uint8_t* p, uint64_t ts_ms) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr2;
+        ev.EventHeader.ProviderId = DWM_CORE_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = dwm_layout::schedule_glitch::TASK_ID;
+        ev.EventHeader.EventDescriptor.Id = dwm_layout::schedule_glitch::EVENT_ID;
+        ev.EventHeader.EventDescriptor.Opcode = dwm_layout::schedule_glitch::OPCODE;
+        ev.EventHeader.EventDescriptor.Version = 0;
+        ev.EventHeader.ProcessId = 1234;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ms_to_qpc_delta(static_cast<double>(ts_ms), qpc_freq));
+        ev.UserData = p;
+        ev.UserDataLength = 96;
+        EtwSessionManager::on_event_record(&ev);
+    };
+    send_dwm(p2, 100);
+    send_dwm(p5, 160);
+    send_dwm(p3, 130); // within 50ms of BOTH 100ms (2vb) and 160ms (5vb) -> must NOT escalate
+    mgr2.set_running_for_test(false);
+    STUTTO_ASSERT(rec2.snapshot(0, UINT64_MAX).size() == 2);
+    std::cout << "  -> DWM drift latches & full-ring out-of-order dedup PASSED.\n";
+}
+
+static void test_power_event37_longcapinfo_19byte_layout() {
+    std::cout << "[TEST] Validating Power Event 37 19-byte LongCapInfo37Args...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_processor_power = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    auto send_pwr = [&](uint16_t group, uint8_t num, uint32_t cap_sec, USHORT len, uint64_t ts) {
+        uint8_t buf[19]{};
+        std::memcpy(buf + 0, &group, sizeof(group));
+        std::memcpy(buf + 2, &num, sizeof(num));
+        std::memcpy(buf + 3, &cap_sec, sizeof(cap_sec));
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = KERNEL_PROCESSOR_POWER_GUID;
+        ev.EventHeader.EventDescriptor.Task = 7;
+        ev.EventHeader.EventDescriptor.Id = 37;
+        ev.EventHeader.EventDescriptor.Opcode = 0;
+        ev.EventHeader.EventDescriptor.Version = 0;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = buf;
+        ev.UserDataLength = len;
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    send_pwr(1, 3, 12, 19, 1000000ULL);
+    send_pwr(0, 0, 0, 19, 1001000ULL);     // zero seconds rejected
+    send_pwr(0, 0, 86401, 19, 1002000ULL); // >86400 rejected
+    send_pwr(0, 0, 5, 18, 1003000ULL);     // <19B rejected
+    mgr.set_running_for_test(false);
+
+    auto snap = recorder.snapshot(0, UINT64_MAX);
+    STUTTO_ASSERT(snap.size() == 1);
+    STUTTO_ASSERT(snap[0].category == static_cast<uint16_t>(EventCategory::THERMAL_THROTTLE));
+    STUTTO_ASSERT(snap[0].cpu_index == 67);
+    STUTTO_ASSERT(snap[0].auxiliary_data == 12);
+    std::cout << "  -> Power Event 37 19-byte LongCapInfo37Args PASSED.\n";
+}
+
+static void test_kernel_memory_ws_trim_v0_v1_and_nonzero_status_cleanup() {
+    std::cout << "[TEST] Validating Kernel-Memory Id=5 v0/v1 & non-zero NTSTATUS cleanup...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_kernel_memory = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    auto send_start = [&](uint32_t pid, uint64_t ts) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = KERNEL_MEMORY_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = 4;
+        ev.EventHeader.EventDescriptor.Id = 4;
+        ev.EventHeader.EventDescriptor.Opcode = 1;
+        ev.EventHeader.EventDescriptor.Version = 1;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = &pid;
+        ev.UserDataLength = sizeof(pid);
+        EtwSessionManager::on_event_record(&ev);
+    };
+    auto send_stop_v0 = [&](uint32_t pid, uint32_t status, uint32_t pages, uint64_t ts) {
+        uint8_t buf[12]{};
+        std::memcpy(buf + 0, &pid, 4);
+        std::memcpy(buf + 4, &status, 4);
+        std::memcpy(buf + 8, &pages, 4);
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = KERNEL_MEMORY_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = 4;
+        ev.EventHeader.EventDescriptor.Id = 5;
+        ev.EventHeader.EventDescriptor.Opcode = 2;
+        ev.EventHeader.EventDescriptor.Version = 0;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = buf;
+        ev.UserDataLength = sizeof(buf);
+        EtwSessionManager::on_event_record(&ev);
+    };
+    auto send_stop_v1 = [&](uint32_t pid, uint32_t status, uint64_t pages, uint64_t ts) {
+        uint8_t buf[16]{};
+        std::memcpy(buf + 0, &pid, 4);
+        std::memcpy(buf + 4, &status, 4);
+        std::memcpy(buf + 8, &pages, 8);
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = KERNEL_MEMORY_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = 4;
+        ev.EventHeader.EventDescriptor.Id = 5;
+        ev.EventHeader.EventDescriptor.Opcode = 2;
+        ev.EventHeader.EventDescriptor.Version = 1;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = buf;
+        ev.UserDataLength = sizeof(buf);
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 10000000ULL;
+    // v0 (12 B)
+    send_start(5001, t0);
+    send_stop_v0(5001, 0, 256, t0 + ms_to_qpc_delta(4.0, qpc_freq));
+    // Non-zero NTSTATUS must erase Start so a later unpaired Stop has duration_us == 0
+    send_start(5002, t0 + ms_to_qpc_delta(10.0, qpc_freq));
+    send_stop_v1(5002, 0xC0000001U, 100, t0 + ms_to_qpc_delta(12.0, qpc_freq));
+    send_stop_v1(5002, 0, 512, t0 + ms_to_qpc_delta(20.0, qpc_freq));
+
+    mgr.set_running_for_test(false);
+    auto snap = recorder.snapshot(0, UINT64_MAX);
+    STUTTO_ASSERT(snap.size() == 2);
+    STUTTO_ASSERT(snap[0].pid == 5001);
+    STUTTO_ASSERT(snap[0].auxiliary_data == 256ULL * 4096ULL);
+    STUTTO_ASSERT(snap[0].duration_us >= 3950 && snap[0].duration_us <= 4050);
+    STUTTO_ASSERT(snap[1].pid == 5002);
+    STUTTO_ASSERT(snap[1].auxiliary_data == 512ULL * 4096ULL);
+    STUTTO_ASSERT(snap[1].duration_us == 0);
+    std::cout << "  -> Kernel-Memory Id=5 v0/v1 & non-zero NTSTATUS cleanup PASSED.\n";
+}
+
+static void test_dxgkrnl_vsync_dpc_task11_id17() {
+    std::cout << "[TEST] Validating DxgKrnl VSyncDPC Task 11 Id 17 routing...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_dxgkrnl = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    auto send = [&](uint16_t task, uint16_t id, uint8_t op, uint64_t ts) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = task;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.EventDescriptor.Opcode = op;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        EtwSessionManager::on_event_record(&ev);
+    };
+    send(4,  169, 17, 1000000ULL); // legacy Task 4 -> ignored
+    send(11, 17,  0,  2000000ULL); // real VSyncDPC -> accepted
+    mgr.set_running_for_test(false);
+
+    auto snap = recorder.snapshot(0, UINT64_MAX);
+    STUTTO_ASSERT(snap.size() == 1);
+    STUTTO_ASSERT(snap[0].category == static_cast<uint16_t>(EventCategory::DXGKRNL_VSYNCDPC));
+    std::cout << "  -> DxgKrnl VSyncDPC Task 11 Id 17 routing PASSED.\n";
 }
 
 int main() {
@@ -3996,6 +4413,12 @@ int main() {
         test_out_of_order_timestamp_non_regression();
         test_dxgi_failed_hresult_present_test_and_sub_us_dedup();
         test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc();
+        test_d3d12_task66_task67_null_and_nested_activity_id();
+        test_antimalware_nested_tasks_shared_activity_id();
+        test_dwm_drift_latch_and_out_of_order_dedup();
+        test_power_event37_longcapinfo_19byte_layout();
+        test_kernel_memory_ws_trim_v0_v1_and_nonzero_status_cleanup();
+        test_dxgkrnl_vsync_dpc_task11_id17();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
