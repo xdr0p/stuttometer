@@ -73,3 +73,6 @@ stutto_*.csv
 __pycache__/
 *.py[cod]
 *$py.class
+
+# Local personal notes
+improvements.txt
