@@ -262,6 +262,10 @@ static void test_schema_1_2_benchmark_summary_serialization() {
     STUTTO_ASSERT(std::abs(root["judder_total_span_ms"].get<double>() - 0.0) < 1e-4);
     STUTTO_ASSERT(root.contains("worst_judder_span_ms"));
     STUTTO_ASSERT(std::abs(root["worst_judder_span_ms"].get<double>() - 0.0) < 1e-4);
+    STUTTO_ASSERT(root.contains("periodic_trend"));
+    STUTTO_ASSERT(root["periodic_trend"]["detected"] == false);
+    STUTTO_ASSERT(root["periodic_trend"]["matched_count"] == 0);
+    STUTTO_ASSERT(root["periodic_trend"]["total_count"] == 0);
 
     // Presentation cadence validation
     STUTTO_ASSERT(root.contains("presentation_cadence"));

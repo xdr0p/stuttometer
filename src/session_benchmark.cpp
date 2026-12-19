@@ -5,6 +5,8 @@
 #include <iomanip>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <locale>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -17,8 +19,434 @@
 
 namespace stuttometer {
 
+namespace {
+
+[[nodiscard]] inline double periodic_tolerance(double period_sec) noexcept {
+    return std::clamp(
+        period_sec * bench_tuning::PERIODIC_REL_TOLERANCE,
+        bench_tuning::PERIODIC_ABS_TOLERANCE_FLOOR_S,
+        bench_tuning::PERIODIC_ABS_TOLERANCE_CAP_S);
+}
+
+[[nodiscard]] double log_binom_pmf(size_t n, size_t k, double p) noexcept {
+    constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+    if (k > n) return kNegInf;
+    if (p <= 0.0) return (k == 0) ? 0.0 : kNegInf;
+    if (p >= 1.0) return (k == n) ? 0.0 : kNegInf;
+    const double dn = static_cast<double>(n);
+    const double dk = static_cast<double>(k);
+    return std::lgamma(dn + 1.0) - std::lgamma(dk + 1.0) - std::lgamma(dn - dk + 1.0)
+         + dk * std::log(p) + (dn - dk) * std::log(1.0 - p);
+}
+
+[[nodiscard]] double binom_upper_tail(size_t n, size_t k_min, double p) noexcept {
+    if (k_min == 0) return 1.0;
+    if (k_min > n || p <= 0.0) return 0.0;
+    if (p >= 1.0) return 1.0;
+
+    double lp = log_binom_pmf(n, k_min, p);
+    if (!std::isfinite(lp)) return 0.0;
+
+    const double log_odds = std::log(p) - std::log(1.0 - p);
+    const double mode = static_cast<double>(n) * p;
+    double max_log = lp;
+    double sum_exp = 1.0;
+    for (size_t k = k_min; k < n; ++k) {
+        lp += std::log(static_cast<double>(n - k)) - std::log(static_cast<double>(k + 1)) + log_odds;
+        if (lp > max_log) {
+            sum_exp = sum_exp * std::exp(max_log - lp) + 1.0;
+            max_log = lp;
+        } else {
+            const double diff = lp - max_log;
+            if (diff < -45.0) {
+                if (static_cast<double>(k + 1) > mode) {
+                    break; // Strictly past unimodal peak; remaining tail < 1e-19 of peak
+                }
+            } else {
+                sum_exp += std::exp(diff);
+            }
+        }
+    }
+    return std::clamp(std::exp(max_log) * sum_exp, 0.0, 1.0);
+}
+
+struct MatchedCycle {
+    int64_t k{0};
+    double t{0.0};
+    double abs_res{0.0};
+};
+
+// Monotonic O(N) 1-to-1 cycle matcher into a reused buffer.
+// Keeps the closest event within tol for each integer cycle index k.
+void match_cycles_1to1(
+    const std::vector<double>& times,
+    double anchor,
+    double period,
+    double tol,
+    std::vector<MatchedCycle>& out) {
+    out.clear();
+    if (period <= 0.0 || !std::isfinite(period)) return;
+
+    for (double t : times) {
+        const double raw_k = (t - anchor) / period;
+        if (!std::isfinite(raw_k) || std::abs(raw_k) > 1e12) continue;
+        const int64_t k = static_cast<int64_t>(std::llround(raw_k));
+        const double expected = anchor + static_cast<double>(k) * period;
+        const double res = std::abs(t - expected);
+        if (res > tol) continue;
+
+        if (!out.empty() && out.back().k == k) {
+            if (res < out.back().abs_res) {
+                out.back().t = t;
+                out.back().abs_res = res;
+            }
+        } else {
+            out.push_back({k, t, res});
+        }
+    }
+}
+
+[[nodiscard]] uint32_t count_adjacent_pairs(const std::vector<MatchedCycle>& matched) noexcept {
+    uint32_t adj = 0;
+    for (size_t i = 1; i < matched.size(); ++i) {
+        if (matched[i].k - matched[i - 1].k == 1) {
+            ++adj;
+        }
+    }
+    return adj;
+}
+
+struct RawDelta {
+    double delta_sec{0.0};
+    size_t anchor_idx{0};
+};
+
+struct CandidateWindow {
+    size_t lo{0};
+    size_t hi{0};
+    size_t count{0};
+    double median_delta{0.0};
+};
+
+[[nodiscard]] PeriodicTrend detect_periodic_trend(
+    std::vector<uint64_t>& timestamps_qpc,
+    uint64_t qpc_freq) {
+    PeriodicTrend result{};
+    const size_t raw_n = timestamps_qpc.size();
+    result.total_count = static_cast<uint32_t>(raw_n);
+
+    if (qpc_freq == 0 || raw_n < bench_tuning::PERIODIC_MIN_EVENTS) {
+        return result;
+    }
+
+    std::sort(timestamps_qpc.begin(), timestamps_qpc.end());
+    const uint64_t base_qpc = timestamps_qpc.front();
+
+    std::vector<double> times;
+    times.reserve(raw_n);
+    for (uint64_t qpc : timestamps_qpc) {
+        const double t_sec = qpc_delta_to_ms(qpc - base_qpc, qpc_freq) / 1000.0;
+        if (std::isfinite(t_sec) && t_sec >= 0.0) {
+            times.push_back(t_sec);
+        }
+    }
+
+    const size_t n = times.size();
+    result.total_count = static_cast<uint32_t>(n);
+    if (n < bench_tuning::PERIODIC_MIN_EVENTS) {
+        return result;
+    }
+
+    // 1. Neighbor pairwise deltas
+    const size_t hop = (n <= bench_tuning::PERIODIC_ALL_PAIRS_LIMIT)
+        ? n
+        : bench_tuning::PERIODIC_MAX_PAIR_HOP;
+    std::vector<RawDelta> raw_deltas;
+    raw_deltas.reserve(std::min<size_t>(n * hop, n * (n - 1) / 2));
+
+    for (size_t i = 0; i < n; ++i) {
+        const size_t j_end = std::min(n, i + hop + 1);
+        for (size_t j = i + 1; j < j_end; ++j) {
+            const double d = times[j] - times[i];
+            if (d >= bench_tuning::PERIODIC_MIN_PERIOD_SEC &&
+                d <= bench_tuning::PERIODIC_MAX_PERIOD_SEC &&
+                std::isfinite(d)) {
+                raw_deltas.push_back({d, i});
+            }
+        }
+    }
+
+    const size_t d_count = raw_deltas.size();
+    if (d_count < 2) {
+        return result;
+    }
+
+    std::sort(raw_deltas.begin(), raw_deltas.end(), [](const RawDelta& a, const RawDelta& b) {
+        return a.delta_sec < b.delta_sec;
+    });
+
+    // 2. O(D) two-pointer sliding-window mode discovery
+    std::vector<CandidateWindow> windows;
+    windows.reserve(d_count);
+    size_t hi = 0;
+    for (size_t lo = 0; lo < d_count; ++lo) {
+        if (hi < lo) hi = lo;
+        const double window_hi = raw_deltas[lo].delta_sec + 2.0 * periodic_tolerance(raw_deltas[lo].delta_sec);
+        while (hi < d_count && raw_deltas[hi].delta_sec <= window_hi) {
+            ++hi;
+        }
+        const size_t cnt = hi - lo;
+        if (cnt >= 2) {
+            const size_t mid = lo + cnt / 2;
+            const double med = (cnt % 2 == 1)
+                ? raw_deltas[mid].delta_sec
+                : 0.5 * (raw_deltas[mid - 1].delta_sec + raw_deltas[mid].delta_sec);
+            windows.push_back({lo, hi, cnt, med});
+        }
+    }
+
+    if (windows.empty()) {
+        return result;
+    }
+
+    std::sort(windows.begin(), windows.end(), [](const CandidateWindow& a, const CandidateWindow& b) {
+        if (a.count != b.count) return a.count > b.count;
+        return a.median_delta < b.median_delta;
+    });
+
+    // 3. Greedily pick up to PERIODIC_MAX_CLUSTERS non-overlapping candidate periods
+    std::vector<CandidateWindow> selected_clusters;
+    selected_clusters.reserve(bench_tuning::PERIODIC_MAX_CLUSTERS);
+    for (const auto& w : windows) {
+        bool overlaps = false;
+        for (const auto& prev : selected_clusters) {
+            const double sep = std::abs(w.median_delta - prev.median_delta);
+            if (sep <= periodic_tolerance(prev.median_delta)) {
+                overlaps = true;
+                break;
+            }
+        }
+        if (!overlaps) {
+            selected_clusters.push_back(w);
+            if (selected_clusters.size() >= bench_tuning::PERIODIC_MAX_CLUSTERS) {
+                break;
+            }
+        }
+    }
+
+    // Reused scratch buffers across all evaluations
+    std::vector<MatchedCycle> pass1;
+    std::vector<MatchedCycle> pass2;
+    std::vector<MatchedCycle> sub_match;
+    std::vector<double> sorted_res;
+    std::vector<size_t> anchors;
+    pass1.reserve(n);
+    pass2.reserve(n);
+    sub_match.reserve(n);
+    sorted_res.reserve(n);
+    anchors.reserve(bench_tuning::PERIODIC_MAX_ANCHORS);
+
+    double best_score = -1.0;
+    PeriodicTrend best_trend{};
+    best_trend.total_count = static_cast<uint32_t>(n);
+
+    // 4. Evaluate each (cluster, anchor) pair
+    for (const auto& cluster : selected_clusters) {
+        const double t_cand = cluster.median_delta;
+
+        // Center-outward anchor selection radiating from cluster median index
+        anchors.clear();
+        const size_t mid = cluster.lo + cluster.count / 2;
+        auto try_add_anchor = [&](size_t idx) {
+            if (anchors.size() >= bench_tuning::PERIODIC_MAX_ANCHORS) return;
+            const size_t a = raw_deltas[idx].anchor_idx;
+            if (std::find(anchors.begin(), anchors.end(), a) == anchors.end()) {
+                anchors.push_back(a);
+            }
+        };
+        try_add_anchor(mid);
+        for (size_t off = 1; anchors.size() < bench_tuning::PERIODIC_MAX_ANCHORS; ++off) {
+            const bool left_ok = (mid >= cluster.lo + off);
+            const bool right_ok = (mid + off < cluster.hi);
+            if (!left_ok && !right_ok) break;
+            if (left_ok)  try_add_anchor(mid - off);
+            if (right_ok) try_add_anchor(mid + off);
+        }
+
+        for (size_t anchor_idx : anchors) {
+            double cur_phi = times[anchor_idx];
+            double cur_t   = t_cand;
+
+            for (uint32_t descent = 0; descent <= bench_tuning::PERIODIC_MAX_HARMONIC_DESCENT; ++descent) {
+                if (!std::isfinite(cur_t) ||
+                    cur_t < bench_tuning::PERIODIC_MIN_PERIOD_SEC ||
+                    cur_t > bench_tuning::PERIODIC_MAX_PERIOD_SEC) {
+                    break;
+                }
+
+                // 1. Two iterations of 1-to-1 match -> OLS linear regression refinement
+                bool refined_ok = true;
+                for (int iter = 0; iter < 2; ++iter) {
+                    match_cycles_1to1(times, cur_phi, cur_t, periodic_tolerance(cur_t), pass1);
+                    if (pass1.size() < bench_tuning::PERIODIC_MIN_MATCHES) {
+                        refined_ok = false;
+                        break;
+                    }
+                    double sum_k = 0.0;
+                    double sum_t = 0.0;
+                    for (const auto& mc : pass1) {
+                        sum_k += static_cast<double>(mc.k);
+                        sum_t += mc.t;
+                    }
+                    const double inv_m = 1.0 / static_cast<double>(pass1.size());
+                    const double mean_k = sum_k * inv_m;
+                    const double mean_t = sum_t * inv_m;
+
+                    double num = 0.0;
+                    double den = 0.0;
+                    for (const auto& mc : pass1) {
+                        const double dk = static_cast<double>(mc.k) - mean_k;
+                        num += dk * (mc.t - mean_t);
+                        den += dk * dk;
+                    }
+                    if (den <= 0.0) {
+                        refined_ok = false;
+                        break;
+                    }
+                    const double next_t = num / den;
+                    if (!std::isfinite(next_t) ||
+                        next_t < bench_tuning::PERIODIC_MIN_PERIOD_SEC ||
+                        next_t > bench_tuning::PERIODIC_MAX_PERIOD_SEC) {
+                        refined_ok = false;
+                        break;
+                    }
+                    cur_t = next_t;
+                    cur_phi = mean_t - cur_t * mean_k;
+                }
+                if (!refined_ok) {
+                    break;
+                }
+
+                // 2. Final match on refined grid
+                const double tol_ref = periodic_tolerance(cur_t);
+                match_cycles_1to1(times, cur_phi, cur_t, tol_ref, pass2);
+                const size_t m = pass2.size();
+                if (m < bench_tuning::PERIODIC_MIN_MATCHES) {
+                    break;
+                }
+
+                const int64_t span = pass2.back().k - pass2.front().k + 1;
+                if (span <= 0) {
+                    break;
+                }
+                const double occ = static_cast<double>(m) / static_cast<double>(span);
+
+                // 3. Sub-period harmonic alias check BEFORE frac_ok so high-order harmonics
+                //    (e.g., 120s = 8x15s) can descend directly to their fundamental period.
+                bool is_harmonic_alias = false;
+                double best_t_sub = 0.0;
+                size_t best_m_sub = 0;
+                for (int div = 2; div <= 4; ++div) {
+                    const double t_sub = cur_t / static_cast<double>(div);
+                    if (t_sub < 0.5) continue;
+                    const double tol_sub = std::min(tol_ref, std::max(0.15, t_sub * bench_tuning::PERIODIC_REL_TOLERANCE));
+                    match_cycles_1to1(times, cur_phi, t_sub, tol_sub, sub_match);
+                    const size_t m_sub = sub_match.size();
+                    if (m_sub >= m + std::max<size_t>(2, m / 2)) {
+                        const int64_t sub_span = sub_match.back().k - sub_match.front().k + 1;
+                        if (sub_span > 0) {
+                            const double occ_sub = static_cast<double>(m_sub) / static_cast<double>(sub_span);
+                            if (occ_sub >= bench_tuning::PERIODIC_MIN_CYCLE_OCCUPANCY) {
+                                is_harmonic_alias = true;
+                                if (m_sub > best_m_sub) {
+                                    best_m_sub = m_sub;
+                                    best_t_sub = t_sub;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (is_harmonic_alias) {
+                    if (best_t_sub >= bench_tuning::PERIODIC_MIN_PERIOD_SEC) {
+                        cur_t = best_t_sub;
+                        continue;
+                    }
+                    break;
+                }
+
+                // 4. Remaining guardrails: match fraction, occupancy, adjacent 1x-period support
+                const double frac = static_cast<double>(m) / static_cast<double>(n);
+                const bool frac_ok = (frac >= bench_tuning::PERIODIC_MIN_MATCH_FRACTION) ||
+                                     (m >= bench_tuning::PERIODIC_HIGH_MATCH_COUNT &&
+                                      frac >= bench_tuning::PERIODIC_MIN_MATCH_FRACTION_HI);
+                if (!frac_ok || occ < bench_tuning::PERIODIC_MIN_CYCLE_OCCUPANCY) {
+                    break;
+                }
+                if (count_adjacent_pairs(pass2) < bench_tuning::PERIODIC_MIN_ADJACENT_PAIRS) {
+                    break;
+                }
+
+                // 5. Bonferroni-corrected exact binomial significance check
+                sorted_res.clear();
+                double sum_sq_res = 0.0;
+                for (const auto& mc : pass2) {
+                    sorted_res.push_back(mc.abs_res);
+                    sum_sq_res += mc.abs_res * mc.abs_res;
+                }
+                std::sort(sorted_res.begin(), sorted_res.end());
+
+                bool sig_ok = false;
+                if (n >= 4 && m >= 4) {
+                    const size_t trials = n - 2;
+                    const size_t max_trim = (m >= 5) ? 1 : 0;
+                    for (size_t trim = 0; trim <= max_trim; ++trim) {
+                        const size_t m_sub = m - trim;
+                        if (m_sub < 3) continue;
+                        const double r_edge = sorted_res[m_sub - 1];
+                        const double w_eff = std::min(tol_ref, std::max(r_edge, std::min(0.5, 0.015 * cur_t)));
+                        const double p_eff = std::min(0.5, (2.0 * w_eff) / cur_t);
+                        const double p_raw = binom_upper_tail(trials, m_sub - 2, p_eff);
+                        const double p_adj = std::min(1.0, p_raw * static_cast<double>(d_count));
+                        if (p_adj <= bench_tuning::PERIODIC_MAX_ADJUSTED_PVALUE) {
+                            sig_ok = true;
+                            break;
+                        }
+                    }
+                }
+                if (!sig_ok) {
+                    break;
+                }
+
+                // 6. Compute RMS jitter, score, and confidence
+                const double jitter_sec = std::sqrt(sum_sq_res / static_cast<double>(m));
+                const double norm_jitter = std::min(1.0, jitter_sec / tol_ref);
+                const double score = static_cast<double>(m) * occ * (1.0 - 0.15 * norm_jitter);
+
+                if (score > best_score) {
+                    best_score = score;
+                    best_trend.detected = true;
+                    best_trend.interval_sec = cur_t;
+                    best_trend.jitter_sec = jitter_sec;
+                    best_trend.matched_count = static_cast<uint32_t>(m);
+                    best_trend.total_count = static_cast<uint32_t>(n);
+                    best_trend.confidence = std::clamp(
+                        0.50 + 0.20 * frac + 0.20 * occ + 0.10 * (1.0 - norm_jitter),
+                        0.50,
+                        0.95);
+                }
+                break; // Terminal fundamental evaluated
+            }
+        }
+    }
+
+    return best_trend;
+}
+
+} // namespace
+
 std::string BenchmarkSummary::to_markdown() const {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << "# Stuttometer Session Benchmark Summary\n\n";
     oss << "- **Target Process:** " << (target_process.empty() ? "N/A" : target_process)
         << " (PID: " << (target_pid == 0 ? "N/A" : std::to_string(target_pid)) << ")\n";
@@ -40,6 +468,13 @@ std::string BenchmarkSummary::to_markdown() const {
     }
     oss << "- **Audio Glitches:** " << audio_glitches_detected << "\n";
     oss << "- **Net Stall Time:** " << std::fixed << std::setprecision(1) << net_stall_ms << " ms\n";
+    if (periodic_trend.detected) {
+        oss << "- **Periodic Pattern:** " << periodic_trend.matched_count << " of "
+            << periodic_trend.total_count << " spikes occurred every ~"
+            << std::fixed << std::setprecision(1) << periodic_trend.interval_sec
+            << "s (jitter \u00B1" << std::fixed << std::setprecision(1)
+            << periodic_trend.jitter_sec << "s)\n";
+    }
     if (judder_episodes > 0) {
         oss << "\n## Judder Episodes\n\n";
         oss << "- **Episodes Detected:** " << judder_episodes << "\n";
@@ -141,6 +576,14 @@ std::string BenchmarkSummary::to_json() const {
     j["judder_episodes"] = judder_episodes;
     j["judder_total_span_ms"] = judder_total_span_ms;
     j["worst_judder_span_ms"] = worst_judder_span_ms;
+    j["periodic_trend"] = {
+        {"detected", periodic_trend.detected},
+        {"interval_sec", periodic_trend.interval_sec},
+        {"jitter_sec", periodic_trend.jitter_sec},
+        {"matched_count", periodic_trend.matched_count},
+        {"total_count", periodic_trend.total_count},
+        {"confidence", periodic_trend.confidence}
+    };
 
     nlohmann::json cadence;
     cadence["pacing_profile"] = pacing_profile_to_string(pacing_profile);
@@ -308,6 +751,13 @@ void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
                 worst_stutter_ms_ = stall_ms;
                 worst_stutter_hypothesis_ = hyp;
             }
+            if (report.trigger.trigger_timestamp_qpc > 0) {
+                if (spike_timestamps_qpc_.size() >= bench_tuning::PERIODIC_MAX_TIMESTAMPS) {
+                    spike_timestamps_qpc_.pop_front();
+                }
+                spike_timestamps_qpc_.push_back(report.trigger.trigger_timestamp_qpc);
+                spike_timestamps_epoch_.fetch_add(1, std::memory_order_release);
+            }
         }
     }
 
@@ -352,7 +802,7 @@ void SessionBenchmark::ingest_filtered_event(uint32_t pid, double duration_ms, T
 }
 
 BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
-    std::lock_guard<std::mutex> sum_lock(summary_mutex_);
+    std::unique_lock<std::mutex> sum_lock(summary_mutex_);
 
     BenchmarkSummary summary{};
     summary.redacted = redact;
@@ -547,8 +997,18 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     }
 
     // Attribution data
+    std::vector<uint64_t> ts_copy;
+    uint64_t snap_ts_epoch = 0;
+    bool periodic_cache_hit = false;
     {
         std::lock_guard<std::mutex> attr_lock(attribution_mutex_);
+        snap_ts_epoch = spike_timestamps_epoch_.load(std::memory_order_acquire);
+        periodic_cache_hit = cached_periodic_valid_ && (cached_periodic_epoch_ == snap_ts_epoch);
+        if (periodic_cache_hit) {
+            summary.periodic_trend = cached_periodic_trend_;
+        } else {
+            ts_copy.assign(spike_timestamps_qpc_.begin(), spike_timestamps_qpc_.end());
+        }
         summary.stutters_detected = stutters_detected_;
         summary.audio_glitches_detected = audio_glitches_detected_;
         summary.minor_stutters = minor_stutters_.load(std::memory_order_relaxed);
@@ -649,12 +1109,28 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         });
     }
 
+    if (!periodic_cache_hit) {
+        sum_lock.unlock();
+        const PeriodicTrend computed = detect_periodic_trend(ts_copy, qpc_freq_);
+        sum_lock.lock();
+        if (spike_timestamps_epoch_.load(std::memory_order_acquire) == snap_ts_epoch) {
+            cached_periodic_trend_ = computed;
+            cached_periodic_epoch_ = snap_ts_epoch;
+            cached_periodic_valid_ = true;
+        }
+        summary.periodic_trend = computed;
+    }
+
     return summary;
 }
 
 void SessionBenchmark::clear_attribution_locked() {
     hypothesis_stats_.clear();
     tag_stats_.clear();
+    spike_timestamps_qpc_.clear();
+    spike_timestamps_epoch_.fetch_add(1, std::memory_order_release);
+    cached_periodic_valid_ = false;
+    cached_periodic_trend_ = PeriodicTrend{};
     stutters_detected_ = 0;
     audio_glitches_detected_ = 0;
     suppressed_transitions_ = 0;

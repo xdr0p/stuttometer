@@ -10,11 +10,11 @@
 // =============================================================================
 
 #define STUTTOMETER_VERSION_MAJOR 0
-#define STUTTOMETER_VERSION_MINOR 14
-#define STUTTOMETER_VERSION_PATCH 3
-#define STUTTOMETER_VERSION_STRING "0.14.3"
-#define STUTTOMETER_VERSION_QUAD 0,14,3,0
-#define STUTTOMETER_VERSION_QUAD_STRING "0.14.3.0"
+#define STUTTOMETER_VERSION_MINOR 15
+#define STUTTOMETER_VERSION_PATCH 0
+#define STUTTOMETER_VERSION_STRING "0.15.0"
+#define STUTTOMETER_VERSION_QUAD 0,15,0,0
+#define STUTTOMETER_VERSION_QUAD_STRING "0.15.0.0"
 
 #ifdef __cplusplus
 #include <string_view>

@@ -829,15 +829,29 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             SelectObject(mem_dc, state->font_bold);
             SetTextColor(mem_dc, RGB(241, 245, 249));
             RECT tbl_title_rc = { table_rc.left + scale(16), table_rc.top + scale(12), table_rc.right - scale(16), table_rc.top + scale(32) };
-            DrawTextW(mem_dc, L"Top Stutter Causes", -1, &tbl_title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(mem_dc, L"Top Stutter Causes", -1, &tbl_title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-            if (summary.judder_episodes > 0) {
-                wchar_t j_buf[128];
-                swprintf_s(j_buf, L"Judder: %llu episode(s), %.1f ms total span (worst %.1f ms)",
-                           summary.judder_episodes, summary.judder_total_span_ms, summary.worst_judder_span_ms);
+            if (summary.judder_episodes > 0 || summary.periodic_trend.detected) {
+                wchar_t meta_buf[256]{};
+                if (summary.judder_episodes > 0 && summary.periodic_trend.detected) {
+                    wfmt(meta_buf,
+                         L"Judder: %llu ep (%.1f ms)  |  Periodic: %u/%u every ~%.1fs (\u00B1%.1fs)",
+                         summary.judder_episodes, summary.judder_total_span_ms,
+                         summary.periodic_trend.matched_count, summary.periodic_trend.total_count,
+                         summary.periodic_trend.interval_sec, summary.periodic_trend.jitter_sec);
+                } else if (summary.judder_episodes > 0) {
+                    wfmt(meta_buf, L"Judder: %llu episode(s), %.1f ms total span (worst %.1f ms)",
+                         summary.judder_episodes, summary.judder_total_span_ms, summary.worst_judder_span_ms);
+                } else {
+                    wfmt(meta_buf, L"Periodic: %u/%u every ~%.1fs (\u00B1%.1fs)",
+                         summary.periodic_trend.matched_count, summary.periodic_trend.total_count,
+                         summary.periodic_trend.interval_sec, summary.periodic_trend.jitter_sec);
+                }
+                RECT tbl_meta_rc = tbl_title_rc;
+                tbl_meta_rc.left = table_rc.left + scale(170);
                 SelectObject(mem_dc, state->font_small);
                 SetTextColor(mem_dc, RGB(148, 163, 184));
-                DrawTextW(mem_dc, j_buf, -1, &tbl_title_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(mem_dc, meta_buf, -1, &tbl_meta_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
 
             const TableColumn columns[] = {

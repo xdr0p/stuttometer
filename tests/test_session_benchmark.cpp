@@ -7,6 +7,8 @@
 #include <thread>
 #include <vector>
 #include <cmath>
+#include <algorithm>
+#include <random>
 #include <nlohmann/json.hpp>
 
 static void test_glass_smooth() {
@@ -1128,6 +1130,625 @@ static void test_non_finite_and_overflow_guards() {
     std::cout << "[TEST 28] PASSED\n";
 }
 
+static stuttometer::DiagnosticReport make_spike_report(
+    uint32_t pid,
+    uint64_t timestamp_qpc,
+    double duration_ms = 55.0,
+    stuttometer::TriggerSource source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER,
+    stuttometer::TriggerReason reason = stuttometer::TriggerReason::STATIC_THRESHOLD) {
+    stuttometer::DiagnosticReport rep{};
+    rep.target_process = "game.exe";
+    rep.trigger.target_pid = pid;
+    rep.trigger.source = source;
+    rep.trigger.reason = reason;
+    rep.trigger.duration_ms = duration_ms;
+    rep.trigger.trigger_timestamp_qpc = timestamp_qpc;
+    rep.present_threshold_ms = 16.6667;
+    stuttometer::Diagnosis d{};
+    d.hypothesis = "dpc_isr_spike";
+    d.confidence = 0.85;
+    rep.diagnoses.push_back(d);
+    return rep;
+}
+
+static void test_periodic_clean_with_jitter_and_serialization() {
+    std::cout << "[TEST 29] Periodic Trend - Clean 60s with Jitter & Serialization...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    // 10 periodic spikes around 60s with deterministic jitter <= 1.2s
+    const std::vector<double> periodic_offsets = {
+        0.0, 60.8, 119.2, 180.5, 239.4, 301.1, 359.3, 420.6, 479.0, 540.9
+    };
+    // 6 irregular non-periodic noise spikes
+    const std::vector<double> noise_offsets = {
+        17.3, 83.7, 151.2, 268.9, 392.4, 511.6
+    };
+
+    for (double sec : periodic_offsets) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+    }
+    for (double sec : noise_offsets) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+    }
+
+    auto summary = benchmark.get_summary();
+    STUTTO_ASSERT(summary.periodic_trend.detected);
+    STUTTO_ASSERT(summary.periodic_trend.interval_sec >= 59.0 && summary.periodic_trend.interval_sec <= 61.0);
+    STUTTO_ASSERT(summary.periodic_trend.matched_count >= 10);
+    STUTTO_ASSERT(summary.periodic_trend.total_count == 16);
+    STUTTO_ASSERT(summary.periodic_trend.jitter_sec <= 1.5);
+    STUTTO_ASSERT(summary.periodic_trend.confidence >= 0.70);
+
+    const auto j = nlohmann::json::parse(summary.to_json());
+    STUTTO_ASSERT(j["schema_version"] == "1.5");
+    STUTTO_ASSERT(j.contains("periodic_trend"));
+    STUTTO_ASSERT(j["periodic_trend"]["detected"] == true);
+    STUTTO_ASSERT(j["periodic_trend"]["matched_count"] == summary.periodic_trend.matched_count);
+    STUTTO_ASSERT(j["periodic_trend"]["total_count"] == 16);
+    STUTTO_ASSERT(j["periodic_trend"].contains("interval_sec"));
+    STUTTO_ASSERT(j["periodic_trend"].contains("jitter_sec"));
+    STUTTO_ASSERT(j["periodic_trend"].contains("confidence"));
+
+    const std::string md = summary.to_markdown();
+    STUTTO_ASSERT(md.find("- **Periodic Pattern:**") != std::string::npos);
+    STUTTO_ASSERT(md.find("~60.") != std::string::npos);
+    STUTTO_ASSERT(md.find("jitter \xC2\xB1") != std::string::npos);
+    std::cout << "[TEST 29] PASSED\n";
+}
+
+static void test_periodic_missing_cycles() {
+    std::cout << "[TEST 30] Periodic Trend - Missing Cycles Resilience...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    // k = {0, 1, 2, 4, 5, 7} * 60s with +-1.0s jitter
+    const std::vector<double> offsets = {
+        0.0, 60.4, 119.3, 240.6, 299.2, 420.5
+    };
+    for (double sec : offsets) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+    }
+
+    auto summary = benchmark.get_summary();
+    STUTTO_ASSERT(summary.periodic_trend.detected);
+    STUTTO_ASSERT(summary.periodic_trend.interval_sec >= 59.0 && summary.periodic_trend.interval_sec <= 61.0);
+    STUTTO_ASSERT(summary.periodic_trend.matched_count == 6);
+    STUTTO_ASSERT(summary.periodic_trend.total_count == 6);
+    std::cout << "[TEST 30] PASSED\n";
+}
+
+static void test_periodic_harmonic_disambiguation() {
+    std::cout << "[TEST 31] Periodic Trend - Harmonic & Sub-Harmonic Disambiguation...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+
+    // 60s spikes + 1 stray spike at 90s -> must detect ~60s, NOT 30s
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        const std::vector<double> offsets = { 0.0, 60.2, 90.0, 119.8, 180.1, 240.3 };
+        for (double sec : offsets) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        auto summary = benchmark.get_summary();
+        STUTTO_ASSERT(summary.periodic_trend.detected);
+        STUTTO_ASSERT(summary.periodic_trend.interval_sec >= 58.0 && summary.periodic_trend.interval_sec <= 62.0);
+    }
+
+    // Pure 30s spikes (8x) -> must detect ~30s, NOT 60s
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        for (int i = 0; i < 8; ++i) {
+            const double sec = static_cast<double>(i) * 30.0 + ((i % 2 == 0) ? 0.2 : -0.2);
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        auto summary = benchmark.get_summary();
+        STUTTO_ASSERT(summary.periodic_trend.detected);
+        STUTTO_ASSERT(summary.periodic_trend.interval_sec >= 29.0 && summary.periodic_trend.interval_sec <= 31.0);
+        STUTTO_ASSERT(summary.periodic_trend.matched_count == 8);
+    }
+    std::cout << "[TEST 31] PASSED\n";
+}
+
+static void test_periodic_cooldown_storm_rejected() {
+    std::cout << "[TEST 32] Periodic Trend - Cooldown-Throttled Stutter Storm Rejected...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    // 30 spikes spaced at 1.05s -> must NOT alias to 3.15s
+    for (int i = 0; i < 30; ++i) {
+        const double sec = static_cast<double>(i) * 1.05;
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+    }
+
+    auto summary = benchmark.get_summary();
+    STUTTO_ASSERT(!summary.periodic_trend.detected);
+    STUTTO_ASSERT(summary.periodic_trend.total_count == 30);
+    std::cout << "[TEST 32] PASSED\n";
+}
+
+static void test_periodic_random_noise_no_false_positive() {
+    std::cout << "[TEST 33] Periodic Trend - Random Non-Periodic Noise...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    const std::vector<double> irregular = {
+        0.0, 4.3, 19.8, 31.2, 74.6, 82.1, 129.5, 166.7,
+        211.0, 219.4, 287.9, 344.2, 412.6, 489.1, 533.8, 610.5
+    };
+    for (double sec : irregular) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+    }
+
+    auto summary = benchmark.get_summary();
+    STUTTO_ASSERT(!summary.periodic_trend.detected);
+    STUTTO_ASSERT(summary.periodic_trend.total_count == 16);
+
+    const auto j = nlohmann::json::parse(summary.to_json());
+    STUTTO_ASSERT(j["periodic_trend"]["detected"] == false);
+    STUTTO_ASSERT(j["periodic_trend"]["total_count"] == 16);
+
+    const std::string md = summary.to_markdown();
+    STUTTO_ASSERT(md.find("Periodic Pattern:") == std::string::npos);
+    std::cout << "[TEST 33] PASSED\n";
+}
+
+static void test_periodic_edge_cases_and_filtering() {
+    std::cout << "[TEST 34] Periodic Trend - Edge Cases & Filtering Invariants...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+
+    // Fewer than 4 events (0, 1, 2, 3)
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        STUTTO_ASSERT(!benchmark.get_summary().periodic_trend.detected);
+        for (int i = 0; i < 3; ++i) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(i * 60000.0, qpc_freq)));
+            auto s = benchmark.get_summary();
+            STUTTO_ASSERT(!s.periodic_trend.detected);
+            STUTTO_ASSERT(s.periodic_trend.total_count == static_cast<uint32_t>(i + 1));
+        }
+    }
+
+    // Duplicate / burst timestamps
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        for (double sec : { 0.0, 0.0, 0.0, 60.0, 60.0, 60.0 }) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        STUTTO_ASSERT(!benchmark.get_summary().periodic_trend.detected);
+
+        benchmark.reset();
+        for (int i = 0; i < 5; ++i) {
+            benchmark.ingest_report(make_spike_report(1234, base_qpc));
+        }
+        STUTTO_ASSERT(!benchmark.get_summary().periodic_trend.detected);
+    }
+
+    // Out-of-order ingest_report() delivery
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        for (double sec : { 240.0, 60.2, 180.1, 0.0, 119.9, 300.0 }) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        auto s = benchmark.get_summary();
+        STUTTO_ASSERT(s.periodic_trend.detected);
+        STUTTO_ASSERT(s.periodic_trend.interval_sec >= 59.0 && s.periodic_trend.interval_sec <= 61.0);
+    }
+
+    // qpc_freq == 0 and trigger_timestamp_qpc == 0
+    {
+        stuttometer::SessionBenchmark zero_freq_bench(0);
+        zero_freq_bench.retarget(1234);
+        for (int i = 0; i < 6; ++i) {
+            zero_freq_bench.ingest_report(make_spike_report(1234, base_qpc + i * 600000000ULL));
+        }
+        auto s0 = zero_freq_bench.get_summary();
+        STUTTO_ASSERT(!s0.periodic_trend.detected);
+        STUTTO_ASSERT(std::isfinite(s0.periodic_trend.interval_sec));
+
+        stuttometer::SessionBenchmark normal_bench(qpc_freq);
+        normal_bench.retarget(1234);
+        for (int i = 0; i < 6; ++i) {
+            normal_bench.ingest_report(make_spike_report(1234, 0));
+        }
+        auto sz = normal_bench.get_summary();
+        STUTTO_ASSERT(!sz.periodic_trend.detected);
+        STUTTO_ASSERT(sz.periodic_trend.total_count == 0);
+    }
+
+    // Excluded categories: AUDIO_GLITCH, CADENCE_JUDDER (every 5s!), NORMAL minor, suppressed transition
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        for (int i = 0; i < 10; ++i) {
+            const uint64_t ts = base_qpc + stuttometer::ms_to_qpc_delta(i * 5000.0, qpc_freq);
+            benchmark.ingest_report(make_spike_report(1234, ts, 50.0, stuttometer::TriggerSource::AUDIO_GLITCH));
+            benchmark.ingest_report(make_spike_report(1234, ts, 5000.0, stuttometer::TriggerSource::FRAME_PACING_JUDDER, stuttometer::TriggerReason::CADENCE_JUDDER));
+            benchmark.ingest_report(make_spike_report(1234, ts, 20.0)); // NORMAL (< 1.5 * 16.6667ms)
+            auto sup = make_spike_report(1234, ts, 200.0);
+            sup.event_context.classification = stuttometer::EventContextClass::LOADING_SCREEN;
+            sup.event_context.policy_applied = true;
+            benchmark.ingest_report(sup);
+        }
+        auto s = benchmark.get_summary();
+        STUTTO_ASSERT(!s.periodic_trend.detected);
+        STUTTO_ASSERT(s.periodic_trend.total_count == 0);
+    }
+    std::cout << "[TEST 34] PASSED\n";
+}
+
+static void test_periodic_competing_patterns() {
+    std::cout << "[TEST 35] Periodic Trend - Competing Patterns (10s vs 60s)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    // 10s timer (10x)
+    for (int i = 0; i < 10; ++i) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(i * 10000.0, qpc_freq)));
+    }
+    // 60s timer (4x, offset to avoid exact overlap)
+    for (int i = 0; i < 4; ++i) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta((13.7 + i * 60.0) * 1000.0, qpc_freq)));
+    }
+
+    auto s = benchmark.get_summary();
+    STUTTO_ASSERT(s.periodic_trend.detected);
+    STUTTO_ASSERT(s.periodic_trend.interval_sec >= 9.5 && s.periodic_trend.interval_sec <= 10.5);
+    std::cout << "[TEST 35] PASSED\n";
+}
+
+static void test_periodic_lifecycle_fifo_and_redaction() {
+    std::cout << "[TEST 36] Periodic Trend - FIFO Cap, Redaction & Reset/Retarget...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    // First 200 irregular timestamps
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> step(3.5, 41.0);
+    double t = 0.0;
+    for (int i = 0; i < 200; ++i) {
+        t += step(rng);
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(t * 1000.0, qpc_freq)));
+    }
+    // Next 400 spikes strictly at 15.0s -> FIFO drops the first 88 irregular spikes
+    for (int i = 0; i < 400; ++i) {
+        t += 15.0;
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(t * 1000.0, qpc_freq)));
+    }
+
+    auto s = benchmark.get_summary();
+    STUTTO_ASSERT(s.periodic_trend.detected);
+    STUTTO_ASSERT(s.periodic_trend.total_count == stuttometer::bench_tuning::PERIODIC_MAX_TIMESTAMPS);
+    STUTTO_ASSERT(s.periodic_trend.interval_sec >= 14.5 && s.periodic_trend.interval_sec <= 15.5);
+
+    // Redaction preserves periodic_trend intact (no PII)
+    auto sr = benchmark.get_summary(true);
+    STUTTO_ASSERT(sr.periodic_trend.detected);
+    STUTTO_ASSERT(sr.periodic_trend.total_count == s.periodic_trend.total_count);
+    STUTTO_ASSERT(std::abs(sr.periodic_trend.interval_sec - s.periodic_trend.interval_sec) < 1e-9);
+
+    // reset() clears periodic_trend
+    benchmark.reset();
+    auto s_reset = benchmark.get_summary();
+    STUTTO_ASSERT(!s_reset.periodic_trend.detected);
+    STUTTO_ASSERT(s_reset.periodic_trend.total_count == 0);
+
+    // Populate again, then retarget() clears periodic_trend
+    for (int i = 0; i < 6; ++i) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(i * 60000.0, qpc_freq)));
+    }
+    STUTTO_ASSERT(benchmark.get_summary().periodic_trend.detected);
+    benchmark.retarget(5678);
+    auto s_ret = benchmark.get_summary();
+    STUTTO_ASSERT(!s_ret.periodic_trend.detected);
+    STUTTO_ASSERT(s_ret.periodic_trend.total_count == 0);
+    std::cout << "[TEST 36] PASSED\n";
+}
+
+static void test_periodic_small_even_count_jitter() {
+    std::cout << "[TEST 37] Periodic Trend - Small Even-Count Median with Jitter (N=5)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+
+    auto run_case = [&](double period, double jit) {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        // Alternating +/-jit produces [period - 2*jit, period - 2*jit, period + 2*jit, period + 2*jit]
+        // whose middle two elements MUST be averaged (not upper-median).
+        for (int i = 0; i < 5; ++i) {
+            const double sign = (i % 2 == 0) ? -1.0 : 1.0;
+            const double sec = 10.0 + static_cast<double>(i) * period + sign * jit;
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        auto s = benchmark.get_summary();
+        STUTTO_ASSERT(s.periodic_trend.detected);
+        STUTTO_ASSERT(s.periodic_trend.matched_count == 5);
+        STUTTO_ASSERT(std::abs(s.periodic_trend.interval_sec - period) <= std::max(1.0, period * 0.03));
+    };
+
+    run_case(60.0, 1.0);
+    run_case(30.0, 0.5);
+    run_case(10.0, 0.2);
+    std::cout << "[TEST 37] PASSED\n";
+}
+
+static void test_periodic_long_period_amid_short_noise() {
+    std::cout << "[TEST 38] Periodic Trend - Long Period Amid Short Noise Clusters...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+
+    // 15x 60.0s (+-0.2s) + 35 random noise spikes over 900s (incl. short 3.5s-8s noise)
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        std::mt19937 rng(123);
+        std::uniform_real_distribution<double> jit(-0.2, 0.2);
+        std::uniform_real_distribution<double> noise(0.0, 900.0);
+        for (int i = 0; i < 15; ++i) {
+            const double sec = 5.0 + i * 60.0 + jit(rng);
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        for (double s_short : { 12.0, 16.0, 20.0, 24.0, 28.0 }) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(s_short * 1000.0, qpc_freq)));
+        }
+        for (int i = 0; i < 30; ++i) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(noise(rng) * 1000.0, qpc_freq)));
+        }
+        auto s = benchmark.get_summary();
+        STUTTO_ASSERT(s.periodic_trend.detected);
+        STUTTO_ASSERT(s.periodic_trend.interval_sec >= 59.0 && s.periodic_trend.interval_sec <= 61.0);
+        STUTTO_ASSERT(s.periodic_trend.matched_count >= 14);
+    }
+
+    // 10x 300.0s (+-0.5s) + 25 random noise spikes over 3000s
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        std::mt19937 rng(456);
+        std::uniform_real_distribution<double> jit(-0.5, 0.5);
+        std::uniform_real_distribution<double> noise(0.0, 3000.0);
+        for (int i = 0; i < 10; ++i) {
+            const double sec = 20.0 + i * 300.0 + jit(rng);
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        for (int i = 0; i < 25; ++i) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(noise(rng) * 1000.0, qpc_freq)));
+        }
+        auto s = benchmark.get_summary();
+        STUTTO_ASSERT(s.periodic_trend.detected);
+        STUTTO_ASSERT(s.periodic_trend.interval_sec >= 298.0 && s.periodic_trend.interval_sec <= 302.0);
+    }
+
+    // Large n=200: 60x 60.0s (+-0.2s) + 140 random noise spikes over 3600s
+    {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        std::mt19937 rng(789);
+        std::uniform_real_distribution<double> jit(-0.2, 0.2);
+        std::uniform_real_distribution<double> noise(0.0, 3600.0);
+        for (int i = 0; i < 60; ++i) {
+            const double sec = 5.0 + i * 60.0 + jit(rng);
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+        }
+        for (int i = 0; i < 140; ++i) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(noise(rng) * 1000.0, qpc_freq)));
+        }
+        auto s = benchmark.get_summary();
+        STUTTO_ASSERT(s.periodic_trend.detected);
+        STUTTO_ASSERT(s.periodic_trend.interval_sec >= 59.0 && s.periodic_trend.interval_sec <= 61.0);
+    }
+    std::cout << "[TEST 38] PASSED\n";
+}
+
+static void test_periodic_harmonic_descent_high_multiple() {
+    std::cout << "[TEST 39] Periodic Trend - High-Multiple Harmonic Descent (n=512, 15s +-0.2s)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> step(3.5, 41.0);
+    std::uniform_real_distribution<double> jit(-0.2, 0.2);
+    double t = 0.0;
+    for (int i = 0; i < 112; ++i) {
+        t += step(rng);
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(t * 1000.0, qpc_freq)));
+    }
+    const double base_p = t + 20.0;
+    for (int i = 0; i < 400; ++i) {
+        const double sec = base_p + i * 15.0 + jit(rng);
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(sec * 1000.0, qpc_freq)));
+    }
+
+    auto s = benchmark.get_summary();
+    STUTTO_ASSERT(s.periodic_trend.detected);
+    STUTTO_ASSERT(s.periodic_trend.total_count == 512);
+    STUTTO_ASSERT(s.periodic_trend.interval_sec >= 14.5 && s.periodic_trend.interval_sec <= 15.5);
+    std::cout << "[TEST 39] PASSED\n";
+}
+
+static void test_periodic_multi_seed_random_and_cooldown_fpr() {
+    std::cout << "[TEST 40] Periodic Trend - Multi-Seed Poisson & Cooldown-Censored FPR Sweep...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+
+    int false_positives = 0;
+    const int total_trials = 100;
+
+    // 50 Poisson random streams (n=16 and n=48 alternating)
+    for (int seed = 0; seed < 50; ++seed) {
+        std::mt19937 rng(1000 + seed);
+        std::exponential_distribution<double> gap(seed % 2 == 0 ? 1.0 / 10.0 : 1.0 / 30.0);
+        const int count = (seed % 2 == 0) ? 16 : 48;
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        double t = 0.0;
+        for (int i = 0; i < count; ++i) {
+            t += gap(rng);
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(t * 1000.0, qpc_freq)));
+        }
+        if (benchmark.get_summary().periodic_trend.detected) {
+            ++false_positives;
+        }
+    }
+
+    // 50 cooldown-censored random bursts (1.0s + Exp(0.5s), n=40)
+    for (int seed = 0; seed < 50; ++seed) {
+        std::mt19937 rng(2000 + seed);
+        std::exponential_distribution<double> extra(2.0); // mean 0.5s
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        double t = 0.0;
+        for (int i = 0; i < 40; ++i) {
+            t += 1.0 + extra(rng);
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(t * 1000.0, qpc_freq)));
+        }
+        if (benchmark.get_summary().periodic_trend.detected) {
+            ++false_positives;
+        }
+    }
+
+    STUTTO_ASSERT(false_positives <= 2); // strict <= 2% FPR across 100 random trials
+    (void)total_trials;
+    std::cout << "[TEST 40] PASSED (FP=" << false_positives << "/100)\n";
+}
+
+static void test_periodic_period_boundaries_and_extreme_qpc() {
+    std::cout << "[TEST 41] Periodic Trend - Period Boundaries & Extreme QPC Guard...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+
+    auto run_period = [&](double p, int count) {
+        stuttometer::SessionBenchmark benchmark(qpc_freq);
+        benchmark.retarget(1234);
+        for (int i = 0; i < count; ++i) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta(i * p * 1000.0, qpc_freq)));
+        }
+        return benchmark.get_summary().periodic_trend;
+    };
+
+    STUTTO_ASSERT(run_period(3.0, 6).detected);
+    STUTTO_ASSERT(!run_period(2.9, 10).detected);
+    STUTTO_ASSERT(run_period(3600.0, 6).detected);
+    STUTTO_ASSERT(!run_period(3601.0, 6).detected);
+
+    // Extreme QPC span with tiny qpc_freq = 1 -> no crash, finite, not detected
+    {
+        stuttometer::SessionBenchmark extreme_bench(1ULL);
+        extreme_bench.retarget(1234);
+        for (uint64_t i = 0; i < 6; ++i) {
+            extreme_bench.ingest_report(make_spike_report(1234, 1ULL + i * 1000000000000000ULL));
+        }
+        auto s = extreme_bench.get_summary();
+        STUTTO_ASSERT(!s.periodic_trend.detected);
+        STUTTO_ASSERT(std::isfinite(s.periodic_trend.interval_sec));
+        STUTTO_ASSERT(std::isfinite(s.periodic_trend.jitter_sec));
+    }
+    std::cout << "[TEST 41] PASSED\n";
+}
+
+static void test_periodic_cache_invalidation_and_concurrency() {
+    std::cout << "[TEST 42] Periodic Trend - Epoch Cache Invalidation & Concurrency...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = 1000000000ULL;
+    stuttometer::SessionBenchmark benchmark(qpc_freq);
+    benchmark.retarget(1234);
+
+    for (int i = 0; i < 6; ++i) {
+        benchmark.ingest_report(make_spike_report(
+            1234, base_qpc + stuttometer::ms_to_qpc_delta(i * 60000.0, qpc_freq)));
+    }
+    auto s1 = benchmark.get_summary(false);
+    auto s2 = benchmark.get_summary(true); // cache hit across redact=true
+    STUTTO_ASSERT(s1.periodic_trend.detected);
+    STUTTO_ASSERT(s2.periodic_trend.detected);
+    STUTTO_ASSERT(s1.periodic_trend.matched_count == s2.periodic_trend.matched_count);
+    STUTTO_ASSERT(std::abs(s1.periodic_trend.interval_sec - s2.periodic_trend.interval_sec) < 1e-9);
+
+    // New spike invalidates cache immediately
+    benchmark.ingest_report(make_spike_report(
+        1234, base_qpc + stuttometer::ms_to_qpc_delta(360000.0, qpc_freq)));
+    auto s3 = benchmark.get_summary(false);
+    STUTTO_ASSERT(s3.periodic_trend.total_count == 7);
+    STUTTO_ASSERT(s3.periodic_trend.matched_count == 7);
+
+    // reset() invalidates cache
+    benchmark.reset();
+    auto s_reset = benchmark.get_summary(false);
+    STUTTO_ASSERT(!s_reset.periodic_trend.detected);
+    STUTTO_ASSERT(s_reset.periodic_trend.total_count == 0);
+
+    // Short bounded concurrent stress (ingest + get_summary + reset)
+    std::atomic<bool> stop{false};
+    std::thread producer([&]() {
+        uint64_t seq = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            benchmark.ingest_report(make_spike_report(
+                1234, base_qpc + stuttometer::ms_to_qpc_delta((seq % 12) * 15000.0, qpc_freq)));
+            if ((seq % 25) == 0) {
+                benchmark.reset();
+            }
+            ++seq;
+        }
+    });
+    for (int i = 0; i < 60; ++i) {
+        auto sc = benchmark.get_summary((i % 2) == 0);
+        STUTTO_ASSERT(std::isfinite(sc.periodic_trend.interval_sec));
+        STUTTO_ASSERT(std::isfinite(sc.periodic_trend.jitter_sec));
+        STUTTO_ASSERT(std::isfinite(sc.periodic_trend.confidence));
+    }
+    stop.store(true, std::memory_order_relaxed);
+    producer.join();
+    std::cout << "[TEST 42] PASSED\n";
+}
+
 int main() {
     try {
         test_glass_smooth();
@@ -1158,8 +1779,22 @@ int main() {
         test_stall_pct_denominator_includes_normal_reports();
         test_benchmark_summary_invalid_utf8_to_json();
         test_non_finite_and_overflow_guards();
+        test_periodic_clean_with_jitter_and_serialization();
+        test_periodic_missing_cycles();
+        test_periodic_harmonic_disambiguation();
+        test_periodic_cooldown_storm_rejected();
+        test_periodic_random_noise_no_false_positive();
+        test_periodic_edge_cases_and_filtering();
+        test_periodic_competing_patterns();
+        test_periodic_lifecycle_fifo_and_redaction();
+        test_periodic_small_even_count_jitter();
+        test_periodic_long_period_amid_short_noise();
+        test_periodic_harmonic_descent_high_multiple();
+        test_periodic_multi_seed_random_and_cooldown_fpr();
+        test_periodic_period_boundaries_and_extreme_qpc();
+        test_periodic_cache_invalidation_and_concurrency();
 
-        std::cout << "\nAll 28 Session Benchmark tests PASSED successfully!\n";
+        std::cout << "\nAll 42 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

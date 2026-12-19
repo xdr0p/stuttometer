@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <deque>
 #include <unordered_map>
 #include <mutex>
 #include "constants.hpp"
@@ -19,6 +20,27 @@ namespace bench_tuning {
     inline constexpr double   FALLBACK_PASS2_MEDIAN_FACTOR  = 1.4;
     inline constexpr uint64_t FALLBACK_MIN_SAMPLES          = 8;
     inline constexpr size_t   FALLBACK_WINDOW_SIZE          = 64;
+
+    // Periodic / regular-interval trend detection tuning (post-capture analysis)
+    inline constexpr size_t   PERIODIC_MAX_TIMESTAMPS         = 512;
+    inline constexpr size_t   PERIODIC_MIN_EVENTS             = 4;
+    inline constexpr size_t   PERIODIC_MIN_MATCHES            = 4;
+    inline constexpr size_t   PERIODIC_MAX_PAIR_HOP           = 32;
+    inline constexpr size_t   PERIODIC_ALL_PAIRS_LIMIT        = 64;
+    inline constexpr size_t   PERIODIC_MAX_CLUSTERS           = 16;
+    inline constexpr size_t   PERIODIC_MAX_ANCHORS            = 12;
+    inline constexpr double   PERIODIC_MIN_PERIOD_SEC         = 3.0;
+    inline constexpr double   PERIODIC_MAX_PERIOD_SEC         = 3600.0;
+    inline constexpr double   PERIODIC_REL_TOLERANCE          = 0.06;
+    inline constexpr double   PERIODIC_ABS_TOLERANCE_FLOOR_S  = 0.25;
+    inline constexpr double   PERIODIC_ABS_TOLERANCE_CAP_S    = 4.0;
+    inline constexpr double   PERIODIC_MIN_CYCLE_OCCUPANCY    = 0.40;
+    inline constexpr uint32_t PERIODIC_MIN_ADJACENT_PAIRS     = 2;
+    inline constexpr double   PERIODIC_MIN_MATCH_FRACTION     = 0.35;
+    inline constexpr double   PERIODIC_MIN_MATCH_FRACTION_HI  = 0.25;
+    inline constexpr size_t   PERIODIC_HIGH_MATCH_COUNT       = 6;
+    inline constexpr double   PERIODIC_MAX_ADJUSTED_PVALUE    = 0.01;
+    inline constexpr uint32_t PERIODIC_MAX_HARMONIC_DESCENT   = 4;
 }
 
 enum class BindingFloorSource : uint8_t {
@@ -72,6 +94,15 @@ struct TagAttributionStat {
     double stall_pct{0.0};
 };
 
+struct PeriodicTrend {
+    bool     detected{false};
+    double   interval_sec{0.0};
+    double   jitter_sec{0.0};
+    uint32_t matched_count{0};
+    uint32_t total_count{0};
+    double   confidence{0.0};
+};
+
 struct BenchmarkSummary {
     std::string target_process;
     uint32_t target_pid{0};
@@ -105,6 +136,7 @@ struct BenchmarkSummary {
     double static_floor_ms{0.0};
     double estimated_binding_floor_ms{0.0};
     BindingFloorSource binding_floor_source{BindingFloorSource::NONE};
+    PeriodicTrend periodic_trend{};
 
     std::string to_json() const;
     std::string to_markdown() const;
@@ -199,10 +231,13 @@ private:
     std::atomic<double> live_effective_delta_{4.0};
 
     // Concurrency control:
-    // summary_mutex_ guards get_summary execution and scratch_buffer_
-    // attribution_mutex_ guards cumulative culprit statistics
+    // summary_mutex_ guards get_summary execution, scratch_buffer_, and cached periodic trend
+    // attribution_mutex_ guards cumulative culprit statistics and spike_timestamps_qpc_
     mutable std::mutex summary_mutex_;
     mutable std::mutex attribution_mutex_;
+    mutable bool cached_periodic_valid_{false};
+    mutable uint64_t cached_periodic_epoch_{0};
+    mutable PeriodicTrend cached_periodic_trend_{};
 
     // Attribution stats (guarded by attribution_mutex_)
     struct HypothesisRecord {
@@ -226,6 +261,12 @@ private:
     uint64_t judder_episodes_{0};
     double   judder_total_span_ms_{0.0};
     double   worst_judder_span_ms_{0.0};
+    // Monotonically incremented whenever spike_timestamps_qpc_ changes (push or clear).
+    // Never reset to 0, preventing ABA across concurrent get_summary() / reset() calls.
+    // Note: includes WARNING+ DWM_GLITCH and frame stutters; excludes AUDIO_GLITCH,
+    // CADENCE_JUDDER, NORMAL minor events, and suppressed transitions.
+    std::deque<uint64_t> spike_timestamps_qpc_;
+    std::atomic<uint64_t> spike_timestamps_epoch_{0};
     std::string target_process_;
 };
 
