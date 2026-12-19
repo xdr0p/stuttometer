@@ -348,6 +348,19 @@ Because games, GPUs, and monitor setups vary widely, real-world feedback bundles
 
 ---
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Committers and reviewers:** [xdr0p](https://github.com/xdr0p)
+- **Approvers:** [xdr0p](https://github.com/xdr0p)
+
+### Privacy Policy
+
+Stuttometer does not transfer any information to other networked systems unless specifically requested by the user. All tracing and diagnostics stay local on your PC unless you manually export and share a report file.
+
+---
+
 ## License
 
 This project is licensed under the **GNU General Public License v3.0** (GPLv3). See the [LICENSE](LICENSE) file for the full text.
