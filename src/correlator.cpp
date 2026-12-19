@@ -952,7 +952,7 @@ DiagnosticReport CorrelationEngine::correlate(
             ss << " from " << trigger.baseline_fps << " FPS / " << trigger.baseline_avg_ms << "ms baseline";
         }
         ss << "). " << software_ruling_out_clause(provider_ctx) << " "
-           << "Suspected GPU-side pipeline stall (GPU decompression/DirectStorage contention, shader compilation, or rasterization bottleneck).";
+           << "Suspected GPU-side pipeline stall or benign pacing gap (shader compilation, rasterization bottleneck, frame-mode transition, or idle/event-driven presentation; in games using it, DirectStorage decompression can also contend).";
         diag.summary = ss.str();
 
         EvidenceItem ev;
@@ -961,7 +961,7 @@ DiagnosticReport CorrelationEngine::correlate(
         ev.cpu_core = trigger.cpu_index;
         ev.offset_from_trigger_ms = 0.0;
         ev.pid = trigger.target_pid;
-        ev.extra_info = "In titles utilizing GPU DirectStorage (e.g. titles using DirectStorage 1.2+ / GPU decompression), GPU decompression compute shaders share execution queues with graphics rendering. If permitted by the game build/anti-cheat, test temporarily renaming dstorage.dll and dstoragecore.dll to isolate.";
+        ev.extra_info = "Common non-fault causes include idle/event-driven presentation, window focus/mode transitions, or shader compilation. Only if this target is a game that ships GPU DirectStorage (dstorage.dll / dstoragecore.dll), compute decompression shaders can share execution queues with rendering; if permitted by the game build/anti-cheat, temporarily renaming those DLLs can isolate it.";
         diag.evidence.push_back(std::move(ev));
 
         hypotheses.push_back(std::move(diag));

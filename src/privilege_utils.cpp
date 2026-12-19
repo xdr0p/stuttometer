@@ -302,6 +302,11 @@ struct CachedProcessName {
     std::chrono::steady_clock::time_point cached_at;
 };
 
+struct SnapshotGuard {
+    HANDLE h;
+    ~SnapshotGuard() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+};
+
 std::string get_process_name_by_pid(uint32_t pid) {
     if (pid == 0) return "System Idle";
     if (pid == 4) return "System";
@@ -322,15 +327,42 @@ std::string get_process_name_by_pid(uint32_t pid) {
     }
 
     std::string name = "PID_" + std::to_string(pid);
+    bool resolved = false;
     HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (h_proc) {
         std::wstring full_str;
         if (query_process_image_path_w(h_proc, full_str)) {
             const size_t slash_pos = full_str.find_last_of(L"\\/");
             std::wstring exe_wstr = (slash_pos != std::wstring::npos) ? full_str.substr(slash_pos + 1) : full_str;
-            name = utf16_to_utf8(exe_wstr);
+            std::string exe_utf8 = utf16_to_utf8(exe_wstr);
+            if (!exe_utf8.empty()) {
+                name = std::move(exe_utf8);
+                resolved = true;
+            }
         }
         CloseHandle(h_proc);
+    }
+
+    // Fallback for PPL / anti-cheat / system processes (e.g., dwm.exe, MsMpEng.exe)
+    // where OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) is denied.
+    if (!resolved) {
+        HANDLE raw_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (raw_snapshot != INVALID_HANDLE_VALUE) {
+            SnapshotGuard snapshot_guard{ raw_snapshot };
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(PROCESSENTRY32W);
+            if (Process32FirstW(raw_snapshot, &pe)) {
+                do {
+                    if (pe.th32ProcessID == pid) {
+                        std::string exe_utf8 = utf16_to_utf8(pe.szExeFile);
+                        if (!exe_utf8.empty()) {
+                            name = std::move(exe_utf8);
+                        }
+                        break;
+                    }
+                } while (Process32NextW(raw_snapshot, &pe));
+            }
+        }
     }
 
     {
@@ -376,11 +408,6 @@ static bool contains_case_insensitive_w(std::wstring_view haystack, std::wstring
     );
     return (it != haystack.end());
 }
-
-struct SnapshotGuard {
-    HANDLE h;
-    ~SnapshotGuard() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
-};
 
 enum class ResolveMatchTier : uint8_t {
     NONE = 0,

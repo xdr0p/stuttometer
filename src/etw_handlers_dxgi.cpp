@@ -151,8 +151,17 @@ void EtwSessionManager::handle_dxgi_event(
             // make_present_flight_key() so nested/interleaved 42->55->43->56 on the same thread pair
             // independently without clobbering. Dedup operates on last_present_table_ inter-Stop deltas
             // and Stop-id identity (43 <-> 56).
+            // In untargeted (Monitor-All) mode, DWM is event-driven and stops presenting when the
+            // desktop is idle; inter-present gaps reflect idle time rather than frame stalls.
+            // Raw events are already emitted above for FlightRecorder/NDJSON fidelity, and real
+            // compositor stalls remain covered by DWM_GLITCH. Explicit DWM targeting still triggers.
+            const uint32_t dwm_pid = cached_dwm_pid_.load(std::memory_order_relaxed);
+            const uint32_t active_target = trigger_engine_.active_target_pid();
+            const bool is_untargeted_dwm =
+                (active_target == 0) && (dwm_pid != 0) && (ctx.pid == dwm_pid);
+
             if (!delta_res.is_baseline_reset && delta_res.effective_dur_us > 0 &&
-                !delta_res.is_duplicate_present_path) {
+                !delta_res.is_duplicate_present_path && !is_untargeted_dwm) {
                 const double dur_ms = delta_res.effective_dur_us / 1000.0;
                 trigger_engine_.on_dxgi_present(
                     ctx.pid, ctx.tid, dur_ms, ctx.timestamp, swapchain_key, ctx.cpu);

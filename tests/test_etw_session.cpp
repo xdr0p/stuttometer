@@ -4358,6 +4358,122 @@ static void test_dxgkrnl_vsync_dpc_task11_id17() {
     std::cout << "  -> DxgKrnl VSyncDPC Task 11 Id 17 routing PASSED.\n";
 }
 
+static void test_dxgi_untargeted_dwm_filtered_from_triggers() {
+    std::cout << "[TEST] Validating DXGI untargeted DWM trigger filtering (raw fidelity preserved)...\n";
+
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 0; // Monitor-All (untargeted)
+    trig_cfg.frame_trigger_mode = FrameTriggerMode::STATIC_ONLY;
+    trig_cfg.present_threshold_ms = 25.0;
+    trig_cfg.window_post_ms = 0.0;
+    trig_cfg.cooldown_ms = 10.0;
+    trig_cfg.min_report_severity = ReportSeverity::ALL;
+    TriggerEngine engine(trig_cfg, qpc_freq);
+
+    EtwSessionConfig sess_cfg{};
+    sess_cfg.enable_dxgi = true;
+    sess_cfg.enable_kernel_process_events = true;
+    EtwSessionManager mgr(recorder, engine, sess_cfg);
+    mgr.set_running_for_test(true);
+
+    // Seed cached_dwm_pid_ = 4444 via synthetic Kernel-Process ProcessStart for dwm.exe
+    constexpr uint32_t DWM_PID = 4444;
+    constexpr uint32_t DWM_TID = 4445;
+    {
+        const wchar_t* dwm_path = L"\\Device\\HarddiskVolume3\\Windows\\System32\\dwm.exe";
+        const size_t image_name_bytes = (std::wcslen(dwm_path) + 1) * sizeof(wchar_t);
+        constexpr size_t image_offset = 48 + 8 + 4; // v4 with 1 SID sub-authority
+        std::vector<uint8_t> payload(image_offset + image_name_bytes, 0);
+        std::memcpy(payload.data() + 0, &DWM_PID, sizeof(uint32_t));
+        const uint32_t ppid = 1000;
+        std::memcpy(payload.data() + 20, &ppid, sizeof(uint32_t));
+        payload[48] = 1;  // SID Revision
+        payload[49] = 1;  // SubAuthorityCount
+        payload[55] = 16; // SECURITY_MANDATORY_LABEL_AUTHORITY
+        std::memcpy(payload.data() + image_offset, dwm_path, image_name_bytes);
+
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = KERNEL_PROCESS_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Id = 1; // ProcessStart
+        ev.EventHeader.EventDescriptor.Version = 4;
+        ev.EventHeader.ProcessId = DWM_PID;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(get_current_qpc());
+        ev.UserData = payload.data();
+        ev.UserDataLength = static_cast<USHORT>(payload.size());
+        EtwSessionManager::on_event_record(&ev);
+    }
+    STUTTO_ASSERT(mgr.dwm_pid() == DWM_PID);
+
+    auto send_dxgi_pair = [&](uint32_t pid, uint32_t tid, uint64_t swapchain, uint64_t start_ts, uint64_t stop_ts) {
+        uint8_t start_buf[16]{};
+        std::memcpy(start_buf, &swapchain, sizeof(uint64_t));
+        const uint32_t flags = 0;
+        const uint32_t sync_interval = 0;
+        std::memcpy(start_buf + 8, &flags, sizeof(uint32_t));
+        std::memcpy(start_buf + 12, &sync_interval, sizeof(uint32_t));
+
+        EVENT_RECORD ev_start{};
+        ev_start.UserContext = &mgr;
+        ev_start.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        ev_start.EventHeader.EventDescriptor.Id = 42;
+        ev_start.EventHeader.ProcessId = pid;
+        ev_start.EventHeader.ThreadId = tid;
+        ev_start.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(start_ts);
+        ev_start.UserData = start_buf;
+        ev_start.UserDataLength = sizeof(start_buf);
+        EtwSessionManager::on_event_record(&ev_start);
+
+        int32_t hr_ok = 0;
+        EVENT_RECORD ev_stop{};
+        ev_stop.UserContext = &mgr;
+        ev_stop.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        ev_stop.EventHeader.EventDescriptor.Id = 43;
+        ev_stop.EventHeader.ProcessId = pid;
+        ev_stop.EventHeader.ThreadId = tid;
+        ev_stop.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(stop_ts);
+        ev_stop.UserData = &hr_ok;
+        ev_stop.UserDataLength = sizeof(hr_ok);
+        EtwSessionManager::on_event_record(&ev_stop);
+    };
+
+    const uint64_t t0 = get_current_qpc();
+    // 1. Untargeted mode (active_target_pid == 0): DWM Stop events enter FlightRecorder,
+    //    but a 60 ms inter-present gap must NOT trigger DXGI_PRESENT_STUTTER.
+    send_dxgi_pair(DWM_PID, DWM_TID, 0x1111ULL, t0, t0 + ms_to_qpc_delta(1.0, qpc_freq));
+    send_dxgi_pair(DWM_PID, DWM_TID, 0x1111ULL, t0 + ms_to_qpc_delta(59.0, qpc_freq), t0 + ms_to_qpc_delta(61.0, qpc_freq));
+
+    auto snap = recorder.snapshot(0, UINT64_MAX);
+    size_t dwm_dxgi_count = 0;
+    for (const auto& r : snap) {
+        if (r.category == static_cast<uint16_t>(EventCategory::DXGI) && r.pid == DWM_PID) {
+            ++dwm_dxgi_count;
+        }
+    }
+    STUTTO_ASSERT(dwm_dxgi_count == 2);
+    STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+
+    // 2. Explicit targeting (active_target_pid == DWM_PID): 60 ms DWM gap DOES trigger.
+    //    Eligible DXGI stalls (>= 15 ms) enter COLLECTING_POST for the adaptive probe window.
+    engine.update_target_pid(DWM_PID, false);
+    const uint64_t t1 = t0 + ms_to_qpc_delta(121.0, qpc_freq);
+    send_dxgi_pair(DWM_PID, DWM_TID, 0x1111ULL, t1, t1 + ms_to_qpc_delta(1.0, qpc_freq));
+    const TriggerState st = engine.current_state();
+    STUTTO_ASSERT(st == TriggerState::COLLECTING_POST || st == TriggerState::FROZEN);
+    TriggerInfo trig{};
+    uint64_t from_qpc = 0;
+    uint64_t to_qpc = 0;
+    const uint64_t poll_qpc = get_current_qpc() + ms_to_qpc_delta(1000.0, qpc_freq);
+    STUTTO_ASSERT(engine.poll_state(poll_qpc, trig, from_qpc, to_qpc));
+    STUTTO_ASSERT(trig.source == TriggerSource::DXGI_PRESENT_STUTTER);
+    STUTTO_ASSERT(trig.target_pid == DWM_PID);
+
+    mgr.set_running_for_test(false);
+    std::cout << "  -> DXGI untargeted DWM trigger filtering & explicit targeting PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -4419,6 +4535,7 @@ int main() {
         test_power_event37_longcapinfo_19byte_layout();
         test_kernel_memory_ws_trim_v0_v1_and_nonzero_status_cleanup();
         test_dxgkrnl_vsync_dpc_task11_id17();
+        test_dxgi_untargeted_dwm_filtered_from_triggers();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
