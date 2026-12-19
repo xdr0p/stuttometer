@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "test_alloc_guard.hpp"
 #include "stuttometer/cli_parser.hpp"
 #include "stuttometer/gui_config.hpp"
 #include "stuttometer/trigger_engine.hpp"
@@ -15,130 +16,9 @@
 #include <chrono>
 #include <thread>
 #include <algorithm>
-#include <new>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <atomic>
-
-static thread_local bool g_disallow_allocations = false;
-static thread_local bool g_allocation_detected = false;
-
-void* operator new(size_t size) {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    void* p = std::malloc(size);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void operator delete(void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete(void* p, size_t) noexcept {
-    std::free(p);
-}
-
-void* operator new[](size_t size) {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    void* p = std::malloc(size);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void operator delete[](void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete[](void* p, size_t) noexcept {
-    std::free(p);
-}
-
-void* operator new(size_t size, const std::nothrow_t&) noexcept {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    return std::malloc(size);
-}
-
-void operator delete(void* p, const std::nothrow_t&) noexcept {
-    std::free(p);
-}
-
-void* operator new[](size_t size, const std::nothrow_t&) noexcept {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    return std::malloc(size);
-}
-
-void operator delete[](void* p, const std::nothrow_t&) noexcept {
-    std::free(p);
-}
-
-#if defined(__cpp_aligned_new)
-void* operator new(size_t size, std::align_val_t al) {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-#if defined(_WIN32)
-    void* p = _aligned_malloc(size, static_cast<size_t>(al));
-#else
-    void* p = std::aligned_alloc(static_cast<size_t>(al), size);
-#endif
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void operator delete(void* p, std::align_val_t) noexcept {
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
-    std::free(p);
-#endif
-}
-
-void operator delete(void* p, size_t, std::align_val_t) noexcept {
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
-    std::free(p);
-#endif
-}
-
-void* operator new[](size_t size, std::align_val_t al) {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-#if defined(_WIN32)
-    void* p = _aligned_malloc(size, static_cast<size_t>(al));
-#else
-    void* p = std::aligned_alloc(static_cast<size_t>(al), size);
-#endif
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void operator delete[](void* p, std::align_val_t) noexcept {
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
-    std::free(p);
-#endif
-}
-
-void operator delete[](void* p, size_t, std::align_val_t) noexcept {
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
-    std::free(p);
-#endif
-}
-#endif
 
 using namespace stuttometer;
 
@@ -758,6 +638,7 @@ static void test_process_watcher_lifecycle() {
 
     struct MockState {
         uint32_t active_pid = 0;
+        uint32_t last_detached_pid = 0;
         bool waiting = true;
         std::vector<std::string> log;
     } mock;
@@ -766,8 +647,12 @@ static void test_process_watcher_lifecycle() {
     cb.user_data = &mock;
     cb.try_attach = [](uint32_t pid, void* ud) -> bool {
         auto* m = static_cast<MockState*>(ud);
+        if (m->active_pid == pid && !m->waiting) {
+            return true; // idempotent
+        }
         if (m->active_pid == 0 && m->waiting) {
             m->active_pid = pid;
+            m->last_detached_pid = 0;
             m->waiting = false;
             return true;
         }
@@ -775,8 +660,12 @@ static void test_process_watcher_lifecycle() {
     };
     cb.try_detach = [](uint32_t pid, void* ud) -> bool {
         auto* m = static_cast<MockState*>(ud);
+        if (m->active_pid == 0 && m->waiting && m->last_detached_pid == pid) {
+            return true; // idempotent
+        }
         if (m->active_pid == pid) {
             m->active_pid = 0;
+            m->last_detached_pid = pid;
             m->waiting = true;
             return true;
         }

@@ -139,7 +139,12 @@ public:
                     cpu_pause();
                     s = cell.sequence.load(std::memory_order_acquire);
                 }
-                if (s == expected_writing) return false;
+                if (s == expected_writing) {
+                    if (try_fast_forward_if_lapped(r)) {
+                        continue;
+                    }
+                    return false;
+                }
                 continue;
             }
             if (seq1 < expected_writing) {
@@ -150,11 +155,7 @@ public:
                     s = cell.sequence.load(std::memory_order_acquire);
                 }
                 if (s < expected_writing) {
-                    const uint64_t cur_w = write_pos_.load(std::memory_order_relaxed);
-                    if (cur_w > r && (cur_w - r) > CAPACITY) {
-                        const uint64_t safe_r = cur_w - CAPACITY;
-                        add_dropped(safe_r - r);
-                        read_pos_.store(safe_r, std::memory_order_release);
+                    if (try_fast_forward_if_lapped(r)) {
                         continue;
                     }
                     // Exact-match abandoned ticket check (encoded as ticket + 1):
@@ -214,6 +215,9 @@ public:
     uint64_t get_cell_sequence_for_test(size_t idx) const noexcept {
         return ring_[idx & MASK].sequence.load(std::memory_order_acquire);
     }
+    uint64_t get_abandoned_ticket_for_test(size_t idx) const noexcept {
+        return abandoned_ticket_[idx & MASK].load(std::memory_order_acquire);
+    }
     void set_write_pos_for_test(uint64_t w) noexcept {
         write_pos_.store(w, std::memory_order_release);
     }
@@ -233,6 +237,18 @@ private:
         dropped_filtered_.store(
             dropped_filtered_.load(std::memory_order_relaxed) + delta,
             std::memory_order_relaxed);
+    }
+
+    /// Fast-forwards read_pos_ to the oldest un-lapped ticket if write_pos_ is more than CAPACITY ahead of r.
+    bool try_fast_forward_if_lapped(uint64_t r) noexcept {
+        const uint64_t cur_w = write_pos_.load(std::memory_order_relaxed);
+        if (cur_w > r && (cur_w - r) > CAPACITY) {
+            const uint64_t safe_r = cur_w - CAPACITY;
+            add_dropped(safe_r - r);
+            read_pos_.store(safe_r, std::memory_order_release);
+            return true;
+        }
+        return false;
     }
 
     /// Advances read_pos_ past a lapped/torn slot, fast-forwarding to the oldest

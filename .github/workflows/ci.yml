@@ -15,6 +15,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check core header hygiene
+        run: python scripts/check_header_hygiene.py
+
       - name: Configure CMake (MSVC x64)
         run: cmake -S . -B build -A x64
 

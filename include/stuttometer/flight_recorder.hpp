@@ -29,6 +29,7 @@ public:
         EtwEventRecord record{};           // Offset 8 (56 bytes)
     };
     static_assert(sizeof(Slot) == 64, "Slot must be strictly 64 bytes");
+    static_assert(alignof(Slot) == 64, "Slot must be 64-byte aligned");
     static_assert(std::atomic<uint64_t>::is_always_lock_free,
                   "FlightRecorder requires lock-free 64-bit atomics");
 

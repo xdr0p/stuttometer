@@ -105,7 +105,7 @@ Stuttometer is engineered for continuous background monitoring during active gam
 | **ETW Consumer Buffers & Win32 GUI** | ~8–10 MB | Kernel-mapped consumer pages (capped at 8 MB per session: 128 KB × 64 buffers, not all committed up front), GDI objects, and control state |
 | **Total Baseline Active Working Set** | **~48–50 MB** | Pre-allocated hot-path baseline; active GUI sessions dynamically retain up to 500 `DiagnosticReport` entries and up to 8 raw event windows (capped at 16 MiB total) as triggers accumulate |
 
-Buffer capacity can be adjusted with `--buffer-slots` (65,536 to 1,048,576). Task 68 (`DXGKRNL_PRESENT`) is streamed NDJSON-only (`dur_us: 0`; report counter reads `0` by design) to preserve ring-buffer retention for `DXGI` and correlation events.
+Buffer capacity can be adjusted with `--buffer-slots` (65,536 to 1,048,576). Task 68 (`Id=105/106`) is `Profiler`, not `Present`, and was removed (`EventCategory::DXGKRNL_PRESENT` remains reserved for enum stability) to keep ring-buffer retention focused on `DXGI` and correlation events.
 
 </details>
 
@@ -332,7 +332,7 @@ Because games, GPUs, and monitor setups vary widely, real-world feedback bundles
 ## Design Notes
 
 - **Zero Allocation on the ETW Hot Path:** A diagnostic utility that dynamically allocates memory mid-trace risks triggering its own page faults, DPCs, and thread preemptions, distorting the very latency it is trying to observe. All ring slots and in-flight hash tables are pre-allocated at startup.
-- **DXGI Authoritative Pacing:** When a target process presents via user-mode DXGI (the standard path for DirectX titles), kernel-level `KERNEL_FRAME_STALL` triggers are suppressed for 1000 ms after each DXGI present. This prevents driver-internal worker thread events (Task 68 / Event 106) from generating false-positive stalls across disparate driver completion threads. Kernel stall detection remains active for Vulkan/OpenGL titles and automatically resumes for DXGI targets after 1 s of DXGI silence.
+- **DXGI Authoritative Pacing:** When a target process presents via user-mode DXGI (the standard path for DirectX titles), kernel-level `KERNEL_FRAME_STALL` triggers are suppressed for 1000 ms after each DXGI present. This prevents kernel-level `DxgKrnl` `MMIOFlip` events from generating false-positive stalls across disparate driver completion threads. Kernel stall detection remains active for Vulkan/OpenGL titles and automatically resumes for DXGI targets after 1 s of DXGI silence.
 - **Fixed-Size Dashboard Layout (1020×660 @ 96 DPI, DPI-Scaled):** The GUI dashboard is hand-tuned to present dense telemetry data without horizontal/vertical scrollbars or awkward control clipping. `ptMaxTrackSize` equals `ptMinTrackSize` to guarantee a clean layout.
 - **UAC Manifest on the GUI:** Real-time kernel ETW sessions require `SeSystemProfilePrivilege`. Elevating once via application manifest on launch avoids mid-session failures and secondary restart prompts.
 

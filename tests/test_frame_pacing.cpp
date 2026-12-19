@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "test_alloc_guard.hpp"
 #include "stuttometer/frame_pacing_tracker.hpp"
 #include "stuttometer/fixed_table.hpp"
 #include "stuttometer/trigger_engine.hpp"
@@ -14,11 +15,112 @@ static void test_struct_properties() {
     static_assert(sizeof(stuttometer::RollingFrameStats) == 384, "RollingFrameStats must be strictly 384 bytes");
     static_assert(std::is_trivially_copyable_v<stuttometer::RollingFrameStats>, "RollingFrameStats must be trivially copyable");
     static_assert(sizeof(stuttometer::TriggerInfo) == 64, "TriggerInfo must be strictly 64 bytes");
+    static_assert(alignof(stuttometer::TriggerInfo) == 8, "TriggerInfo must be 8-byte aligned");
+    static_assert(offsetof(stuttometer::TriggerInfo, _pad1) == 55, "TriggerInfo::_pad1 must sit at offset 55");
     static_assert(std::is_trivially_copyable_v<stuttometer::TriggerInfo>, "TriggerInfo must be trivially copyable");
 
     STUTTO_ASSERT(sizeof(stuttometer::RollingFrameStats) == 384);
     STUTTO_ASSERT(sizeof(stuttometer::TriggerInfo) == 64);
-    std::cout << "  -> Struct size & trivial copyability verified.\n";
+    STUTTO_ASSERT(stuttometer::TriggerInfo{}._pad1 == 0);
+
+    // Verify polled TriggerInfo also leaves _pad1 zeroed
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.window_post_ms = 0.0;
+    cfg.present_threshold_ms = 50.0;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    const uint64_t now_qpc = stuttometer::get_current_qpc();
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    STUTTO_ASSERT(engine.on_dxgi_present(4242, 1, 80.0, now_qpc, 100));
+    stuttometer::TriggerInfo polled{};
+    uint64_t from_qpc = 0, to_qpc = 0;
+    STUTTO_ASSERT(engine.poll_state(now_qpc + qpc_freq, polled, from_qpc, to_qpc));
+    STUTTO_ASSERT(polled._pad1 == 0);
+    std::cout << "  -> Struct size, alignment, _pad1 == 0 & trivial copyability verified.\n";
+}
+
+static void test_evaluate_frame_pacing_zero_allocations() {
+    std::cout << "[TEST] Verifying evaluate_frame_pacing performs zero heap allocations...\n";
+    stuttometer::test::verify_alloc_guard_active();
+
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::RollingFrameStats stats{};
+    stuttometer::reset_frame_stats(stats, 1000);
+    uint64_t qpc = 10000000ULL;
+
+    stuttometer::test::ScopedNoAllocGuard guard;
+
+    // 1. Warmup (< 4 and 4..7) + clean steady frames
+    for (int i = 0; i < 16; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            stats, 16.666, qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 4.0, true, 0.35, 50.0,
+            stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    }
+
+    // 2. RELATIVE_SPIKE
+    qpc += stuttometer::ms_to_qpc_delta(60.0, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 60.0, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.0, 4.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+
+    // 3. CADENCE_JUDDER open + mid-episode RELATIVE_SPIKE bridge + 505ms gap close
+    const double j_durs[6] = {23.0, 10.0, 23.0, 10.0, 23.0, 10.0};
+    for (int i = 0; i < 6; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(j_durs[i], qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            stats, j_durs[i], qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.5, 10.0, true, 0.35, 50.0,
+            stuttometer::PacingProfile::CUSTOM, 5);
+    }
+    qpc += stuttometer::ms_to_qpc_delta(120.0, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 120.0, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 5);
+    qpc += stuttometer::ms_to_qpc_delta(505.0, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 10.0, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 5);
+
+    // 4. Candidate seed / accumulate / promote (65 frames at new cadence)
+    for (int i = 0; i < 65; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(8.333, qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            stats, 8.333, qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.0, 4.0, true, 0.35, 50.0,
+            stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+    }
+
+    // 5. STATIC_THRESHOLD
+    qpc += stuttometer::ms_to_qpc_delta(80.0, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 80.0, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::STATIC_ONLY,
+        2.0, 4.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+
+    // 6. 2.0s pause reset
+    qpc += stuttometer::ms_to_qpc_delta(2100.0, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 16.666, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.0, 4.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
+
+    STUTTO_ASSERT(!guard.detected());
+    std::cout << "  -> evaluate_frame_pacing zero-allocation check PASSED.\n";
 }
 
 static void test_table_update_upsert_concurrency() {
@@ -2679,6 +2781,7 @@ int main() {
         }
 
         std::cout << "\n>>> ALL 47 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
+        test_evaluate_frame_pacing_zero_allocations();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "\n[TEST FAILED] Exception: " << e.what() << "\n";

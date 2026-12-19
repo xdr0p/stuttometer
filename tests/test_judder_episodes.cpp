@@ -72,6 +72,7 @@ static void test_judder_close_on_500ms_gap() {
     STUTTO_ASSERT(res_close.is_stutter);
     STUTTO_ASSERT(res_close.reason == stuttometer::TriggerReason::CADENCE_JUDDER);
     STUTTO_ASSERT(res_close.judder_alternations == 5);
+    STUTTO_ASSERT(res_close.judder_max_swing_q100 == 78);
     STUTTO_ASSERT(res_close.trigger_timestamp_qpc == last_alt_qpc);
     STUTTO_ASSERT(stats.judder_episode_active == 0);
     STUTTO_ASSERT(stats.judder_episode_alternations == 0);
@@ -114,6 +115,7 @@ static void test_judder_close_on_5s_cap() {
             STUTTO_ASSERT(res.duration_ms >= 5000.0);
             STUTTO_ASSERT(res.judder_alternations >= 5);
             STUTTO_ASSERT(stats.judder_episode_active == 0);
+            STUTTO_ASSERT(stats.judder_episode_max_swing_q100 == 0);
             cap_fired = true;
             cap_index = i;
             break;
@@ -399,7 +401,7 @@ static void test_judder_gap_close_on_alternating_frame_splits_episodes() {
         STUTTO_ASSERT(stats.judder_episode_alternations == 1);
         STUTTO_ASSERT(stats.judder_episode_start_qpc == ep2_start);
         STUTTO_ASSERT(stats.judder_episode_last_alt_qpc == ep2_start);
-        STUTTO_ASSERT(stats.judder_episode_max_swing_q100 > 0);
+        STUTTO_ASSERT(stats.judder_episode_max_swing_q100 == 78);
 
         // Next alternating frame (10ms) must increment Episode 2 to 2 (proves last_delta_us was refreshed)
         current_qpc += stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
@@ -686,6 +688,64 @@ static void test_judder_min_alt_1_duration_fallback() {
     std::cout << "  -> judder_min_alternations == 1 duration fallback PASSED.\n";
 }
 
+static void test_judder_clean_streak_exact_boundary() {
+    std::cout << "[TEST] Validating judder_clean_streak exact boundary (3 retains, 4 clears)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::RollingFrameStats stats{};
+    stuttometer::reset_frame_stats(stats, 1000);
+    uint64_t qpc = 10000000ULL;
+
+    for (int i = 0; i < 20; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+        stuttometer::push_clean_frame(stats, 16666, qpc);
+    }
+
+    // Seed 2 alternations (< min_alt = 5)
+    const double alts[3] = {23.0, 10.0, 23.0};
+    for (double d : alts) {
+        qpc += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+        auto res = stuttometer::evaluate_frame_pacing(
+            stats, d, qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.5, 10.0, true, 0.35, 50.0,
+            stuttometer::PacingProfile::CUSTOM, 5);
+        STUTTO_ASSERT(!res.is_stutter);
+    }
+    STUTTO_ASSERT(stats.judder_episode_active == 1);
+    STUTTO_ASSERT(stats.judder_episode_alternations == 2);
+
+    // First frame back to baseline (16.666 ms) has delta ~ -6.334 ms, which counts as an alternation;
+    // then 3 consecutive clean baseline frames must retain active == 1, and the 4th clears it.
+    qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 16.666, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 5);
+    STUTTO_ASSERT(stats.judder_episode_active == 1);
+
+    for (int c = 1; c <= 3; ++c) {
+        qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            stats, 16.666, qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.5, 10.0, true, 0.35, 50.0,
+            stuttometer::PacingProfile::CUSTOM, 5);
+        STUTTO_ASSERT(stats.judder_clean_streak == c);
+        STUTTO_ASSERT(stats.judder_episode_active == 1);
+    }
+
+    qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 16.666, qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 5);
+    STUTTO_ASSERT(stats.judder_episode_active == 0);
+    STUTTO_ASSERT(stats.judder_episode_alternations == 0);
+    std::cout << "  -> judder_clean_streak exact boundary PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Judder Episode Tracker Tests ===\n";
     try {
@@ -699,6 +759,7 @@ int main() {
         test_judder_3_2_pulldown_rounding_and_severity();
         test_judder_micro_jitter_and_non_consecutive_blips();
         test_judder_min_alt_1_duration_fallback();
+        test_judder_clean_streak_exact_boundary();
         std::cout << ">>> All Judder Episode tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

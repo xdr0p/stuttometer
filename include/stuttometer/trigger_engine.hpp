@@ -73,6 +73,8 @@ struct TriggerInfo {
 };
 
 static_assert(sizeof(TriggerInfo) == 64, "TriggerInfo must be exactly 64 bytes");
+static_assert(alignof(TriggerInfo) == 8, "TriggerInfo must be 8-byte aligned");
+static_assert(offsetof(TriggerInfo, _pad1) == 55, "TriggerInfo::_pad1 must sit at offset 55");
 static_assert(offsetof(TriggerInfo, judder_alternations) == 56);
 static_assert(offsetof(TriggerInfo, judder_max_swing_q100) == 58);
 static_assert(offsetof(TriggerInfo, audio_origin_pid) == 60);

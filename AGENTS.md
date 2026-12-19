@@ -27,7 +27,7 @@ This document defines standing invariants and operational constraints for automa
   - Producers claim a monotonic write ticket via `write_pos_.fetch_add(1, std::memory_order_relaxed)`.
   - Stale generations are rejected using the writer-relative check (`cur_w > w && (cur_w - w) > CAPACITY`).
   - Slots are claimed atomically via `compare_exchange_weak` into an odd sequence before publishing, and events are written strictly inside the CAS-success branch as `7 × std::atomic<uint64_t>` payload words preceded by `std::atomic_thread_fence(std::memory_order_release)` (paired with `std::atomic_thread_fence(std::memory_order_acquire)` on the reader).
-  - Readers must never advance `read_pos_` past an in-flight cell (`seq1 < expected_writing`) unless it is lapped (`(cur_w - r) > CAPACITY`, fast-forwarding to `safe_r = cur_w - CAPACITY`) or explicitly marked abandoned by its own producer (`abandoned_ticket_[r & MASK] == r + 1`), and must `continue` (never prematurely abort the drain loop) on lapped, torn, or abandoned cells up to the `MAX_POP_ATTEMPTS = CAPACITY * 2` flood cap.
+  - Readers must never advance `read_pos_` past an in-flight cell (`seq1 < expected_writing` or `seq1 == expected_writing`) unless it is lapped (`(cur_w - r) > CAPACITY`, fast-forwarding to `safe_r = cur_w - CAPACITY`), and for `seq1 < expected_writing` also skip tickets explicitly marked abandoned by their own producer (`abandoned_ticket_[r & MASK] == r + 1`), and must `continue` (never prematurely abort the drain loop) on lapped, torn, or abandoned cells up to the `MAX_POP_ATTEMPTS = CAPACITY * 2` flood cap.
 
 ---
 

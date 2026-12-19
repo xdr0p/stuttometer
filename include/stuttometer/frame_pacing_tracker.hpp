@@ -262,6 +262,7 @@ struct alignas(64) RollingFrameStats {
     uint32_t _adaptation_pad{0};                        // Bytes 380..383 (padding to 384 B)
 };
 static_assert(sizeof(RollingFrameStats) == 384, "RollingFrameStats must be exactly 384 bytes (6 cache lines)");
+static_assert(alignof(RollingFrameStats) == 64, "RollingFrameStats must be 64-byte aligned");
 static_assert(offsetof(RollingFrameStats, judder_episode_active) == 320);
 static_assert(offsetof(RollingFrameStats, judder_episode_start_qpc) == 328);
 static_assert(offsetof(RollingFrameStats, judder_episode_last_alt_qpc) == 336);

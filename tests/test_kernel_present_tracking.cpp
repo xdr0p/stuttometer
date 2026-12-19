@@ -1920,8 +1920,8 @@ static void test_dwm_glitch_non_finite_duration_rejected() {
     std::cout << "  -> on_dwm_glitch non-finite duration guard (C2-12) PASSED.\n";
 }
 
-static void test_dxgkrnl_task68_ndjson_only_no_retention() {
-    std::cout << "[TEST] Validating DxgKrnl Task 68 (Event 106) default suppression & opt-in NDJSON-only mode...\n";
+static void test_dxgkrnl_task68_profiler_suppressed() {
+    std::cout << "[TEST] Validating DxgKrnl Task 68 (Profiler, removed per Q6=B) complete suppression...\n";
 
     auto run_case = [](bool enable_present_stream, int expected_ndjson_lines) {
         const std::filesystem::path tmp_path =
@@ -2196,7 +2196,7 @@ int main() {
         test_dwm_glitch_symmetric_suppression_before_vblank_floor();
         test_monitor_all_per_pid_dxgi_isolation_and_eviction();
         test_dwm_glitch_non_finite_duration_rejected();
-        test_dxgkrnl_task68_ndjson_only_no_retention();
+        test_dxgkrnl_task68_profiler_suppressed();
         test_long_stall_expands_pre_window();
         test_collecting_post_gpu_upgrade_bounded();
         test_judder_gap_closed_skips_redundant_post_wait();

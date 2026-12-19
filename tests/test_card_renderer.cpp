@@ -578,18 +578,26 @@ static void test_ui_ux_regressions() {
         STUTTO_ASSERT(detail::format_center_label(999.9) == L"Trigger (0 ms)");
         STUTTO_ASSERT(detail::format_center_label(500.0) == L"Trigger (0 ms)");
 
-        STUTTO_ASSERT(detail::classify_stall(45.5, 2.74, 0.0, false, 0) == detail::MetricSeverity::WARNING);
-        STUTTO_ASSERT(detail::classify_stall(52.0, 1.0, 0.0, false, 0) == detail::MetricSeverity::DANGER);
-        STUTTO_ASSERT(detail::classify_stall(48.0, 1.9, 0.0, false, 0) == detail::MetricSeverity::WARNING);
-        STUTTO_ASSERT(detail::classify_stall(24.0, 1.9, 0.0, false, 0) == detail::MetricSeverity::NORMAL);
-        STUTTO_ASSERT(detail::classify_stall(24.0, 2.0, 0.0, false, 0) == detail::MetricSeverity::WARNING);
-        STUTTO_ASSERT(detail::classify_stall(24.0, 1.99, 0.30, false, 0) == detail::MetricSeverity::WARNING);
-        STUTTO_ASSERT(detail::classify_stall(24.0, 1.99, 0.60, false, 0) == detail::MetricSeverity::WARNING);
-        STUTTO_ASSERT(detail::classify_stall(24.0, 1.99, 0.601, false, 0) == detail::MetricSeverity::DANGER);
-        STUTTO_ASSERT(detail::classify_stall(0.0, 0.0, 0.633, false, 0) == detail::MetricSeverity::DANGER);
-        STUTTO_ASSERT(detail::classify_stall(0.0, 0.0, 0.0, true, 2) == detail::MetricSeverity::DANGER);
-        STUTTO_ASSERT(detail::classify_stall(0.0, 0.0, 0.0, true, 0) == detail::MetricSeverity::NORMAL);
-        STUTTO_ASSERT(detail::classify_stall(10.0, 0.60, 0.0, false, 0) == detail::MetricSeverity::NORMAL);
+        auto make_trigger = [](double dur_ms, double baseline_avg_ms, double spike_ratio,
+                               stuttometer::TriggerSource source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER,
+                               uint32_t glitch_count = 0) {
+            stuttometer::TriggerInfo info{};
+            info.duration_ms = dur_ms;
+            info.baseline_avg_ms = baseline_avg_ms;
+            info.spike_ratio = spike_ratio;
+            info.source = source;
+            info.glitch_count = glitch_count;
+            return info;
+        };
+        const double ref_ms = stuttometer::DEFAULT_60HZ_VBLANK_MS;
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(45.5, ref_ms, 2.74), ref_ms) == stuttometer::MetricSeverity::WARNING);
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(52.0, 0.0, 1.0), ref_ms) == stuttometer::MetricSeverity::DANGER);
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(48.0, 0.0, 1.9), ref_ms) == stuttometer::MetricSeverity::WARNING);
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(24.0, ref_ms, 2.0), ref_ms) == stuttometer::MetricSeverity::NORMAL);
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(0.0, 0.0, 0.0, stuttometer::TriggerSource::AUDIO_GLITCH, 2), ref_ms) == stuttometer::MetricSeverity::DANGER);
+        // TriggerEngine::on_audio_glitch rejects glitch_count == 0, so classify_severity treats AUDIO_GLITCH as unconditionally DANGER.
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(0.0, 0.0, 0.0, stuttometer::TriggerSource::AUDIO_GLITCH, 0), ref_ms) == stuttometer::MetricSeverity::DANGER);
+        STUTTO_ASSERT(stuttometer::classify_severity(make_trigger(10.0, ref_ms, 0.60), ref_ms) == stuttometer::MetricSeverity::NORMAL);
     }
 
     auto report = create_dummy_report();

@@ -27,25 +27,6 @@ namespace detail {
 
     using MetricSeverity = stuttometer::MetricSeverity;
 
-    // DEPRECATED / LEGACY TEST-UTILITY ONLY:
-    // This function implements the legacy ratio/drop heuristic and is retained
-    // strictly for test_card_renderer compatibility. Do NOT use for production rendering.
-    [[nodiscard]] inline MetricSeverity classify_stall(
-        double dur_ms, double spike_ratio, double drop, bool is_audio, uint32_t glitches, double present_threshold_ms = stuttometer::DEFAULT_60HZ_VBLANK_MS
-    ) {
-        if (is_audio) {
-            return (glitches > 0) ? MetricSeverity::DANGER : MetricSeverity::NORMAL;
-        }
-        const MetricSeverity dur_sev = compute_duration_severity_fallback(dur_ms, present_threshold_ms);
-        if (dur_sev == MetricSeverity::DANGER || drop > 0.60) {
-            return MetricSeverity::DANGER;
-        }
-        if (dur_sev == MetricSeverity::WARNING || drop >= 0.30 || spike_ratio >= 2.0) {
-            return MetricSeverity::WARNING;
-        }
-        return MetricSeverity::NORMAL;
-    }
-
     /**
      * Computes exact peak PointF in bitmap pixels from report timeline geometry.
      * Follows the trigger-preference logic: prefers the anchor/trigger frame if its

@@ -13,6 +13,7 @@ static void test_struct_size() {
     std::cout << "[TEST] Validating EtwEventRecord & Slot memory layout...\n";
     static_assert(sizeof(stuttometer::EtwEventRecord) == 56, "EtwEventRecord must be exactly 56 bytes");
     static_assert(sizeof(stuttometer::FlightRecorder::Slot) == 64, "Slot must be strictly 64 bytes");
+    static_assert(alignof(stuttometer::FlightRecorder::Slot) == 64, "Slot must be 64-byte aligned");
     STUTTO_ASSERT(sizeof(stuttometer::EtwEventRecord) == 56);
     STUTTO_ASSERT(sizeof(stuttometer::FlightRecorder::Slot) == 64);
     std::cout << "  -> EtwEventRecord is 56 bytes, Slot is strictly 64 bytes (Zero implicit padding, 1 L1 cache line).\n";

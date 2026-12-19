@@ -121,6 +121,7 @@ struct EtwEventRecord {
 };
 
 static_assert(sizeof(EtwEventRecord) == 56, "EtwEventRecord must be exactly 56 bytes");
+static_assert(alignof(EtwEventRecord) == 8, "EtwEventRecord must be 8-byte aligned");
 static_assert(std::is_trivially_copyable_v<EtwEventRecord>, "EtwEventRecord must be trivially copyable");
 
 } // namespace stuttometer

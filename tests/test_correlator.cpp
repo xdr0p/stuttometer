@@ -5,58 +5,13 @@
 // ==============================================================================
 
 #include "test_common.hpp"
+#include "test_alloc_guard.hpp"
 #include "stuttometer/correlator.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/transition_thresholds.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include <iostream>
-#include <new>
-#include <cstdlib>
-
-static thread_local bool g_disallow_allocations = false;
-static thread_local bool g_allocation_detected = false;
-
-void* operator new(size_t size) {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    void* p = std::malloc(size);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void operator delete(void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete(void* p, size_t) noexcept {
-    std::free(p);
-}
-
-void* operator new[](size_t size) {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    void* p = std::malloc(size);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-
-void operator delete[](void* p) noexcept {
-    std::free(p);
-}
-
-void operator delete[](void* p, size_t) noexcept {
-    std::free(p);
-}
-
-void* operator new(size_t size, const std::nothrow_t&) noexcept {
-    if (g_disallow_allocations) {
-        g_allocation_detected = true;
-    }
-    return std::malloc(size);
-}
 
 static void test_dpc_spike_correlation() {
     std::cout << "[TEST] Validating DPC Latency Spike Hypothesis...\n";

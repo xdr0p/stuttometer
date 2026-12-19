@@ -1034,6 +1034,41 @@ static void test_dwm_mixed_refresh_severity_classification() {
     std::cout << "  -> classify_severity mixed-refresh DWM_GLITCH PASSED.\n";
 }
 
+static void test_classify_severity_judder_clamping() {
+    using stuttometer::MetricSeverity;
+    using stuttometer::TriggerInfo;
+    using stuttometer::TriggerReason;
+    using stuttometer::TriggerSource;
+
+    std::cout << "[TEST] Validating classify_severity judder_max_swing_q100 clamping...\n";
+    const double vblank = stuttometer::DEFAULT_60HZ_VBLANK_MS; // 16.6667 ms
+
+    auto make_judder = [&](uint16_t max_swing_q100, uint16_t alts, double dur_ms, double baseline_ms) {
+        TriggerInfo t{};
+        t.source = TriggerSource::FRAME_PACING_JUDDER;
+        t.reason = TriggerReason::CADENCE_JUDDER;
+        t.judder_max_swing_q100 = max_swing_q100;
+        t.judder_alternations = alts;
+        t.duration_ms = dur_ms;
+        t.baseline_avg_ms = baseline_ms;
+        return t;
+    };
+
+    // Extreme values (1001, 65535) must clamp identically to 1000 without overflow/NaN
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(1000, 5, 100.0, vblank), vblank) == MetricSeverity::WARNING);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(1001, 5, 100.0, vblank), vblank) == MetricSeverity::WARNING);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(65535, 5, 100.0, vblank), vblank) == MetricSeverity::WARNING);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(65535, 30, 100.0, vblank), vblank) == MetricSeverity::DANGER);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(65535, 5, 500.0, vblank), vblank) == MetricSeverity::DANGER);
+
+    // Exact +0.05 tolerance boundary check around 1.0x and 2.0x vblank
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(100, 5, 100.0, 16.6667), vblank) == MetricSeverity::WARNING);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(99, 5, 100.0, 16.6667), vblank) == MetricSeverity::NORMAL);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(199, 30, 100.0, 16.6667), vblank) == MetricSeverity::WARNING);
+    STUTTO_ASSERT(stuttometer::classify_severity(make_judder(200, 30, 100.0, 16.6667), vblank) == MetricSeverity::DANGER);
+    std::cout << "  -> classify_severity judder clamping PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Attribution Unit Tests ===\n";
     try {
@@ -1048,6 +1083,7 @@ int main() {
         test_cswitch_resumption_unresolved_preemptor_does_not_blame_victim();
         test_classify_severity_non_finite_guards();
         test_dwm_mixed_refresh_severity_classification();
+        test_classify_severity_judder_clamping();
         std::cout << ">>> All Attribution tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
