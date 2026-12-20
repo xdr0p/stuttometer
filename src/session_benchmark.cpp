@@ -631,7 +631,6 @@ std::string BenchmarkSummary::to_json() const {
 
 SessionBenchmark::SessionBenchmark(uint64_t qpc_freq)
     : qpc_freq_(qpc_freq)
-    , pause_ceiling_qpc_(ms_to_qpc_delta(PAUSE_CEILING_MS, qpc_freq))
     , scratch_buffer_(std::make_unique<double[]>(RING_CAPACITY))
     , ring_(std::make_unique<FrameSlot[]>(RING_CAPACITY))
 {

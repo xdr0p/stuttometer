@@ -21,7 +21,6 @@
 #include <thread>
 #include <chrono>
 #include <filesystem>
-#include <set>
 #include <mutex>
 #include <condition_variable>
 #if defined(_WIN32)

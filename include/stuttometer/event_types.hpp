@@ -64,7 +64,6 @@ namespace EventFlags {
     inline constexpr uint16_t NONE                    = 0x0000;
     inline constexpr uint16_t DISK_IS_WRITE           = 0x0001;
     inline constexpr uint16_t CSWITCH_VOLUNTARY       = 0x0002;
-    inline constexpr uint16_t CSWITCH_HIGH_PRIO       = 0x0004;
     inline constexpr uint16_t AUDIO_BUFFER_UNDERRUN   = 0x0008;
     inline constexpr uint16_t DXGI_VSYNC_WAIT         = 0x0010;
     inline constexpr uint16_t CSWITCH_OUT_VOLUNTARY   = 0x0020;

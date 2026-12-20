@@ -105,13 +105,6 @@ public:
         std::ostream& out,
         const std::vector<DiagnosticReport>& reports,
         const BenchmarkSummary& summary,
-        bool redact = false
-    );
-
-    static bool export_session_to_stream(
-        std::ostream& out,
-        const std::vector<DiagnosticReport>& reports,
-        const BenchmarkSummary& summary,
         bool redact,
         const BundleAnnotation* annotation,
         const nlohmann::json* config_snapshot = nullptr,

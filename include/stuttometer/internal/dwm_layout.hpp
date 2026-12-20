@@ -1,5 +1,4 @@
 #pragma once
-#include <cstddef>
 #include <cstdint>
 
 namespace stuttometer::dwm_layout::schedule_glitch {

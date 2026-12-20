@@ -57,7 +57,6 @@ inline constexpr COLORREF COLOR_INPUT_BORDER    = RGB(48, 58, 78);   // Input Ou
 
 // Standalone Canvas / OSD / Card Exports
 inline constexpr COLORREF COLOR_CANVAS_OSD      = RGB(17, 21, 31);   // #11151F (OSD toast canvas)
-inline constexpr COLORREF COLOR_CANVAS_CARD     = RGB(17, 21, 31);   // #11151F (PNG export card canvas - shared with OSD)
 inline constexpr COLORREF COLOR_BORDER_OSD      = RGB(42, 53, 75);   // #2A354B (OSD toast container border)
 inline constexpr COLORREF COLOR_INSET_BORDER    = RGB(42, 53, 75);   // #2A354B (Card outer 1px inset - DO NOT CHANGE)
 inline constexpr COLORREF COLOR_TEXT_SOFT_WHITE = RGB(226, 232, 240); // #E2E8F0 (Native titlebar text)
@@ -82,7 +81,6 @@ inline constexpr COLORREF COLOR_TEXT_DIM        = RGB(100, 116, 139);// Dim / Hi
 inline constexpr COLORREF COLOR_ACCENT_EMERALD  = RGB(16, 185, 129); // Fluent Emerald (#10B981)
 inline constexpr COLORREF COLOR_ACCENT_DANGER   = RGB(239, 68, 68);  // Refined Crimson (#EF4444)
 inline constexpr COLORREF COLOR_ACCENT_AMB      = RGB(245, 158, 11); // Amber / Warning (#F59E0B)
-inline constexpr COLORREF COLOR_ACCENT_CYAN     = RGB(56, 189, 248); // Sky / Info (#38BDF8)
 
 // Centralized Attribution Palette (hue-shifted to avoid severity collision)
 inline constexpr COLORREF COLOR_ATTR_GAME_ENGINE         = RGB(168, 122, 60);  // #A87A3C (rust/brown ~18° hue, distinct from WARNING #F59E0B)
@@ -148,7 +146,6 @@ extern double g_ui_scale;
 double apply_effective_ui_scale(double desired_scale, UINT dpi, const RECT& work_area, DWORD main_style) noexcept;
 
 // Cached Theme Fonts
-extern HFONT g_font_title;
 extern HFONT g_font_ui;
 extern HFONT g_font_ui_bold;
 extern HFONT g_font_ui_sm_bold;
@@ -164,7 +161,6 @@ struct GdiThemeCache {
     HBRUSH br_card{nullptr};
     HBRUSH br_input{nullptr};
     HBRUSH br_list_bg{nullptr};
-    HBRUSH br_pill{nullptr};
     HBRUSH br_badge{nullptr};
     HBRUSH br_list_hdr_bg{nullptr};
 
@@ -190,9 +186,7 @@ struct GdiThemeCache {
 
     HPEN pen_header_border{nullptr};
     HPEN pen_card_border{nullptr};
-    HPEN pen_card_divider{nullptr};
     HPEN pen_input_border{nullptr};
-    HPEN pen_pill_border{nullptr};
     HPEN pen_badge_border{nullptr};
     HPEN pen_list_hdr_border{nullptr};
 

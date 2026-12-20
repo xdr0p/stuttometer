@@ -51,6 +51,7 @@ This document defines standing invariants and operational constraints for automa
 - **Shared Constants:** Do not add constants to `constants.hpp` unless they are shared across multiple subsystems. Subsystem-specific constants belong in internal headers or tuning namespaces.
 - **Redaction is serialization-only:** In-memory `DiagnosticReport` instances always carry real PIDs/TIDs and process names. `JsonReporter` deterministically remaps numeric PIDs/TIDs (via `IdRemapper`) and scrubs file paths and usernames at serialization time, preserving driver module names, game process names, and `routine_address` for offline replayability (opt-in `--redact-addresses` zeroes `routine_address` in JSON). Console summaries (`print_console_summary(..., redact=true)`) additionally mask driver module names and `routine_address` for screen-sharing safety.
 - **NDJSON v3 lossless payload:** `EtwEventRecord::payload` (`payload_u64`) must round-trip losslessly through NDJSON v3 (`"p"`), `op` carries `EventDescriptor.Opcode`, and `NdjsonWriter` emits `meta` clock/timebase lines (`"time_domain":"qpc"`, `qpc_freq`, `sync_utc`, `sync_qpc`) at stream start, rotation, and resync.
+- **No em dashes in prose or UI:** Do not use em dashes (`—`, U+2014, or `\u2014`) in user-facing strings, logs, or documentation (e.g., `README.md`, GUI/CLI output). Use ASCII hyphens (`-` or `--` for empty value placeholders), colons, semicolons, commas, or parentheses instead.
 
 ---
 

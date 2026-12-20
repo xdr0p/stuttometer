@@ -8,7 +8,6 @@ UINT   g_current_dpi   = 96;
 double g_ui_scale      = 1.0;
 static double g_font_ui_scale = 1.0;
 
-HFONT g_font_title = nullptr;
 HFONT g_font_ui = nullptr;
 HFONT g_font_ui_bold = nullptr;
 HFONT g_font_ui_sm_bold = nullptr;
@@ -104,18 +103,15 @@ void create_theme_fonts(UINT dpi) {
     }
     g_current_dpi = dpi;
     g_font_ui_scale = g_ui_scale;
-    int scale_title = scale_px(18, dpi);
     int scale_ui    = scale_px(14, dpi);
     int scale_ui_sm = scale_px(12, dpi);
     int scale_mono  = scale_px(13, dpi);
 
-    HFONT old_title = g_font_title;
     HFONT old_ui = g_font_ui;
     HFONT old_ui_bold = g_font_ui_bold;
     HFONT old_ui_sm_bold = g_font_ui_sm_bold;
     HFONT old_mono = g_font_mono;
 
-    g_font_title = CreateFontW(scale_title, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     g_font_ui = CreateFontW(scale_ui, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     g_font_ui_bold = CreateFontW(scale_ui, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     g_font_ui_sm_bold = CreateFontW(scale_ui_sm, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -128,7 +124,6 @@ void create_theme_fonts(UINT dpi) {
     s_retired_fonts.clear();
 
     // Stash current fonts into retired list so they remain valid while controls process WM_SETFONT
-    if (old_title) s_retired_fonts.push_back(old_title);
     if (old_ui) s_retired_fonts.push_back(old_ui);
     if (old_ui_bold) s_retired_fonts.push_back(old_ui_bold);
     if (old_ui_sm_bold) s_retired_fonts.push_back(old_ui_sm_bold);
@@ -136,7 +131,6 @@ void create_theme_fonts(UINT dpi) {
 }
 
 void destroy_theme_fonts() {
-    if (g_font_title) { DeleteObject(g_font_title); g_font_title = nullptr; }
     if (g_font_ui) { DeleteObject(g_font_ui); g_font_ui = nullptr; }
     if (g_font_ui_bold) { DeleteObject(g_font_ui_bold); g_font_ui_bold = nullptr; }
     if (g_font_ui_sm_bold) { DeleteObject(g_font_ui_sm_bold); g_font_ui_sm_bold = nullptr; }
@@ -154,7 +148,7 @@ template <typename Fn>
 void for_each_theme_brush(GdiThemeCache& t, Fn&& fn) {
     HBRUSH* brushes[] = {
         &t.br_bg, &t.br_header, &t.br_card, &t.br_input, &t.br_list_bg,
-        &t.br_pill, &t.br_badge, &t.br_list_hdr_bg,
+        &t.br_badge, &t.br_list_hdr_bg,
         &t.br_btn_emerald, &t.br_btn_emerald_hover, &t.br_btn_emerald_pressed,
         &t.br_btn_danger, &t.br_btn_danger_hover, &t.br_btn_danger_pressed,
         &t.br_btn_slate, &t.br_btn_slate_hover, &t.br_btn_slate_pressed,
@@ -170,8 +164,8 @@ void for_each_theme_brush(GdiThemeCache& t, Fn&& fn) {
 template <typename Fn>
 void for_each_theme_pen(GdiThemeCache& t, Fn&& fn) {
     HPEN* pens[] = {
-        &t.pen_header_border, &t.pen_card_border, &t.pen_card_divider,
-        &t.pen_input_border, &t.pen_pill_border, &t.pen_badge_border,
+        &t.pen_header_border, &t.pen_card_border,
+        &t.pen_input_border, &t.pen_badge_border,
         &t.pen_list_hdr_border,
         &t.pen_btn_emerald, &t.pen_btn_emerald_hover, &t.pen_btn_emerald_pressed,
         &t.pen_btn_danger, &t.pen_btn_danger_hover, &t.pen_btn_danger_pressed,
@@ -192,7 +186,6 @@ void GdiThemeCache::init() {
     br_card = CreateSolidBrush(COLOR_CARD_BG);
     br_input = CreateSolidBrush(COLOR_INPUT_BG);
     br_list_bg = CreateSolidBrush(COLOR_LIST_BG);
-    br_pill = CreateSolidBrush(COLOR_CARD_BG);
     br_badge = CreateSolidBrush(COLOR_BADGE_BG);
     br_list_hdr_bg = CreateSolidBrush(COLOR_LIST_HDR_BG);
 
@@ -239,9 +232,7 @@ void GdiThemeCache::init() {
 
     pen_header_border = CreatePen(PS_SOLID, 1, COLOR_HEADER_BORDER);
     pen_card_border = CreatePen(PS_SOLID, 1, COLOR_CARD_BORDER);
-    pen_card_divider = CreatePen(PS_SOLID, 1, COLOR_CARD_DIVIDER);
     pen_input_border = CreatePen(PS_SOLID, 1, COLOR_INPUT_BORDER);
-    pen_pill_border = CreatePen(PS_SOLID, 1, RGB(48, 58, 78));
     pen_badge_border = CreatePen(PS_SOLID, 1, COLOR_BADGE_BORDER);
     pen_list_hdr_border = CreatePen(PS_SOLID, 1, COLOR_LIST_HDR_BORDER);
 

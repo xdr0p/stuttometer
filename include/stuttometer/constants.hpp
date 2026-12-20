@@ -43,13 +43,10 @@ static_assert((DWM_DEDUP_BUFFER_SIZE & (DWM_DEDUP_BUFFER_SIZE - 1)) == 0,
               "DWM_DEDUP_BUFFER_SIZE must be a power of 2 for bitmask indexing");
 
 namespace eviction_age_ms {
-    inline constexpr double PRESENT_TABLE          = 5000.0;
-    inline constexpr double DISK_TABLE             = 3000.0;
     inline constexpr double SCAN_TABLE             = 12000.0;
-    // Note: in_flight_threads_ and tid_to_pid_ use 8-way LRU SetAssociativeCache replacement (no time-based aging).
+    // Note: in_flight_threads_, in_flight_present_, in_flight_disk_, in_flight_pso_table_,
+    // in_flight_ws_trims_, and tid_to_pid_ use 8-way LRU SetAssociativeCache replacement (no time-based aging).
     inline constexpr double PRESENT_AND_FLIP_TABLE = 30000.0;
-    inline constexpr double PSO_TABLE              = 12000.0;
-    inline constexpr double WS_TRIM_TABLE          = 12000.0;
 }
 
 // 2.0s ceiling: any gap >= 2.0s is a loading screen, cutscene, Alt-Tab, or scene transition

@@ -1,5 +1,4 @@
 #pragma once
-#include <cstddef>
 
 namespace stuttometer::detail::severity {
     inline constexpr double DISK_IO_SCALE_MS           = 60.0;

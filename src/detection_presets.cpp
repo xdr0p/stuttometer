@@ -56,9 +56,4 @@ void apply_detection_preset(DetectionPreset p, TriggerConfig& trig, GuiConfig& g
     gui.kernel_frame_stall_min_missed_vblanks = trig.kernel_frame_stall_min_missed_vblanks;
 }
 
-void apply_detection_preset(DetectionPreset p, TriggerConfig& trig) noexcept {
-    GuiConfig dummy;
-    apply_detection_preset(p, trig, dummy);
-}
-
 } // namespace stuttometer

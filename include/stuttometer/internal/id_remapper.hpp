@@ -222,8 +222,6 @@ public:
         });
     }
 
-    [[nodiscard]] size_t size() const noexcept { return map_.size(); }
-
 private:
     std::unordered_map<uint32_t, uint32_t> map_;
     uint32_t next_id_{1};

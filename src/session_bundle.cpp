@@ -382,15 +382,6 @@ bool SessionBundleExporter::export_session_to_stream(
     std::ostream& out,
     const std::vector<DiagnosticReport>& reports,
     const BenchmarkSummary& summary,
-    bool redact
-) {
-    return export_session_to_stream(out, reports, summary, redact, nullptr, nullptr, nullptr);
-}
-
-bool SessionBundleExporter::export_session_to_stream(
-    std::ostream& out,
-    const std::vector<DiagnosticReport>& reports,
-    const BenchmarkSummary& summary,
     bool redact,
     const BundleAnnotation* annotation,
     const nlohmann::json* config_snapshot,

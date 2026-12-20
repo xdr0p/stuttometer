@@ -1,12 +1,10 @@
 #include "gui_controller.hpp"
 #include "gui_state.hpp"
-#include "stuttometer/csv_exporter.hpp"
 #include "stuttometer/session_bundle.hpp"
 #include "stuttometer/constants.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 #include "stuttometer/internal/session_helpers.hpp"
 #include "stuttometer/internal/async_report_writer.hpp"
-#include <psapi.h>
 #include <algorithm>
 #include <iomanip>
 #include <set>
@@ -199,7 +197,7 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
     };
     cb.on_detach_success = [](uint32_t /*pid*/, std::string_view name, void* ud) {
         auto* self = static_cast<GuiController*>(ud);
-        std::string log_msg = "[WATCHER] Target closed — session complete (" + std::string(name) + ")";
+        std::string log_msg = "[WATCHER] Target closed - session complete (" + std::string(name) + ")";
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
             auto* p_msg = new std::string(std::move(log_msg));
             if (!PostMessage(self->hwnd_, WM_STUTTO_LOG, 0, reinterpret_cast<LPARAM>(p_msg))) {

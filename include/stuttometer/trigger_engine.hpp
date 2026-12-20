@@ -172,17 +172,11 @@ public:
 
     TriggerState current_state() const noexcept { return state_.load(std::memory_order_relaxed); }
     uint64_t suppressed_trigger_count() const noexcept { return suppressed_triggers_.load(std::memory_order_relaxed); }
-    void set_min_report_severity(ReportSeverity s) noexcept {
-        min_report_severity_.store(s, std::memory_order_release);
-    }
     uint64_t filtered_reports() const noexcept {
         return filtered_reports_.load(std::memory_order_relaxed);
     }
     uint64_t filtered_stall_ms() const noexcept {
         return filtered_stall_us_.load(std::memory_order_relaxed) / 1000;
-    }
-    uint64_t filtered_events_dropped() const noexcept {
-        return filtered_events_.dropped_filtered();
     }
     bool pop_filtered_event(FilteredEvent& out) noexcept {
         return filtered_events_.pop(out);

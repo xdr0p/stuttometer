@@ -24,9 +24,5 @@ namespace stuttometer {
 inline constexpr std::string_view TOOL_VERSION = STUTTOMETER_VERSION_STRING;
 inline constexpr std::string_view TOOL_NAME = "Stuttometer";
 
-inline constexpr int VERSION_MAJOR = STUTTOMETER_VERSION_MAJOR;
-inline constexpr int VERSION_MINOR = STUTTOMETER_VERSION_MINOR;
-inline constexpr int VERSION_PATCH = STUTTOMETER_VERSION_PATCH;
-
 } // namespace stuttometer
 #endif

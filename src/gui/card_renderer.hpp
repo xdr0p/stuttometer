@@ -25,8 +25,6 @@ namespace detail {
         return (max_abs_offset_ms >= 1000.0) ? L"Trigger (0.0 s)" : L"Trigger (0 ms)";
     }
 
-    using MetricSeverity = stuttometer::MetricSeverity;
-
     /**
      * Computes exact peak PointF in bitmap pixels from report timeline geometry.
      * Follows the trigger-preference logic: prefers the anchor/trigger frame if its

@@ -18,9 +18,6 @@
 
 #include <windows.h>
 #include <commctrl.h>
-#include <dwmapi.h>
-#include <uxtheme.h>
-#include <shellapi.h>
 #include <shobjidl.h>
 #include <locale.h>
 #include <filesystem>
@@ -34,7 +31,6 @@
 #include <algorithm>
 #include <iterator>
 #include <cmath>
-#include <cstring>
 
 namespace stuttometer::gui {
 
@@ -1043,7 +1039,6 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         case WM_CREATE: {
             g_hwnd_main = hwnd;
-            g_is_admin = is_running_as_admin();
             apply_window_dark_titlebar(hwnd);
             apply_control_dark_theme(hwnd);
 
@@ -1324,7 +1319,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     const auto& hdr_rec = g_stutters[g_selected_stutter_index];
                     const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
                     const std::string& hdr_proc = hdr_redacted ? std::string("Process_REDACTED") : hdr_rec.process_name;
-                    insp_label = L"Event #" + std::to_wstring(hdr_rec.id) + L" \u2014 " + utf8_to_wstring(hdr_proc);
+                    insp_label = L"Event #" + std::to_wstring(hdr_rec.id) + L" - " + utf8_to_wstring(hdr_proc);
                 }
 
                 // Calculate action buttons start boundary matching layout_controls (4 buttons x 96px + gaps)

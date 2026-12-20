@@ -56,7 +56,6 @@ struct StutterRecord {
 // Global UI State & Handles
 extern HWND g_hwnd_main;
 extern HWND g_h_settings_dlg;
-extern bool g_is_admin;
 extern std::unique_ptr<GuiController> g_controller;
 extern std::deque<StutterRecord> g_stutters;
 extern uint32_t g_next_stutter_id;

@@ -9,7 +9,7 @@ Real-time micro-stutter, frame pacing, and audio-glitch diagnosis for Windows ga
 
 ![Stuttometer Main Dashboard](assets/main_dashboard.png)
 
-The standard way to diagnose a game stutter is to record a full system trace using WPR (`xperf`) and dig through multi-gigabyte `.etl` files after the fact—which only works if you happened to be recording when the stutter occurred. Stuttometer does the opposite: it traces continuously into a rolling in-memory flight recorder (~23–24 MB core CLI / ~48–50 MB full active GUI), and when it detects a frame spike, cadence judder, compositor glitch, or audio dropout, it freezes that capture window, correlates the surrounding events across kernel, GPU, disk, memory, and audio subsystems, and writes a structured JSON diagnosis.
+The standard way to diagnose a game stutter is to record a full system trace using WPR (`xperf`) and dig through multi-gigabyte `.etl` files after the fact, which only works if you happened to be recording when the stutter occurred. Stuttometer does the opposite: it traces continuously into a rolling in-memory flight recorder (~23–24 MB core CLI / ~48–50 MB full active GUI), and when it detects a frame spike, cadence judder, compositor glitch, or audio dropout, it freezes that capture window, correlates the surrounding events across kernel, GPU, disk, memory, and audio subsystems, and writes a structured JSON diagnosis.
 
 Leave it running in the background; when a stutter happens, the evidence is already captured.
 
@@ -26,7 +26,7 @@ Leave it running in the background; when a stutter happens, the evidence is alre
 
 ### Option A: Pre-built Release (No compiling required)
 1. Download the latest `.zip` from [**Releases**](https://github.com/xdr0p/stuttometer/releases/latest).
-2. Extract the folder and run **`stuttometer_gui.exe`** (Windows SmartScreen may warn on unsigned binaries—click *More info → Run anyway* if prompted, or build from source below).
+2. Extract the folder and run **`stuttometer_gui.exe`** (Windows SmartScreen may warn on unsigned binaries; click *More info → Run anyway* if prompted, or build from source below).
 
 ### Option B: Build from Source
 
@@ -52,11 +52,11 @@ cmake --build build --config Release
 - **Zero-Allocation Flight Recorder:** Events stream into a pre-allocated lock-free ring buffer (262,144 slots × 64 bytes, one seqlock per slot). No heap allocations on the ETW hot path (`FlightRecorder::push`, `FixedInFlightTable`, `FilteredEventRing`, `SessionBenchmark::ingest_frame`). Report correlation and export occur off the hot path and may allocate.
 - **Active ETW Flushing:** A dedicated worker thread flushes the user-mode ETW session (`ControlTraceW` with `EVENT_TRACE_CONTROL_FLUSH`) every 100 ms (internally configurable via `EtwSessionConfig::flush_interval_ms`; not exposed through CLI or GUI) so presentation events reach the flight recorder with minimal delivery latency, while the kernel session batches passively (1 s `FlushTimer`) and is flushed on demand when a trigger fires. Periodic clock resynchronization bounds the age of the last UTC↔QPC snapshot to ≤ 3 seconds + flush interval (default: ~3.1 seconds), ensuring tear-free alignment between wall-clock timestamps and hardware query performance counters.
 - **Dynamic Display Refresh & VBlank Cadence:** Automatically queries the active monitor's physical refresh rate (Hz) and vblank interval (ms) via Win32 display APIs for the target game window, dynamically scaling Present stutter thresholds, DWM compositor glitch evaluations, and hardware SMI stall limits to the hardware cadence (e.g. 4.17 ms at 240 Hz, 6.94 ms at 144 Hz, 16.67 ms at 60 Hz).
-- **Hybrid Trigger Engine:** Tracks a zero-allocation rolling-mean frametime baseline with outlier quarantine and dynamic cadence adaptation to catch relative spikes (`--spike-multiplier`) and detects cadence variance ("judder")—the micro-stutters that never cross a fixed millisecond threshold. Static and dynamic trigger modes are also supported.
+- **Hybrid Trigger Engine:** Tracks a zero-allocation rolling-mean frametime baseline with outlier quarantine and dynamic cadence adaptation to catch relative spikes (`--spike-multiplier`) and detects cadence variance ("judder"), the micro-stutters that never cross a fixed millisecond threshold. Static and dynamic trigger modes are also supported.
 - **Three-Tier Presentation Timing:**
-  - `Microsoft-Windows-DxgKrnl` (`MMIOFlip` / `FlipEvent` / `PresentStop`) — hardware flip completion events (DirectX 12, Vulkan, DirectX 11).
-  - `Microsoft-Windows-DXGI` — CPU-side Present submission latency to isolate API bottlenecks from GPU delivery stalls.
-  - `Microsoft-Windows-Dwm-Core` — desktop compositor `SCHEDULE_GLITCH` (Task 17, Event ID 24) events with strict keyword/Event ID filtering and manifest validation. Rapid successive glitches within 50 ms use peak-retaining deduplication (`DWM_GLITCH_DEDUPLICATED` records go to NDJSON only).
+  - `Microsoft-Windows-DxgKrnl` (`MMIOFlip` / `FlipEvent` / `PresentStop`): hardware flip completion events (DirectX 12, Vulkan, DirectX 11).
+  - `Microsoft-Windows-DXGI`: CPU-side Present submission latency to isolate API bottlenecks from GPU delivery stalls.
+  - `Microsoft-Windows-Dwm-Core`: desktop compositor `SCHEDULE_GLITCH` (Task 17, Event ID 24) events with strict keyword/Event ID filtering and manifest validation. Rapid successive glitches within 50 ms use peak-retaining deduplication (`DWM_GLITCH_DEDUPLICATED` records go to NDJSON only).
 - **Audio Underrun Detection:** Currently paused pending live verification of `Microsoft-Windows-Audio` Event ID 19 (`AudioPerf_Task_GlitchCounter`). *(Event ID 11 was removed after manifest verification showed it is `AudioServer_Stream_Flags`.)*
 
 ---

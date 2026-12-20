@@ -6,12 +6,7 @@
 #include "stuttometer/internal/gui_constants.hpp"
 #include "stuttometer/internal/display_strings.hpp"
 #include <commctrl.h>
-#include <commdlg.h>
-#include <dwmapi.h>
-#include <uxtheme.h>
 #include <fstream>
-#include <sstream>
-#include <iomanip>
 #include <string>
 #include <vector>
 #include <cmath>
@@ -554,12 +549,12 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                             : utf8_to_wide(g_armed_target_name);
                         sub_text = L"Waiting for " + armed_label + L"...";
                     } else if (summary.is_monitor_all) {
-                        sub_text = L"Session active \u2014 monitoring system-wide";
+                        sub_text = L"Session active - monitoring system-wide";
                     } else {
-                        sub_text = L"Session active \u2014 waiting for frames...";
+                        sub_text = L"Session active - waiting for frames...";
                     }
                 } else {
-                    sub_text = L"Session idle \u2014 click Start to begin monitoring";
+                    sub_text = L"Session idle - click Start to begin monitoring";
                 }
             } else {
                 const unsigned total_sec = static_cast<unsigned>(summary.duration_ms / 1000.0);
@@ -599,12 +594,12 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
             std::wstring avg_fps_str = (summary.frametimes.avg_fps > 0.0)
                 ? std::to_wstring(static_cast<int>(std::round(summary.frametimes.avg_fps)))
-                : L"\u2014";
+                : L"--";
             COLORREF avg_color = (summary.frametimes.avg_fps > 0.0) ? COLOR_TEXT_BRIGHT : COLOR_TEXT_MUTED;
 
             std::wstring low_1_str = (summary.frametimes.low_1pct_fps > 0.0)
                 ? std::to_wstring(static_cast<int>(std::round(summary.frametimes.low_1pct_fps)))
-                : L"\u2014";
+                : L"--";
             COLORREF low_1_color = (summary.frametimes.low_1pct_fps > 0.0) ? COLOR_TEXT_BRIGHT : COLOR_TEXT_MUTED;
 
             // Architectural note: The static thresholds below (low_01pct_fps < 30/< 60,
@@ -614,7 +609,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             std::wstring low_01_str;
             COLORREF low_01_color;
             if (summary.frametimes.low_01pct_fps <= 0.0) {
-                low_01_str = L"\u2014";
+                low_01_str = L"--";
                 low_01_color = COLOR_TEXT_MUTED;
             } else {
                 low_01_str = std::to_wstring(static_cast<int>(std::round(summary.frametimes.low_01pct_fps)));
@@ -630,7 +625,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             std::wstring stall_str;
             COLORREF stall_color;
             if (!has_data) {
-                stall_str = L"\u2014";
+                stall_str = L"--";
                 stall_color = COLOR_TEXT_MUTED;
             } else {
                 wchar_t stall_buf[64];
@@ -648,7 +643,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             std::wstring worst_str;
             COLORREF worst_color;
             if (!has_data) {
-                worst_str = L"\u2014";
+                worst_str = L"--";
                 worst_color = COLOR_TEXT_MUTED;
             } else if (summary.worst_stutter_ms > 0.0) {
                 wchar_t worst_buf[64];
@@ -669,7 +664,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             std::wstring minor_str;
             COLORREF minor_color;
             if (!has_data) {
-                minor_str = L"\u2014";
+                minor_str = L"--";
                 minor_color = COLOR_TEXT_MUTED;
             } else {
                 minor_str = std::to_wstring(summary.minor_stutters);

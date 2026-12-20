@@ -10,8 +10,6 @@
 #include <shobjidl.h>
 
 #include <string>
-#include <sstream>
-#include <iomanip>
 #include <algorithm>
 #include <cmath>
 
@@ -203,7 +201,6 @@ struct SettingsDialogState {
     bool suppress_change_notification{false};
 
     // Synchronized Hit-Testing Rectangles for Master Banner & Checkbox Labels
-    RECT rc_banner{};
     RECT rc_lbl_adv{};
     RECT rc_lbl_snd{};
     RECT rc_lbl_rd{};
@@ -440,13 +437,13 @@ static void update_settings_dependencies(SettingsDialogState* state) {
         SetWindowTextW(state->h_lbl_profile_hint, L"(N/A in Static Only mode)");
     } else if (state->current_profile == PacingProfile::CUSTOM) {
         if (!state->advanced_unlocked) {
-            SetWindowTextW(state->h_lbl_profile_hint, L"Custom profile active \u2014 click 'Unlock Advanced Settings' below to edit");
+            SetWindowTextW(state->h_lbl_profile_hint, L"Custom profile active - click 'Unlock Advanced Settings' below to edit");
         } else {
             SetWindowTextW(state->h_lbl_profile_hint, L"");
         }
     } else {
         if (state->advanced_unlocked) {
-            SetWindowTextW(state->h_lbl_profile_hint, L"Preset locked \u2014 select Custom to edit (manual edits demote preset to Custom)");
+            SetWindowTextW(state->h_lbl_profile_hint, L"Preset locked - select Custom to edit (manual edits demote preset to Custom)");
         } else {
             SetWindowTextW(state->h_lbl_profile_hint, L"");
         }

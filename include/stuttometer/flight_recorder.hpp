@@ -82,9 +82,6 @@ public:
         return last_snapshot_scanned_count_.load(std::memory_order_relaxed);
     }
 
-    // Reset buffer state
-    void reset() noexcept;
-
 private:
     struct RingBuffer {
         const size_t capacity;

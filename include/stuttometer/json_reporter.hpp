@@ -16,9 +16,6 @@ public:
         : redact_addresses_(redact_addresses) {}
     ~JsonReporter() = default;
 
-    void set_redact_addresses(bool val) noexcept { redact_addresses_ = val; }
-    [[nodiscard]] bool redact_addresses() const noexcept { return redact_addresses_; }
-
     // Serializes report to nlohmann::json object conforming to schema v1.6.
     // When redact is true, numeric PIDs/TIDs are deterministically remapped via remapper
     // (or a local per-report IdRemapper if nullptr) while paths/usernames are scrubbed.
@@ -29,7 +26,6 @@ public:
 
     // Writes report to file path
     bool save_to_file(const DiagnosticReport& report, const std::filesystem::path& file_path, bool redact = false, IdRemapper* remapper = nullptr) const;
-    bool save_to_file(const DiagnosticReport& report, const std::string& file_path, bool redact = false, IdRemapper* remapper = nullptr) const;
 
     // Prints human-readable summary to standard console with optional redaction
     void print_console_summary(const DiagnosticReport& report, std::ostream& out = std::cout, bool redact = false) const;

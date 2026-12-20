@@ -6,7 +6,6 @@
 #include <cwchar>
 #include <string>
 #include <string_view>
-#include <utility>
 
 #include "stuttometer/privilege_utils.hpp"
 

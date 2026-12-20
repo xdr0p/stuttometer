@@ -54,11 +54,6 @@ FlightRecorder::FlightRecorder(size_t capacity, uint64_t qpc_freq)
 {
 }
 
-void FlightRecorder::reset() noexcept {
-    kernel_ring_.reset();
-    user_ring_.reset();
-}
-
 void FlightRecorder::push(const EtwEventRecord& event) noexcept {
     push(event, RingLane::KERNEL);
 }

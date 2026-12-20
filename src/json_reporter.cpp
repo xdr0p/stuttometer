@@ -4,14 +4,10 @@
 #include "stuttometer/version.hpp"
 #include <fstream>
 #include <iomanip>
-#include <sstream>
 #include <thread>
 #include <cmath>
 #include <algorithm>
 #include <filesystem>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace stuttometer {
 
@@ -281,18 +277,6 @@ bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::files
     out << to_json_string(report, redact, 2, remapper);
     out.flush();
     return out.good();
-}
-
-bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::string& file_path, bool redact, IdRemapper* remapper) const {
-#if defined(_WIN32)
-    int num_chars = MultiByteToWideChar(CP_UTF8, 0, file_path.c_str(), static_cast<int>(file_path.length()), NULL, 0);
-    if (num_chars > 0) {
-        std::wstring wpath(num_chars, 0);
-        MultiByteToWideChar(CP_UTF8, 0, file_path.c_str(), static_cast<int>(file_path.length()), wpath.data(), num_chars);
-        return save_to_file(report, std::filesystem::path(wpath), redact, remapper);
-    }
-#endif
-    return save_to_file(report, std::filesystem::path(file_path), redact, remapper);
 }
 
 void JsonReporter::print_console_summary(const DiagnosticReport& report, std::ostream& out, bool redact) const {

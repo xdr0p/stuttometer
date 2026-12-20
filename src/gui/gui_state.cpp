@@ -5,9 +5,6 @@
 #include <shlobj.h>
 #include <fstream>
 #include <sstream>
-#include <iomanip>
-#include <cmath>
-#include <algorithm>
 #include <nlohmann/json.hpp>
 
 namespace stuttometer::gui {
@@ -15,7 +12,6 @@ namespace stuttometer::gui {
 // Global UI State Handles and Variables
 HWND g_hwnd_main = nullptr;
 HWND g_h_settings_dlg = nullptr;
-bool g_is_admin = false;
 std::unique_ptr<GuiController> g_controller;
 std::deque<StutterRecord> g_stutters;
 uint32_t g_next_stutter_id = 1;

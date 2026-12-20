@@ -1131,7 +1131,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 if (path_resolver_->resolve(cand.record.payload.payload_u64, cand.record.qpc_timestamp, path_buf)) {
                     const std::string utf8_path = utf16_to_utf8(path_buf);
                     if (!utf8_path.empty()) {
-                        ev.extra_info += " — ";
+                        ev.extra_info += " - ";
                         ev.extra_info += utf8_path;
                     }
                 }

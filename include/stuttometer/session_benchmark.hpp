@@ -190,16 +190,11 @@ public:
     void reset();
     void retarget(uint32_t new_pid);
 
-    uint64_t dropped_pause_frames() const noexcept {
-        return dropped_pause_frames_.load(std::memory_order_relaxed);
-    }
-
 private:
     void clear_attribution_locked();
 
     // Member declaration order matching constructor initializer list
     const uint64_t qpc_freq_;
-    const uint64_t pause_ceiling_qpc_;
     // scratch_buffer_ is a shared reusable buffer to avoid per-call allocations.
     // Concurrency contract: accessed ONLY from within get_summary(), which holds
     // summary_mutex_ for its full duration. If get_summary() is ever called from

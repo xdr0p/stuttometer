@@ -1040,7 +1040,7 @@ static void draw_card(
         const float footer_y = 636.0f * s;
         RectF rc_fl(side_margin, footer_y, 600.0f * s, 24.0f * s);
         g.DrawString(
-            L"Stuttometer \u2014 Real-Time Windows ETW Stutter & Glitch Diagnostic Utility",
+            L"Stuttometer - Real-Time Windows ETW Stutter & Glitch Diagnostic Utility",
             -1, &font_small, rc_fl, &fmt_left, &br_dim);
 
         RectF rc_fr(static_cast<float>(width) - side_margin - 300.0f * s, footer_y, 300.0f * s, 24.0f * s);

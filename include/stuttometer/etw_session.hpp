@@ -551,9 +551,6 @@ public:
     void set_target_pid(uint32_t pid) noexcept {
         target_pid_.store(pid, std::memory_order_relaxed);
     }
-    [[nodiscard]] uint32_t target_pid() const noexcept {
-        return target_pid_.load(std::memory_order_relaxed);
-    }
     [[nodiscard]] uint32_t dwm_pid() const noexcept {
         return cached_dwm_pid_.load(std::memory_order_relaxed);
     }

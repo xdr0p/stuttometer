@@ -33,7 +33,6 @@ namespace pacing_tuning {
     inline constexpr double   CATASTROPHIC_CEIL_MS       = 500.0;
     inline constexpr double   DEFAULT_JUDDER_SWING_RATIO = 0.35;
     inline constexpr double   DXGI_AUTHORITATIVE_STALENESS_MS = 1000.0;
-    inline constexpr double   STREAMING_VAR_ALPHA        = 0.20;
     inline constexpr uint16_t HYSTERESIS_BASE_Q100       = 100;
     inline constexpr uint16_t HYSTERESIS_MAX_Q100        = 125;
     inline constexpr uint16_t HYSTERESIS_STEP_Q100       = 5;

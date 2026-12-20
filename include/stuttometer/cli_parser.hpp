@@ -45,7 +45,6 @@ struct CliConfig {
     bool redact_addresses{false};
     bool verbose{false};
     bool quiet{false};
-    bool print_version{false};
     bool run_self_check{false};
     std::string trigger_mode_str{"hybrid"};
     PacingProfile pacing_profile{PacingProfile::AUTO_ADAPTIVE};
@@ -74,9 +73,5 @@ struct CliConfig {
 };
 
 CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_config, std::ostream& out, std::ostream& err);
-
-inline CliParseResult parse_cli_args(int argc, char** argv, CliConfig& out_config, std::ostream& out, std::ostream& err) {
-    return parse_cli_args(argc, const_cast<const char* const*>(argv), out_config, out, err);
-}
 
 } // namespace stuttometer

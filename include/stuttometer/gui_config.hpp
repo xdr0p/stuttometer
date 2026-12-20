@@ -192,6 +192,5 @@ inline void deserialize_gui_settings_from_json(
 }
 
 void apply_detection_preset(DetectionPreset p, TriggerConfig& trig, GuiConfig& gui) noexcept;
-void apply_detection_preset(DetectionPreset p, TriggerConfig& trig) noexcept;
 
 } // namespace stuttometer

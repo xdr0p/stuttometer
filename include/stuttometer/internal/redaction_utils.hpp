@@ -8,7 +8,6 @@
 #include <string_view>
 #include <vector>
 #include <cctype>
-#include <algorithm>
 
 namespace stuttometer {
 

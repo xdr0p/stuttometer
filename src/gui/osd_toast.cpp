@@ -168,7 +168,6 @@ bool OsdToast::create(HINSTANCE hInst) noexcept {
         if (hwnd_) {
             return true; // Idempotent check
         }
-        hinst_ = hInst;
 
         std::call_once(s_osd_class_flag, [hInst]() {
             WNDCLASSEXW wc{};
@@ -270,7 +269,6 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
             current_data_.summary = "No diagnosis hypothesis";
         }
 
-        current_position_ = position;
         display_duration_ms_ = duration_ms > 0 ? duration_ms : 3500;
         const auto now = std::chrono::steady_clock::now();
         const bool was_hidden = (state_ == State::HIDDEN);

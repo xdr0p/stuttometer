@@ -54,7 +54,6 @@ private:
     void destroy_gdi_resources() noexcept;
 
     HWND hwnd_{nullptr};
-    HINSTANCE hinst_{nullptr};
     enum class State { HIDDEN, DISPLAYING };
     State state_{State::HIDDEN};
     UINT current_dpi_{96};
@@ -62,7 +61,6 @@ private:
     std::chrono::steady_clock::time_point display_deadline_;
     uint32_t display_duration_ms_{3500};
     OsdToastData current_data_;
-    OsdPosition current_position_{OsdPosition::TOP_RIGHT};
     UINT_PTR timer_id_{0};
 
     HFONT font_title_{nullptr};
