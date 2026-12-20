@@ -57,7 +57,7 @@ cmake --build build --config Release
   - `Microsoft-Windows-DxgKrnl` (`MMIOFlip` / `FlipEvent` / `PresentStop`): hardware flip completion events (DirectX 12, Vulkan, DirectX 11).
   - `Microsoft-Windows-DXGI`: CPU-side Present submission latency to isolate API bottlenecks from GPU delivery stalls.
   - `Microsoft-Windows-Dwm-Core`: desktop compositor `SCHEDULE_GLITCH` (Task 17, Event ID 24) events with strict keyword/Event ID filtering and manifest validation. Rapid successive glitches within 50 ms use peak-retaining deduplication (`DWM_GLITCH_DEDUPLICATED` records go to NDJSON only).
-- **Audio Underrun Detection:** Currently paused pending live verification of `Microsoft-Windows-Audio` Event ID 19 (`AudioPerf_Task_GlitchCounter`). *(Event ID 11 was removed after manifest verification showed it is `AudioServer_Stream_Flags`.)*
+- **Audio Underrun Detection:** Subscribes to `Microsoft-Windows-Audio/GlitchDetection` (Channel 20, Task 123, keyword `0x0400000000000000`, Level 5) with TDH manifest validation and Event ID filtering (`26-49`), producing zero background event overhead during clean playback. Triggers on hardware/KS render glitches (`36, 37, 38, 44, 48, 49`) and target-process render overreads (`31, 32`); logs remaining GlitchDetection events (including capture/mic and closing marker `41`) to `--dump-events` NDJSON only. Active on `standard` and `full` provider tiers (disabled on `minimal`, or via `--no-audio` / GUI Settings).
 
 ---
 
@@ -215,7 +215,7 @@ Detection:
   --judder-swing-ratio FLOAT      Judder cadence swing threshold ratio (preset-dependent, balanced: 0.50) [0.1 - 1]
   --transition-salience, --no-transition-salience
                                   Suppress loading-screen & state-transition stutters from OSD and benchmark totals (default: disabled)
-  --audio-trigger, --no-audio     Enable/disable audio glitch trigger (currently paused pending Event ID 19 verification)
+  --audio-trigger, --no-audio     Enable/disable audio glitch trigger (default: enabled)
 
 Thresholds:
   --dpc-threshold-us INT          DPC anomaly threshold in microseconds (default: 1000) [100 - 50000]

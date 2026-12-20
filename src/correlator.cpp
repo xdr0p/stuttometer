@@ -3,6 +3,7 @@
 #include "stuttometer/internal/severity_scales.hpp"
 #include "stuttometer/internal/judder_thresholds.hpp"
 #include "stuttometer/internal/transition_thresholds.hpp"
+#include "stuttometer/internal/audio_layout.hpp"
 #include <algorithm>
 #include <sstream>
 #include <iomanip>
@@ -474,6 +475,8 @@ DiagnosticReport CorrelationEngine::correlate(
     std::vector<MemVirtualAllocCandidate> mem_alloc_candidates; mem_alloc_candidates.reserve(64);
     std::vector<MemTrimCandidate> mem_trim_candidates; mem_trim_candidates.reserve(64);
     std::vector<MemPhysicalAllocCandidate> mem_physical_candidates; mem_physical_candidates.reserve(64);
+    struct AudioCandidate { EtwEventRecord record; double offset_ms; };
+    std::vector<AudioCandidate> audio_candidates; audio_candidates.reserve(16);
 
     struct ThermalState {
         bool     detected{false};
@@ -503,9 +506,20 @@ DiagnosticReport CorrelationEngine::correlate(
             case EventCategory::DXGI:
                 ++report.event_counts.dxgi;
                 break;
-            case EventCategory::AUDIO:
+            case EventCategory::AUDIO: {
                 ++report.event_counts.audio;
+                const uint16_t ev_id = (rec.event_id != 0)
+                    ? rec.event_id
+                    : static_cast<uint16_t>(rec.auxiliary_data);
+                const bool is_glitch_rec =
+                    ((rec.flags & EventFlags::AUDIO_BUFFER_UNDERRUN) != 0) ||
+                    (ev_id >= audio_layout::glitch_detection::EVENT_ID_MIN &&
+                     ev_id <= audio_layout::glitch_detection::EVENT_ID_MAX);
+                if (overlaps_corr_window && is_glitch_rec && audio_candidates.size() < 64) {
+                    audio_candidates.push_back({ rec, offset_ms });
+                }
                 break;
+            }
             case EventCategory::DXGKRNL_MMIOFLIP:
                 ++report.event_counts.dxgkrnl_mmioflip;
                 break;
@@ -1389,6 +1403,26 @@ DiagnosticReport CorrelationEngine::correlate(
                            (trigger.source == TriggerSource::KERNEL_FRAME_STALL) || 
                            (trigger.duration_ms >= effective_smi_threshold);
 
+    auto attach_audio_fallback_evidence = [&](Diagnosis& diag) {
+        if (trigger.source != TriggerSource::AUDIO_GLITCH || !diag.evidence.empty() || audio_candidates.empty()) {
+            return;
+        }
+        for (size_t i = 0; i < std::min(audio_candidates.size(), MAX_EVIDENCE_ITEMS); ++i) {
+            const auto& cand = audio_candidates[i];
+            auto ev = base_evidence(cand.record, cand.offset_ms, "AUDIO_GLITCH");
+            const uint16_t ev_id = (cand.record.event_id != 0)
+                ? cand.record.event_id
+                : static_cast<uint16_t>(cand.record.auxiliary_data);
+            ev.driver_module = (cand.record.pid != 0 && cand.record.pid == trigger.target_pid && !report.target_process.empty())
+                ? report.target_process
+                : "audiodg.exe";
+            ev.routine_address = "0x0000000000000000";
+            ev.extra_info = "Event " + std::to_string(ev_id) + ": "
+                + std::string(audio_layout::glitch_detection::glitch_event_description(ev_id));
+            diag.evidence.push_back(std::move(ev));
+        }
+    };
+
     if (hypotheses.empty() && 
         dwm_candidates.empty() &&
         provider_ctx.kernel_dpc_active && 
@@ -1408,6 +1442,7 @@ DiagnosticReport CorrelationEngine::correlate(
             : "Severe frame delay occurred without evidence of software DPC/ISR or context-switch stalls in the monitored subsystems. "
               + software_ruling_out_clause(provider_ctx)
               + " Unprofiled hardware interrupt, BIOS SMI, or GPU pipeline wait is suspected.";
+        attach_audio_fallback_evidence(diag);
         hypotheses.push_back(std::move(diag));
     }
 
@@ -1418,6 +1453,7 @@ DiagnosticReport CorrelationEngine::correlate(
         diag.confidence = 0.15;
         diag.factors = { 0.0, 0.0, 0.0 };
         diag.summary = "No decisive kernel-level driver DPC, disk stall, or thread preemption anomalies were detected in this window.";
+        attach_audio_fallback_evidence(diag);
         hypotheses.push_back(std::move(diag));
     }
 
@@ -1431,6 +1467,7 @@ DiagnosticReport CorrelationEngine::correlate(
     }
 
     if (trigger.source == TriggerSource::AUDIO_GLITCH &&
+        trigger.target_pid != 0 &&
         trigger.audio_origin_pid != 0 &&
         trigger.audio_origin_pid != trigger.target_pid &&
         !hypotheses.empty()) {

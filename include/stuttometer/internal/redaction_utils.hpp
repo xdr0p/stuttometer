@@ -341,6 +341,7 @@ inline std::vector<uint32_t> collect_report_ids(const DiagnosticReport& report) 
     std::vector<uint32_t> ids;
     if (report.trigger.target_tid != 0) ids.push_back(report.trigger.target_tid);
     if (report.trigger.target_pid != 0) ids.push_back(report.trigger.target_pid);
+    if (report.trigger.audio_origin_pid != 0) ids.push_back(report.trigger.audio_origin_pid);
     if (report.attribution_pid != 0) ids.push_back(report.attribution_pid);
     for (const auto& diag : report.diagnoses) {
         for (const auto& ev : diag.evidence) {

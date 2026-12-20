@@ -246,8 +246,14 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
 
         if (report.redacted) {
             current_data_.process_name = "Process_REDACTED";
+        } else if (!report.target_process.empty()) {
+            current_data_.process_name = report.target_process;
+        } else if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
+            current_data_.process_name = "System Audio";
+        } else if (report.trigger.source == TriggerSource::DWM_GLITCH) {
+            current_data_.process_name = "Desktop (DWM)";
         } else {
-            current_data_.process_name = report.target_process.empty() ? "Game Process" : report.target_process;
+            current_data_.process_name = "System-Wide";
         }
 
         if (report.redacted || report.attribution_redacted) {

@@ -295,8 +295,19 @@ void JsonReporter::print_console_summary(const DiagnosticReport& report, std::os
     }
     if (redact) {
         out << " Process        : Process_REDACTED\n";
+    } else if (proc_name.empty() && report.trigger.target_pid == 0) {
+        if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
+            out << " Process        : System Audio\n";
+        } else if (report.trigger.source == TriggerSource::DWM_GLITCH) {
+            out << " Process        : Desktop (DWM)\n";
+        } else {
+            out << " Process        : System-Wide\n";
+        }
     } else {
         out << " Process        : " << proc_name << " (PID " << report.trigger.target_pid << ", TID " << report.trigger.target_tid << ")\n";
+    }
+    if (!redact && report.trigger.source == TriggerSource::AUDIO_GLITCH && report.trigger.audio_origin_pid != 0) {
+        out << " Audio Origin   : PID " << report.trigger.audio_origin_pid << "\n";
     }
     if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
         out << " Glitch Count   : " << report.trigger.glitch_count << " buffer underrun(s)\n";

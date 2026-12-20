@@ -23,7 +23,7 @@ static constexpr const wchar_t* KERNEL_SESSION_NAME = KERNEL_LOGGER_NAMEW;
 
 // Named ETW Provider Keywords
 constexpr uint64_t ETW_KEYWORD_DXGI_DEFAULT             = 0x0000000000000003ULL;
-constexpr uint64_t ETW_KEYWORD_AUDIO_GLITCH             = 0x4000000000000000ULL;
+constexpr uint64_t ETW_KEYWORD_AUDIO_GLITCH             = audio_layout::glitch_detection::KEYWORD; // 0x0400000000000000: GlitchDetection (Channel 20, Task 123, Events 26-49)
 constexpr uint64_t ETW_KEYWORD_DXGKRNL_DEFAULT          = 0x00000000000004A5ULL | 0x0000000008000000ULL; // 0x080004A5: DriverEvents | Memory | Cdd | References | Base | Present (bit 27; Profiler 0x2 intentionally excluded)
 constexpr uint64_t ETW_KEYWORD_DWM_CORE_GLITCH          = dwm_layout::schedule_glitch::KEYWORD; // 0x4: FrameDrawInconsistencyInformation
 constexpr uint64_t ETW_KEYWORD_KERNEL_PROCESSOR_POWER   = 0x8000000000000085ULL; // Include System channel bit 63 for Event 37 (LongCapInfo)
@@ -151,9 +151,8 @@ SessionStartResult EtwSessionManager::start() {
     ProviderStatus local_status{};
     const std::wstring user_session_name = get_user_session_name();
 
-    // 1. Configure User-Mode Trace Session (DXGI, DxgKrnl, DWM-Core, Power, Antimalware, D3D12, Kernel-Memory, Kernel-Process)
-    // Note: AUDIO_PROVIDER_GUID intentionally excluded until Event ID 19 is live-verified (Issue #3 audit, Q5=B).
-    const bool user_requested = config_.enable_dxgi ||
+    // 1. Configure User-Mode Trace Session (DXGI, Audio, DxgKrnl, DWM-Core, Power, Antimalware, D3D12, Kernel-Memory, Kernel-Process)
+    const bool user_requested = config_.enable_dxgi || config_.enable_audio ||
                                 config_.enable_dxgkrnl || config_.enable_dwm_core ||
                                 config_.enable_processor_power || config_.enable_antimalware ||
                                 config_.enable_d3d12 || config_.enable_kernel_memory ||
@@ -202,8 +201,49 @@ SessionStartResult EtwSessionManager::start() {
                     any_user_provider_enabled = true;
                 }
             }
-            // AUDIO_PROVIDER_GUID intentionally not enabled while handle_audio_event is a no-op
-            // (Event ID 11 is AudioServer_Stream_Flags; awaiting live verification of Event ID 19).
+            if (config_.enable_audio) {
+                if (!validate_audio_glitch_schema(audio_glitch_schema_)) {
+                    audio_glitch_schema_.valid = false;
+                    std::cerr << "[ETW] Warning: Microsoft-Windows-Audio GlitchDetection schema validation failed on this Windows build; disabling audio glitch ingestion.\n";
+                } else {
+                    // Strict Event ID filter covering GlitchDetection events 26-49 (24 entries <= MAX_EVENT_FILTER_EVENT_ID_COUNT).
+                    struct AudioGlitchEventIdFilter {
+                        BOOLEAN FilterIn;
+                        UCHAR   Reserved;
+                        USHORT  Count;
+                        USHORT  Events[audio_layout::glitch_detection::EVENT_ID_COUNT];
+                    } id_filter{};
+                    id_filter.FilterIn = TRUE;
+                    id_filter.Count = audio_layout::glitch_detection::EVENT_ID_COUNT;
+                    for (USHORT i = 0; i < audio_layout::glitch_detection::EVENT_ID_COUNT; ++i) {
+                        id_filter.Events[i] = static_cast<USHORT>(audio_layout::glitch_detection::EVENT_ID_MIN + i);
+                    }
+
+                    EVENT_FILTER_DESCRIPTOR filter_desc{};
+                    filter_desc.Ptr = reinterpret_cast<ULONGLONG>(&id_filter);
+                    filter_desc.Size = sizeof(id_filter);
+                    filter_desc.Type = EVENT_FILTER_TYPE_EVENT_ID;
+
+                    ENABLE_TRACE_PARAMETERS enable_params{};
+                    enable_params.Version = ENABLE_TRACE_PARAMETERS_VERSION_2;
+                    enable_params.FilterDescCount = 1;
+                    enable_params.EnableFilterDesc = &filter_desc;
+
+                    ULONG en_status = EnableTraceEx2(local_user_handle, &AUDIO_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                                     TRACE_LEVEL_VERBOSE, audio_glitch_schema_.keyword, 0, 0, &enable_params);
+                    if (en_status != ERROR_SUCCESS) {
+                        // Graceful fallback if OS rejects the Event ID filter descriptor.
+                        en_status = EnableTraceEx2(local_user_handle, &AUDIO_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                                   TRACE_LEVEL_VERBOSE, audio_glitch_schema_.keyword, 0, 0, nullptr);
+                    }
+                    if (en_status != ERROR_SUCCESS) {
+                        std::cerr << "[ETW] Warning: Failed to enable Audio provider (Error " << en_status << ")\n";
+                    } else {
+                        local_status.audio_enabled = true;
+                        any_user_provider_enabled = true;
+                    }
+                }
+            }
             if (config_.enable_dxgkrnl) {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &DXGKRNL_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DXGKRNL_DEFAULT, 0, 0, nullptr);
@@ -545,6 +585,44 @@ void EtwSessionManager::drain_hotpath_warnings() {
         std::cerr << "[ETW] Warning: DWM-Core event " << ev_id << " (v"
                   << static_cast<uint32_t>(ver) << ", UserDataLength=" << len
                   << ") failed SCHEDULE_GLITCH schema/plausibility checks. Event ignored (fail-closed).\n";
+    }
+}
+
+bool EtwSessionManager::validate_audio_glitch_schema(AudioGlitchSchema& out_schema) noexcept {
+    // Cold-path TDH manifest validation for Microsoft-Windows-Audio/GlitchDetection (called once in start()).
+    try {
+        EVENT_DESCRIPTOR desc{};
+        desc.Id      = audio_layout::glitch_detection::VALIDATION_PROBE_EVENT_ID;
+        desc.Version = audio_layout::glitch_detection::VALIDATION_PROBE_VERSION;
+        desc.Channel = audio_layout::glitch_detection::CHANNEL_ID;
+        desc.Level   = audio_layout::glitch_detection::LEVEL;
+        desc.Opcode  = audio_layout::glitch_detection::VALIDATION_PROBE_OPCODE;
+        desc.Task    = audio_layout::glitch_detection::TASK_ID;
+        desc.Keyword = audio_layout::glitch_detection::KEYWORD;
+
+        GUID prov_guid = AUDIO_PROVIDER_GUID;
+        ULONG buf_size = 0;
+        ULONG status = TdhGetManifestEventInformation(&prov_guid, &desc, nullptr, &buf_size);
+        if (status != ERROR_INSUFFICIENT_BUFFER || buf_size == 0 || buf_size > (1U << 20)) {
+            return false;
+        }
+        std::vector<uint8_t> buf(buf_size);
+        auto* tei = reinterpret_cast<TRACE_EVENT_INFO*>(buf.data());
+        status = TdhGetManifestEventInformation(&prov_guid, &desc, tei, &buf_size);
+        if (status != ERROR_SUCCESS) {
+            return false;
+        }
+        if (tei->EventDescriptor.Task != audio_layout::glitch_detection::TASK_ID ||
+            tei->EventDescriptor.Keyword == 0) {
+            return false;
+        }
+
+        out_schema.valid   = true;
+        out_schema.task    = tei->EventDescriptor.Task;
+        out_schema.keyword = tei->EventDescriptor.Keyword;
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 

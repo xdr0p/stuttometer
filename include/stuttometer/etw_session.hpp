@@ -21,6 +21,7 @@
 #include "fixed_table.hpp"
 #include "internal/set_associative_cache.hpp"
 #include "internal/dwm_layout.hpp"
+#include "internal/audio_layout.hpp"
 #include "privilege_utils.hpp"
 #include "correlator.hpp"
 
@@ -628,6 +629,7 @@ private:
     void active_flush_worker_loop();
     void drain_hotpath_warnings();
     bool validate_dwm_glitch_schema(DwmGlitchSchema& out_schema) noexcept;
+    bool validate_audio_glitch_schema(AudioGlitchSchema& out_schema) noexcept;
     void user_trace_consumer_loop();
     void kernel_trace_consumer_loop();
 
@@ -650,6 +652,7 @@ private:
     DwmDedupEntry recent_dwm_glitches_[DWM_DEDUP_BUFFER_SIZE]{};
     uint32_t recent_dwm_glitch_idx_{0};
     DwmGlitchSchema dwm_glitch_schema_{};
+    AudioGlitchSchema audio_glitch_schema_{};
     std::atomic<uint64_t> sync_time_utc_{0};
     std::atomic<uint64_t> sync_time_qpc_{0};
     std::atomic<uint64_t> sync_time_seq_{0};

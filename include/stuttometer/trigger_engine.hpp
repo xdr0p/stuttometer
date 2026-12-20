@@ -405,6 +405,8 @@ private:
     // Staged GPU trigger upgrade payload during COLLECTING_POST phase:
     // [TID: 32-bit][CPU: 8-bit][Duration us: 24-bit] (thread-safe lock-free)
     std::atomic<uint64_t> staged_gpu_payload_{0};
+    // Staged additional audio glitch count during COLLECTING_POST phase for AUDIO_GLITCH triggers
+    std::atomic<uint32_t> staged_audio_glitches_{0};
 
     // Stored trigger metadata populated under CLAIMED state, published lock-free via seqlock
     alignas(64) std::atomic<uint64_t> active_trigger_seq_{0};

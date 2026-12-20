@@ -630,7 +630,7 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
 
     const wchar_t* txt_snd = L"Enable Sound Cues";
     const wchar_t* txt_rd = L"Redact Personal Info (usernames & paths)";
-    const wchar_t* txt_aud = L"Enable Audio Glitch Trigger (Pending)";
+    const wchar_t* txt_aud = L"Enable Audio Glitch Trigger";
     const wchar_t* txt_as = L"Auto-save Reports";
     const wchar_t* txt_osd = L"Enable In-Game OSD Toast";
     const wchar_t* txt_adv = L"Unlock Advanced Settings";
@@ -840,7 +840,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     DrawTextW(mem_dc, L"Scale:", -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Enable Sound Cues", -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Redact Personal Info (usernames & paths)", -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Enable Audio Glitch Trigger (Pending)", -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, L"Enable Audio Glitch Trigger", -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     DrawTextW(mem_dc, L"Auto-save Reports", -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     const bool auto_save_enabled = (SendMessageW(state->h_chk_auto_save, BM_GETCHECK, 0, 0) == BST_CHECKED);
     SetTextColor(mem_dc, auto_save_enabled ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED);

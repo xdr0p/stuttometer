@@ -8,10 +8,39 @@
 
 namespace stuttometer {
 
-void EtwSessionManager::handle_audio_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& /*rec*/, const EventContext& /*ctx*/) noexcept {
-    // Microsoft-Windows-Audio Event ID 11 is AudioServer_Stream_Flags (dwAudioSrvStreamFlags),
-    // not an AudioGlitch event. Disable AUDIO_GLITCH trigger firing until Event ID 19
-    // (AudioPerf_Task_GlitchCounter) is live-verified on Windows 10 & 11 (Issue #3 audit, Q5=B).
+void EtwSessionManager::handle_audio_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
+    // Microsoft-Windows-Audio/GlitchDetection (Channel 20, Task 123, Level 5, Events 26-49).
+    // Fail closed on schema invalidity or any unexpected task/event ID (e.g. Operational Event 11, Performance Event 118).
+    const AudioGlitchSchema& schema = audio_glitch_schema_;
+    const uint16_t task = p_event->EventHeader.EventDescriptor.Task;
+    if (!schema.valid ||
+        task != schema.task ||
+        ctx.event_id < audio_layout::glitch_detection::EVENT_ID_MIN ||
+        ctx.event_id > audio_layout::glitch_detection::EVENT_ID_MAX) {
+        return;
+    }
+
+    rec.category = static_cast<uint16_t>(EventCategory::AUDIO);
+    rec.auxiliary_data = ctx.event_id;
+
+    const bool is_ks_render = audio_layout::glitch_detection::is_ks_render_glitch_event(ctx.event_id);
+    const uint32_t active_target = trigger_engine_.active_target_pid();
+    const bool is_target_client_render =
+        audio_layout::glitch_detection::is_client_render_glitch_event(ctx.event_id) &&
+        (active_target != 0) &&
+        (ctx.pid == active_target);
+
+    if (is_ks_render || is_target_client_render) {
+        rec.flags |= EventFlags::AUDIO_BUFFER_UNDERRUN;
+        rec.payload.audio.glitch_count = 1;
+        emit_event(rec, true, RingLane::USER);
+        trigger_engine_.on_audio_glitch(ctx.pid, ctx.tid, 1, ctx.timestamp, ctx.cpu);
+        return;
+    }
+
+    // Event 41 (BASE End Glitch), capture/mic glitches, APO INF, and non-target client events:
+    // preserve losslessly in NDJSON only without polluting FlightRecorder or firing DANGER triggers.
+    emit_ndjson_only(rec);
 }
 
 void EtwSessionManager::handle_dwm_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {

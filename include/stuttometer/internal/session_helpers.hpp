@@ -24,7 +24,7 @@ namespace stuttometer::session_helpers {
 [[nodiscard]] inline EtwSessionConfig make_etw_config(std::string_view tier, bool enable_audio) noexcept {
     EtwSessionConfig etw_config;
     etw_config.enable_dxgi = true;
-    etw_config.enable_audio = enable_audio;
+    etw_config.enable_audio = enable_audio && (tier != "minimal");
     etw_config.enable_kernel_dpc = (tier != "minimal");
     etw_config.enable_kernel_disk = (tier != "minimal");
     etw_config.enable_kernel_cswitch = (tier == "full");

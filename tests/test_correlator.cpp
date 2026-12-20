@@ -3518,6 +3518,54 @@ int main() {
             std::cout << "  -> Mixed-refresh DWM scoring, non-adjacent non-veto & UB guard PASSED.\n";
         }
 
+        // Audio GlitchDetection Monitor-All caveat guard & fallback AUDIO_GLITCH evidence
+        {
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t trig_qpc = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(300.0, qpc_freq);
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::CorrelateOptions opts{};
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+            pctx.kernel_cswitch_active = false;
+
+            stuttometer::EtwEventRecord audio_rec{};
+            audio_rec.category = static_cast<uint16_t>(stuttometer::EventCategory::AUDIO);
+            audio_rec.event_id = 38;
+            audio_rec.auxiliary_data = 38;
+            audio_rec.flags = stuttometer::EventFlags::AUDIO_BUFFER_UNDERRUN;
+            audio_rec.payload.audio.glitch_count = 1;
+            audio_rec.pid = 14716;
+            audio_rec.tid = 8864;
+            audio_rec.cpu_index = 2;
+            audio_rec.qpc_timestamp = trig_qpc;
+
+            // 1. Monitor-All (target_pid == 0): caveat absent, fallback AUDIO_GLITCH evidence present
+            stuttometer::TriggerInfo trig_all{};
+            trig_all.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+            trig_all.reason = stuttometer::TriggerReason::AUDIO_BUFFER_UNDERRUN;
+            trig_all.trigger_timestamp_qpc = trig_qpc;
+            trig_all.target_pid = 0;
+            trig_all.audio_origin_pid = 14716;
+            trig_all.glitch_count = 1;
+
+            auto rep_all = correlator.correlate({audio_rec}, trig_all, qpc_freq, opts, pctx);
+            STUTTO_ASSERT(!rep_all.diagnoses.empty());
+            STUTTO_ASSERT(rep_all.diagnoses[0].summary.find("correlational, not causal") == std::string::npos);
+            STUTTO_ASSERT(!rep_all.diagnoses[0].evidence.empty());
+            STUTTO_ASSERT(rep_all.diagnoses[0].evidence[0].event_type == "AUDIO_GLITCH");
+            STUTTO_ASSERT(rep_all.diagnoses[0].evidence[0].driver_module == "audiodg.exe");
+            STUTTO_ASSERT(rep_all.diagnoses[0].evidence[0].extra_info.find("Event 38") != std::string::npos);
+
+            // 2. Targeted (target_pid == 5000 != audio_origin_pid): caveat present
+            stuttometer::TriggerInfo trig_tgt = trig_all;
+            trig_tgt.target_pid = 5000;
+            auto rep_tgt = correlator.correlate({audio_rec}, trig_tgt, qpc_freq, opts, pctx);
+            STUTTO_ASSERT(!rep_tgt.diagnoses.empty());
+            STUTTO_ASSERT(rep_tgt.diagnoses[0].summary.find("correlational, not causal") != std::string::npos);
+            std::cout << "  -> Audio GlitchDetection Monitor-All caveat & fallback evidence PASSED.\n";
+        }
+
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

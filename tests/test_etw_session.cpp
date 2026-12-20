@@ -4354,6 +4354,190 @@ static void test_dxgi_untargeted_dwm_filtered_from_triggers() {
     std::cout << "  -> DXGI untargeted DWM trigger filtering & explicit targeting PASSED.\n";
 }
 
+static void test_audio_glitch_filtering_routing_and_zero_alloc() {
+    std::cout << "[TEST] Validating audio GlitchDetection filtering, NDJSON routing & zero-alloc hot path...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    const std::string test_dir = "temp/test_audio_glitch_routing_ndjson";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+
+    auto push_audio_zero_alloc = [](EtwSessionManager& mgr, uint16_t task, uint16_t event_id,
+                                    uint8_t opcode, uint32_t pid, uint32_t tid, uint64_t ts_qpc) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = AUDIO_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = task;
+        ev.EventHeader.EventDescriptor.Id = event_id;
+        ev.EventHeader.EventDescriptor.Opcode = opcode;
+        ev.EventHeader.EventDescriptor.Level = 5;
+        ev.EventHeader.ProcessId = pid;
+        ev.EventHeader.ThreadId = tid;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts_qpc);
+        g_allocation_detected = false;
+        g_disallow_allocations = true;
+        EtwSessionManager::on_event_record(&ev);
+        g_disallow_allocations = false;
+        STUTTO_ASSERT(!g_allocation_detected);
+    };
+
+    // 1. Minimal vs Standard/Full provider tier gating
+    STUTTO_ASSERT(!session_helpers::make_etw_config("minimal", true).enable_audio);
+    STUTTO_ASSERT(session_helpers::make_etw_config("standard", true).enable_audio);
+    STUTTO_ASSERT(session_helpers::make_etw_config("full", true).enable_audio);
+    STUTTO_ASSERT(!session_helpers::make_etw_config("standard", false).enable_audio);
+
+    // 2. KS render glitches (36, 37, 38, 44, 48, 49), target-PID client render (31, 32),
+    //    NDJSON-only GlitchDetection IDs, and fail-closed rejections
+    {
+        FlightRecorder recorder(1024);
+        TriggerConfig tcfg{};
+        tcfg.target_pid = 5000;
+        tcfg.window_post_ms = 0.0;
+        tcfg.cooldown_ms = 0.0;
+        tcfg.audio_trigger_enabled = true;
+        tcfg.min_report_severity = ReportSeverity::ALL;
+        TriggerEngine engine(tcfg, qpc_freq);
+
+        EtwSessionConfig ecfg{};
+        ecfg.enable_audio = true;
+        EtwSessionManager mgr(recorder, engine, ecfg);
+        mgr.set_running_for_test(true);
+
+        std::filesystem::path ndjson_path = std::filesystem::path(test_dir) / "audio_routing.ndjson";
+        auto writer = NdjsonWriter::create_for_file(ndjson_path, 1024 * 1024, 3);
+        STUTTO_ASSERT(writer != nullptr);
+        mgr.set_ndjson_writer(writer.get());
+
+        uint64_t ts = get_current_qpc();
+        const uint64_t step = ms_to_qpc_delta(1.0, qpc_freq);
+        const uint64_t start_ts = ts;
+
+        // 2a. KS render IDs trigger + push to FlightRecorder with AUDIO_BUFFER_UNDERRUN & glitch_count=1
+        const uint16_t ks_ids[] = { 36, 37, 38, 44, 48, 49 };
+        for (uint16_t id : ks_ids) {
+            ts += step;
+            push_audio_zero_alloc(mgr, 123, id, 27, 14716, 8864, ts);
+            STUTTO_ASSERT(engine.current_state() != TriggerState::ARMED);
+            TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            STUTTO_ASSERT(engine.poll_state(ts + step, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == TriggerSource::AUDIO_GLITCH);
+            STUTTO_ASSERT(trig.target_pid == 5000);
+            STUTTO_ASSERT(trig.audio_origin_pid == 14716);
+            STUTTO_ASSERT(trig.glitch_count == 1);
+            engine.on_report_completed(ts + step, true);
+            STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+        }
+
+        // 2b. Client render IDs (31, 32): matching target_pid triggers, mismatched PID is NDJSON-only
+        for (uint16_t id : { uint16_t{31}, uint16_t{32} }) {
+            ts += step;
+            push_audio_zero_alloc(mgr, 123, id, 20, 5000, 5001, ts);
+            TriggerInfo trig{};
+            uint64_t fq = 0, tq = 0;
+            STUTTO_ASSERT(engine.poll_state(ts + step, trig, fq, tq));
+            STUTTO_ASSERT(trig.source == TriggerSource::AUDIO_GLITCH);
+            STUTTO_ASSERT(trig.audio_origin_pid == 5000);
+            engine.on_report_completed(ts + step, true);
+
+            ts += step;
+            push_audio_zero_alloc(mgr, 123, id, 20, 7777, 7778, ts);
+            STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+        }
+
+        // 2c. Non-triggering GlitchDetection IDs (Event 41 closing marker, capture, APO INF, 26, 33)
+        const uint16_t ndjson_only_ids[] = { 26, 27, 28, 29, 30, 33, 34, 35, 39, 40, 41, 42, 43, 45, 46, 47 };
+        for (uint16_t id : ndjson_only_ids) {
+            ts += step;
+            push_audio_zero_alloc(mgr, 123, id, 30, 14716, 8864, ts);
+            STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+        }
+
+        // 2d. Fail-closed rejections (wrong task / out-of-range IDs)
+        ts += step; push_audio_zero_alloc(mgr, 115, 11, 0, 14716, 8864, ts);
+        ts += step; push_audio_zero_alloc(mgr, 137, 118, 0, 14716, 8864, ts);
+        ts += step; push_audio_zero_alloc(mgr, 123, 25, 0, 14716, 8864, ts);
+        ts += step; push_audio_zero_alloc(mgr, 123, 50, 0, 14716, 8864, ts);
+        ts += step; push_audio_zero_alloc(mgr, 122, 38, 27, 14716, 8864, ts);
+        STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+
+        // Verify FlightRecorder received ONLY the 6 KS render + 2 matching target client render events (8 total)
+        uint64_t drops = 0;
+        auto snap = recorder.snapshot(start_ts, ts + step, &drops);
+        size_t audio_in_ring = 0;
+        for (const auto& rec : snap) {
+            if (static_cast<EventCategory>(rec.category) == EventCategory::AUDIO) {
+                ++audio_in_ring;
+                STUTTO_ASSERT((rec.flags & EventFlags::AUDIO_BUFFER_UNDERRUN) != 0);
+                STUTTO_ASSERT(rec.payload.audio.glitch_count == 1);
+                STUTTO_ASSERT(rec.auxiliary_data == rec.event_id);
+                STUTTO_ASSERT(rec.event_id != 41 && rec.event_id != 27 && rec.event_id != 33 && rec.event_id != 11);
+            }
+        }
+        STUTTO_ASSERT(audio_in_ring == 8);
+
+        writer->stop();
+        mgr.set_running_for_test(false);
+        mgr.set_ndjson_writer(nullptr);
+
+        // Verify NDJSON received 8 triggered + 2 non-target (31,32) + 16 non-triggering = 26 AUDIO lines,
+        // and 0 rejected lines (11, 118, 25, 50, task 122)
+        std::ifstream ifs(ndjson_path);
+        std::string line;
+        size_t ndjson_audio_lines = 0;
+        bool saw_event41 = false;
+        bool saw_rejected = false;
+        while (std::getline(ifs, line)) {
+            if (line.find("\"cat\":\"AUDIO\"") != std::string::npos) {
+                ++ndjson_audio_lines;
+                if (line.find("\"id\":41") != std::string::npos) saw_event41 = true;
+                if (line.find("\"id\":11,") != std::string::npos ||
+                    line.find("\"id\":118,") != std::string::npos ||
+                    line.find("\"id\":25,") != std::string::npos ||
+                    line.find("\"id\":50,") != std::string::npos) {
+                    saw_rejected = true;
+                }
+            }
+        }
+        STUTTO_ASSERT(ndjson_audio_lines == 26);
+        STUTTO_ASSERT(saw_event41);
+        STUTTO_ASSERT(!saw_rejected);
+    }
+
+    // 3. Monitor-All mode (target_pid == 0): client render 31/32 do NOT trigger; waiting mode suppresses KS render 38
+    {
+        FlightRecorder recorder(1024);
+        TriggerConfig tcfg{};
+        tcfg.target_pid = 0;
+        tcfg.window_post_ms = 0.0;
+        tcfg.cooldown_ms = 0.0;
+        tcfg.audio_trigger_enabled = true;
+        TriggerEngine engine(tcfg, qpc_freq);
+
+        EtwSessionConfig ecfg{};
+        ecfg.enable_audio = true;
+        EtwSessionManager mgr(recorder, engine, ecfg);
+        mgr.set_running_for_test(true);
+
+        const uint64_t ts = get_current_qpc();
+        push_audio_zero_alloc(mgr, 123, 31, 20, 9999, 1, ts);
+        push_audio_zero_alloc(mgr, 123, 32, 21, 9999, 1, ts + 100);
+        STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+
+        // Waiting mode: configured target process not yet running -> KS render 38 must not trigger
+        engine.update_target_pid(0, true);
+        STUTTO_ASSERT(engine.is_target_waiting());
+        push_audio_zero_alloc(mgr, 123, 38, 27, 14716, 8864, ts + 200);
+        STUTTO_ASSERT(engine.current_state() == TriggerState::ARMED);
+
+        mgr.set_running_for_test(false);
+    }
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> Audio GlitchDetection filtering, NDJSON routing & zero-alloc hot path PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -4416,6 +4600,7 @@ int main() {
         test_kernel_memory_ws_trim_v0_v1_and_nonzero_status_cleanup();
         test_dxgkrnl_vsync_dpc_task11_id17();
         test_dxgi_untargeted_dwm_filtered_from_triggers();
+        test_audio_glitch_filtering_routing_and_zero_alloc();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

@@ -2166,6 +2166,49 @@ static void test_on_report_completed_skip_cooldown() {
     std::cout << "  -> skip_cooldown immediate ARMED PASSED.\n";
 }
 
+static void test_audio_glitch_burst_aggregation() {
+    std::cout << "[TEST] Validating audio glitch burst aggregation & cross-cycle isolation...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.window_post_ms = 30.0;
+    cfg.cooldown_ms = 100.0;
+    cfg.audio_trigger_enabled = true;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+    const uint64_t t0 = stuttometer::get_current_qpc();
+    const uint64_t step = stuttometer::ms_to_qpc_delta(2.0, qpc_freq);
+
+    // Fire 3 audio glitches within COLLECTING_POST -> aggregated into glitch_count == 3, 0 suppressed
+    STUTTO_ASSERT(engine.on_audio_glitch(14716, 8864, 1, t0, 0));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
+    STUTTO_ASSERT(engine.on_audio_glitch(14716, 8864, 1, t0 + step, 0));
+    STUTTO_ASSERT(engine.on_audio_glitch(14716, 8864, 1, t0 + 2 * step, 0));
+    STUTTO_ASSERT(engine.suppressed_trigger_count() == 0);
+
+    stuttometer::TriggerInfo trig{};
+    uint64_t fq = 0, tq = 0;
+    const uint64_t poll_t = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+    STUTTO_ASSERT(engine.poll_state(poll_t, trig, fq, tq));
+    STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::AUDIO_GLITCH);
+    STUTTO_ASSERT(trig.glitch_count == 3);
+    STUTTO_ASSERT(trig.audio_origin_pid == 14716);
+    engine.on_report_completed(poll_t, true);
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+
+    // Fresh single glitch after reset -> must report glitch_count == 1 (no leakage)
+    const uint64_t t1 = poll_t + step;
+    STUTTO_ASSERT(engine.on_audio_glitch(14716, 8864, 1, t1, 0));
+    const uint64_t poll_t2 = stuttometer::get_current_qpc() + stuttometer::ms_to_qpc_delta(100.0, qpc_freq);
+    STUTTO_ASSERT(engine.poll_state(poll_t2, trig, fq, tq));
+    STUTTO_ASSERT(trig.source == stuttometer::TriggerSource::AUDIO_GLITCH);
+    STUTTO_ASSERT(trig.glitch_count == 1);
+    engine.on_report_completed(poll_t2, true);
+
+    std::cout << "  -> Audio glitch burst aggregation & cross-cycle isolation PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Kernel Present & GPU Tracking Tests ===\n";
     try {
@@ -2202,6 +2245,7 @@ int main() {
         test_judder_gap_closed_skips_redundant_post_wait();
         test_dwm_zero_missed_vblanks_not_filtered();
         test_on_report_completed_skip_cooldown();
+        test_audio_glitch_burst_aggregation();
         std::cout << ">>> All Kernel Present & GPU Tracking tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

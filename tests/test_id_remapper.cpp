@@ -1,6 +1,8 @@
 #include "test_common.hpp"
 #include "stuttometer/internal/id_remapper.hpp"
+#include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/json_reporter.hpp"
+#include <algorithm>
 #include <iostream>
 
 static void test_basic_mapping_and_constants() {
@@ -90,11 +92,28 @@ static void test_hex_adjacent_id_boundary_matching() {
     STUTTO_ASSERT(!stuttometer::is_id_boundary_match("0xab1234cd", 4, 4));
 }
 
+static void test_audio_origin_pid_remapping() {
+    std::cout << "[TEST] IdRemapper and collect_report_ids handle audio_origin_pid with empty diagnoses...\n";
+    stuttometer::DiagnosticReport report;
+    report.trigger.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+    report.trigger.target_pid = 0;
+    report.trigger.target_tid = 0;
+    report.trigger.audio_origin_pid = 14716;
+
+    stuttometer::IdRemapper remapper;
+    remapper.seed_from_report(report);
+    STUTTO_ASSERT(remapper.map_id(14716) == 1);
+
+    const auto ids = stuttometer::collect_report_ids(report);
+    STUTTO_ASSERT(std::find(ids.begin(), ids.end(), 14716U) != ids.end());
+}
+
 int main() {
     test_basic_mapping_and_constants();
     test_report_seeding_and_text_remap();
     test_cross_digit_collision_safety();
     test_hex_adjacent_id_boundary_matching();
+    test_audio_origin_pid_remapping();
     std::cout << "All IdRemapper tests PASSED.\n";
     return 0;
 }

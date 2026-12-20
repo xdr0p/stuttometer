@@ -186,6 +186,7 @@ public:
     void seed_from_report(const DiagnosticReport& report) {
         (void)map_id(report.trigger.target_pid);
         (void)map_id(report.trigger.target_tid);
+        (void)map_id(report.trigger.audio_origin_pid);
         (void)map_id(report.attribution_pid);
 
         for (const auto& diag : report.diagnoses) {

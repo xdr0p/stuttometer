@@ -242,8 +242,13 @@ static void update_inspector(int selected_index) {
 
     if (effective_redact) {
         oss << L"  TARGET PROCESS:      [REDACTED] (PID: 0, TID: 0)\r\n";
+    } else if (r.target_process.empty() && r.trigger.target_pid == 0) {
+        oss << L"  TARGET PROCESS:      System-Wide (Monitor All)\r\n";
     } else {
         oss << L"  TARGET PROCESS:      " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
+    }
+    if (!effective_redact && r.trigger.source == TriggerSource::AUDIO_GLITCH && r.trigger.audio_origin_pid != 0) {
+        oss << L"  AUDIO ORIGIN:        PID " << r.trigger.audio_origin_pid << L"\r\n";
     }
     oss << L"  ATTRIBUTION:         " << utf8_to_wstring(attribution_to_string(r.attribution));
     if (effective_redact || r.attribution_redacted) {
@@ -458,7 +463,17 @@ static void handle_new_report(
     StutterRecord rec{};
     rec.id = g_next_stutter_id++;
     rec.timestamp = report->timestamp_utc;
-    rec.process_name = report->target_process.empty() ? ("PID:" + std::to_string(report->trigger.target_pid)) : report->target_process;
+    if (!report->target_process.empty()) {
+        rec.process_name = report->target_process;
+    } else if (report->trigger.target_pid != 0) {
+        rec.process_name = "PID:" + std::to_string(report->trigger.target_pid);
+    } else if (report->trigger.source == TriggerSource::AUDIO_GLITCH) {
+        rec.process_name = "System Audio";
+    } else if (report->trigger.source == TriggerSource::DWM_GLITCH) {
+        rec.process_name = "Desktop (DWM)";
+    } else {
+        rec.process_name = "System-Wide";
+    }
     std::string trig_str = std::string(display::trigger_source_display(trigger_source_to_string(report->trigger.source)));
     if (report->trigger.reason != TriggerReason::NONE && report->trigger.reason != TriggerReason::STATIC_THRESHOLD) {
         trig_str += " (" + std::string(display::trigger_reason_display(trigger_reason_to_string(report->trigger.reason))) + ")";

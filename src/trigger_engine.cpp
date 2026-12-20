@@ -191,6 +191,7 @@ bool TriggerEngine::initiate_trigger_atomic(
         effective_post_window_qpc_.store(effective_post, std::memory_order_release);
         post_target_qpc_.store(post_already_elapsed ? now_qpc : (now_qpc + effective_post), std::memory_order_release);
         staged_gpu_payload_.store(0, std::memory_order_release);
+        staged_audio_glitches_.store(0, std::memory_order_release);
         report_consumed_.store(false, std::memory_order_release);
 
         writer_lock_.clear(std::memory_order_release);
@@ -634,6 +635,37 @@ bool TriggerEngine::on_audio_glitch(uint32_t pid, uint32_t /*tid*/, uint32_t gli
     }
     const uint32_t effective_tid = 0;
 
+    // Aggregate burst audio glitches arriving during an active AUDIO_GLITCH COLLECTING_POST window.
+    if (state_.load(std::memory_order_acquire) == TriggerState::COLLECTING_POST &&
+        active_source_.load(std::memory_order_acquire) == TriggerSource::AUDIO_GLITCH) {
+        const uint64_t expected_gen = claim_generation_.load(std::memory_order_acquire);
+        acquire_spinlock(writer_lock_);
+        const bool still_collecting =
+            (state_.load(std::memory_order_acquire) == TriggerState::COLLECTING_POST &&
+             active_source_.load(std::memory_order_acquire) == TriggerSource::AUDIO_GLITCH &&
+             claim_generation_.load(std::memory_order_acquire) == expected_gen);
+        bool aggregated = false;
+        if (still_collecting) {
+            uint32_t prev = staged_audio_glitches_.load(std::memory_order_relaxed);
+            while (state_.load(std::memory_order_acquire) == TriggerState::COLLECTING_POST) {
+                const uint32_t next = (prev <= UINT32_MAX - glitch_count)
+                    ? (prev + glitch_count)
+                    : UINT32_MAX;
+                if (staged_audio_glitches_.compare_exchange_weak(
+                        prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    aggregated = true;
+                    break;
+                }
+            }
+        }
+        writer_lock_.clear(std::memory_order_release);
+        if (aggregated) {
+            return true;
+        }
+        // Fall through to initiate_trigger_atomic() if state transitioned out of COLLECTING_POST:
+        // handles both ARMED (e.g. cooldown_ms == 0) and FROZEN/COOLDOWN suppression cleanly.
+    }
+
     return initiate_trigger_atomic(
         TriggerSource::AUDIO_GLITCH,
         TriggerReason::AUDIO_BUFFER_UNDERRUN,
@@ -710,7 +742,7 @@ bool TriggerEngine::poll_state(
             s2 = active_trigger_seq_.load(std::memory_order_acquire);
         } while (s1 != s2);
 
-        // Step 2: Apply staged GPU upgrade to the LOCAL out_trigger copy (never write back to active_trigger_)
+        // Step 2: Apply staged GPU upgrade and audio burst count to the LOCAL out_trigger copy (never write back to active_trigger_)
         const uint64_t staged_payload = staged_gpu_payload_.exchange(0, std::memory_order_acq_rel);
         const uint32_t staged_us = static_cast<uint32_t>(staged_payload & 0xFFFFFFULL);
         if (out_trigger.source == TriggerSource::DXGI_PRESENT_STUTTER && staged_us > 0) {
@@ -724,6 +756,12 @@ bool TriggerEngine::poll_state(
                     out_trigger.spike_ratio = out_trigger.duration_ms / out_trigger.baseline_avg_ms;
                 }
             }
+        }
+        const uint32_t extra_audio = staged_audio_glitches_.exchange(0, std::memory_order_acq_rel);
+        if (out_trigger.source == TriggerSource::AUDIO_GLITCH && extra_audio > 0) {
+            out_trigger.glitch_count = (out_trigger.glitch_count <= UINT32_MAX - extra_audio)
+                ? (out_trigger.glitch_count + extra_audio)
+                : UINT32_MAX;
         }
 
         // Step 3: Compute capture bounds based on out_trigger
@@ -761,6 +799,7 @@ void TriggerEngine::on_report_completed(uint64_t current_qpc, bool skip_cooldown
     effective_post_window_qpc_.store(post_window_qpc_, std::memory_order_release);
     active_source_.store(TriggerSource::NONE, std::memory_order_release);
     staged_gpu_payload_.store(0, std::memory_order_release);
+    staged_audio_glitches_.store(0, std::memory_order_release);
     report_consumed_.store(false, std::memory_order_release);
     if (skip_cooldown) {
         cooldown_target_qpc_.store(0, std::memory_order_release);
