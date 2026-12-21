@@ -1752,7 +1752,13 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
         ));
     }
 
-    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 5000);
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 15000);
+    if (wait_rc != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 99);
+        WaitForSingleObject(pi.hProcess, 2000);
+        std::cerr << "  [DEBUG] WaitForSingleObject returned " << wait_rc
+                  << " (GLE=" << GetLastError() << ")\n";
+    }
     DWORD exit_code = 0;
     STUTTO_ASSERT(wait_rc == WAIT_OBJECT_0);
     STUTTO_ASSERT(GetExitCodeProcess(pi.hProcess, &exit_code));

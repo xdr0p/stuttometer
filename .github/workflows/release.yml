@@ -1,9 +1,10 @@
 name: Release & Code Signing
 
 on:
-  push:
-    tags:
-      - 'v*'
+  # Temporarily disabled until SignPath accepts the project. Re-enable to auto-sign on tag push.
+  # push:
+  #   tags:
+  #     - 'v*'
   workflow_dispatch:
     inputs:
       signing_policy:

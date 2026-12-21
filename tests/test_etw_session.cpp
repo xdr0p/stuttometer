@@ -2206,15 +2206,15 @@ static void test_kernel_mof_guid_routing() {
     constexpr uint64_t TEST_IRP = 0xFFFFFA80AABBCCDDULL;
     #pragma pack(push, 1)
     struct DiskInitPayload {
-        uint64_t irp{TEST_IRP};
+        uint64_t irp{0};
         uint32_t tid{500};
-    } disk_init_data;
+    } disk_init_data{TEST_IRP, 500};
     struct DiskReadPayload {
         uint64_t dummy1{0};
         uint32_t size_bytes{4096};
         uint8_t dummy2[20]{};
-        uint64_t irp{TEST_IRP};
-    } disk_read_data;
+        uint64_t irp{0};
+    } disk_read_data{0, 4096, {}, TEST_IRP};
     #pragma pack(pop)
 
     EVENT_RECORD ev_disk_init{};
