@@ -1701,20 +1701,21 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
 
     std::wstring cmd = L"\"" + cli_exe.wstring() + L"\" --output-dir \"" + nonexistent_out.wstring()
                      + L"\" --dump-events \"" + sentinel.wstring() + L"\"";
+    const auto child_err_log = tmp_dir / "child_stderr.log";
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    HANDLE nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE err_out = CreateFileW(child_err_log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     BOOL inherit_handles = FALSE;
-    if (nul_in != INVALID_HANDLE_VALUE && nul_out != INVALID_HANDLE_VALUE) {
+    if (nul_in != INVALID_HANDLE_VALUE && err_out != INVALID_HANDLE_VALUE) {
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput = nul_in;
-        si.hStdOutput = nul_out;
-        si.hStdError = nul_out;
+        si.hStdOutput = err_out;
+        si.hStdError = err_out;
         inherit_handles = TRUE;
     }
     PROCESS_INFORMATION pi{};
@@ -1746,6 +1747,8 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
         }
         FreeSid(admin_sid);
 
+        // Use DETACHED_PROCESS so Windows does not attempt to spawn conhost.exe under the restricted token
+        // in a headless CI session.
         const BOOL spawn_ok = CreateProcessAsUserW(
             restricted_token,
             nullptr,
@@ -1753,7 +1756,7 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
             nullptr,
             nullptr,
             inherit_handles,
-            CREATE_NO_WINDOW,
+            DETACHED_PROCESS,
             nullptr,
             nullptr,
             &si,
@@ -1761,7 +1764,7 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
         CloseHandle(restricted_token);
         if (!spawn_ok) {
             if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
-            if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+            if (err_out != INVALID_HANDLE_VALUE) CloseHandle(err_out);
         }
         STUTTO_ASSERT(spawn_ok);
     } else {
@@ -1771,7 +1774,7 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
             nullptr,
             nullptr,
             inherit_handles,
-            CREATE_NO_WINDOW,
+            DETACHED_PROCESS,
             nullptr,
             nullptr,
             &si,
@@ -1779,12 +1782,12 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
         );
         if (!spawn_ok) {
             if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
-            if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+            if (err_out != INVALID_HANDLE_VALUE) CloseHandle(err_out);
         }
         STUTTO_ASSERT(spawn_ok);
     }
     if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
-    if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+    if (err_out != INVALID_HANDLE_VALUE) CloseHandle(err_out);
 
     const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 15000);
     if (wait_rc != WAIT_OBJECT_0) {
@@ -1795,13 +1798,22 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
             std::ifstream ifs(sentinel, std::ios::binary);
             cur_sentinel.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         }
+        std::string child_log;
+        {
+            std::ifstream ifs(child_err_log, std::ios::binary);
+            child_log.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
         std::cerr << "  [DEBUG] WaitForSingleObject returned " << wait_rc
                   << " (GLE=" << GetLastError() << ")"
                   << " used_restricted=" << used_restricted
                   << " restricted_is_admin=" << restricted_is_admin
                   << " out_dir_exists=" << std::filesystem::exists(nonexistent_out)
                   << " sentinel_len=" << cur_sentinel.size()
+                  << " child_log_len=" << child_log.size()
                   << "\n";
+        if (!child_log.empty()) {
+            std::cerr << "  [CHILD_LOG] " << child_log << "\n";
+        }
     }
     DWORD exit_code = 0;
     STUTTO_ASSERT(wait_rc == WAIT_OBJECT_0);
