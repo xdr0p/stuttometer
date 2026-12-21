@@ -79,24 +79,27 @@ jobs:
           wait-for-completion-timeout-in-seconds: 900
           output-artifact-directory: '${{ runner.temp }}/signed-artifact'
 
-      - name: Rename signed zip and compute SHA-256
+      - name: Verify signatures, package signed zip, and compute SHA-256
         shell: pwsh
         run: |
-          $zipName = "stuttometer-v${{ steps.version.outputs.version }}-windows-x64.zip"
-          $signedFiles = Get-ChildItem -Path "${{ runner.temp }}/signed-artifact" -Filter "*.zip" -File
-          if ($signedFiles.Count -ne 1) {
-            throw "Expected 1 signed zip in output directory, found $($signedFiles.Count)"
+          $signedDir = "${{ runner.temp }}/signed-artifact"
+          $exeCli = Join-Path $signedDir "stuttometer.exe"
+          $exeGui = Join-Path $signedDir "stuttometer_gui.exe"
+
+          if (-not (Test-Path $exeCli) -or -not (Test-Path $exeGui)) {
+            Get-ChildItem -Path $signedDir -Recurse | Format-Table FullName, Length
+            throw "Expected signed stuttometer.exe and stuttometer_gui.exe in $signedDir"
           }
+
+          Get-AuthenticodeSignature $exeCli, $exeGui | Format-List Path, Status, SignerCertificate
+
+          $zipName = "stuttometer-v${{ steps.version.outputs.version }}-windows-x64.zip"
           $outDir = "${{ runner.temp }}/release-assets"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $dest = Join-Path $outDir $zipName
-          Move-Item -Path $signedFiles[0].FullName -Destination $dest -Force
+          Compress-Archive -Path $exeCli, $exeGui -DestinationPath $dest -Force
           $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLower()
           "$hash  $zipName" | Out-File -FilePath (Join-Path $outDir "$zipName.sha256") -Encoding ascii -NoNewline
-
-          $verifyDir = "${{ runner.temp }}/verify-signed"
-          Expand-Archive -Path $dest -DestinationPath $verifyDir -Force
-          Get-AuthenticodeSignature "$verifyDir/stuttometer.exe", "$verifyDir/stuttometer_gui.exe" | Format-List Path, Status, SignerCertificate
 
       - name: Upload signed artifact to workflow run
         uses: actions/upload-artifact@v4
