@@ -1701,11 +1701,28 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
 
     std::wstring cmd = L"\"" + cli_exe.wstring() + L"\" --output-dir \"" + nonexistent_out.wstring()
                      + L"\" --dump-events \"" + sentinel.wstring() + L"\"";
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    BOOL inherit_handles = FALSE;
+    if (nul_in != INVALID_HANDLE_VALUE && nul_out != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = nul_in;
+        si.hStdOutput = nul_out;
+        si.hStdError = nul_out;
+        inherit_handles = TRUE;
+    }
     PROCESS_INFORMATION pi{};
+    BOOL restricted_is_admin = FALSE;
+    bool used_restricted = false;
 
     if (stuttometer::is_running_as_admin()) {
+        used_restricted = true;
         // Elevated runner (e.g. GitHub Actions): spawn with a restricted token disabling BUILTIN\Administrators
         HANDLE proc_token = nullptr;
         STUTTO_ASSERT(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &proc_token));
@@ -1719,9 +1736,15 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
         HANDLE restricted_token = nullptr;
         const BOOL tok_ok = CreateRestrictedToken(
             proc_token, DISABLE_MAX_PRIVILEGE, 1, disable_sids, 0, nullptr, 0, nullptr, &restricted_token);
-        FreeSid(admin_sid);
         CloseHandle(proc_token);
         STUTTO_ASSERT(tok_ok && restricted_token != nullptr);
+
+        HANDLE imp_token = nullptr;
+        if (DuplicateToken(restricted_token, SecurityIdentification, &imp_token)) {
+            CheckTokenMembership(imp_token, admin_sid, &restricted_is_admin);
+            CloseHandle(imp_token);
+        }
+        FreeSid(admin_sid);
 
         const BOOL spawn_ok = CreateProcessAsUserW(
             restricted_token,
@@ -1729,35 +1752,56 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
             cmd.data(),
             nullptr,
             nullptr,
-            FALSE,
+            inherit_handles,
             CREATE_NO_WINDOW,
             nullptr,
             nullptr,
             &si,
             &pi);
         CloseHandle(restricted_token);
+        if (!spawn_ok) {
+            if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+            if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+        }
         STUTTO_ASSERT(spawn_ok);
     } else {
-        STUTTO_ASSERT(CreateProcessW(
+        const BOOL spawn_ok = CreateProcessW(
             nullptr,
             cmd.data(),
             nullptr,
             nullptr,
-            FALSE,
+            inherit_handles,
             CREATE_NO_WINDOW,
             nullptr,
             nullptr,
             &si,
             &pi
-        ));
+        );
+        if (!spawn_ok) {
+            if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+            if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+        }
+        STUTTO_ASSERT(spawn_ok);
     }
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
 
     const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 15000);
     if (wait_rc != WAIT_OBJECT_0) {
         TerminateProcess(pi.hProcess, 99);
         WaitForSingleObject(pi.hProcess, 2000);
+        std::string cur_sentinel;
+        {
+            std::ifstream ifs(sentinel, std::ios::binary);
+            cur_sentinel.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
         std::cerr << "  [DEBUG] WaitForSingleObject returned " << wait_rc
-                  << " (GLE=" << GetLastError() << ")\n";
+                  << " (GLE=" << GetLastError() << ")"
+                  << " used_restricted=" << used_restricted
+                  << " restricted_is_admin=" << restricted_is_admin
+                  << " out_dir_exists=" << std::filesystem::exists(nonexistent_out)
+                  << " sentinel_len=" << cur_sentinel.size()
+                  << "\n";
     }
     DWORD exit_code = 0;
     STUTTO_ASSERT(wait_rc == WAIT_OBJECT_0);
