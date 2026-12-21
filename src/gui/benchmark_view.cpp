@@ -6,6 +6,7 @@
 #include "stuttometer/internal/gui_constants.hpp"
 #include "stuttometer/internal/display_strings.hpp"
 #include <commctrl.h>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -426,6 +427,9 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                     L"This will permanently clear all session benchmark data, including frame pacing statistics and cumulative root-cause attribution.\n\nContinue?",
                     L"Reset Session Benchmark",
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (!IsWindow(hwnd)) return 0;
+                state = reinterpret_cast<BenchmarkViewState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (!state || !state->benchmark) return 0;
                 if (res != IDYES) return 0;
 
                 state->copy_btn_text = L"Copy Summary";
@@ -451,11 +455,17 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                 auto summary = state->benchmark->get_summary(state->redact);
                 wchar_t filename_buf[MAX_PATH] = L"stutto_benchmark_summary.json";
                 if (prompt_save_file(hwnd, L"JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0", L"json", filename_buf)) {
-                    std::ofstream ofs(filename_buf);
+                    if (!IsWindow(hwnd)) return 0;
+                    state = reinterpret_cast<BenchmarkViewState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                    if (!state) return 0;
+                    std::ofstream ofs(std::filesystem::path(filename_buf), std::ios::binary);
                     bool ok = false;
                     if (ofs.is_open()) {
                         ofs << summary.to_json();
-                        ok = true;
+                        ofs.flush();
+                        ok = ofs.good();
+                        ofs.close();
+                        ok = ok && !ofs.fail();
                     }
                     state->export_btn_text = ok ? L"Exported \u2713" : L"Failed \u2715";
                     InvalidateRect(state->h_btn_export, NULL, TRUE);
@@ -479,6 +489,7 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
             // Double buffering
             MemoryPaintDC mem_dc(hdc, width, height);
+            HFONT old_mem_font = static_cast<HFONT>(GetCurrentObject(mem_dc, OBJ_FONT));
 
             // Fill background
             HBRUSH bg_br = CreateSolidBrush(RGB(17, 19, 23));
@@ -557,11 +568,12 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                     sub_text = L"Session idle - click Start to begin monitoring";
                 }
             } else {
-                const unsigned total_sec = static_cast<unsigned>(summary.duration_ms / 1000.0);
+                const double safe_dur_ms = (std::isfinite(summary.duration_ms) && summary.duration_ms > 0.0) ? summary.duration_ms : 0.0;
+                const unsigned total_sec = static_cast<unsigned>(safe_dur_ms / 1000.0);
                 const unsigned mins = total_sec / 60;
                 const unsigned secs = total_sec % 60;
                 wchar_t dur_buf[32]{};
-                swprintf_s(dur_buf, L"%02u:%02u", mins, secs);
+                wfmt(dur_buf, L"%02u:%02u", mins, secs);
                 if (summary.audio_glitches_detected > 0) {
                     sub_text = L"Duration: " + std::wstring(dur_buf) +
                                L"  |  Total Frames: " + std::to_wstring(summary.total_frames) +
@@ -628,8 +640,9 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                 stall_str = L"--";
                 stall_color = COLOR_TEXT_MUTED;
             } else {
-                wchar_t stall_buf[64];
-                swprintf_s(stall_buf, L"%.1f ms", summary.net_stall_ms);
+                const double safe_stall_ms = std::isfinite(summary.net_stall_ms) ? std::clamp(summary.net_stall_ms, 0.0, 1e9) : 0.0;
+                wchar_t stall_buf[64]{};
+                wfmt(stall_buf, L"%.1f ms", safe_stall_ms);
                 stall_str = stall_buf;
                 if (summary.net_stall_ms > 500.0) {
                     stall_color = COLOR_ACCENT_DANGER;
@@ -646,8 +659,9 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                 worst_str = L"--";
                 worst_color = COLOR_TEXT_MUTED;
             } else if (summary.worst_stutter_ms > 0.0) {
-                wchar_t worst_buf[64];
-                swprintf_s(worst_buf, L"%.1f ms", summary.worst_stutter_ms);
+                const double safe_worst_ms = std::isfinite(summary.worst_stutter_ms) ? std::clamp(summary.worst_stutter_ms, 0.0, 1e9) : 0.0;
+                wchar_t worst_buf[64]{};
+                wfmt(worst_buf, L"%.1f ms", safe_worst_ms);
                 worst_str = worst_buf;
                 if (summary.worst_stutter_ms > 150.0) {
                     worst_color = COLOR_ACCENT_DANGER;
@@ -756,28 +770,32 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                     dyn_trig_str = L"Pending warmup (\u22658 frames)";
                     bind_floor_str = L"Pending warmup (\u22658 frames)";
                 } else {
-                    wchar_t b_buf[128];
-                    swprintf_s(b_buf, L"%.1f ms", summary.rolling_baseline_ms);
+                    const double safe_base = std::isfinite(summary.rolling_baseline_ms) ? std::clamp(summary.rolling_baseline_ms, 0.0, 1e6) : 0.0;
+                    const double safe_dyn  = std::isfinite(summary.estimated_dynamic_floor_ms) ? std::clamp(summary.estimated_dynamic_floor_ms, 0.0, 1e6) : 0.0;
+                    const double safe_bind = std::isfinite(summary.estimated_binding_floor_ms) ? std::clamp(summary.estimated_binding_floor_ms, 0.0, 1e6) : 0.0;
+                    wchar_t b_buf[128]{};
+                    wfmt(b_buf, L"%.1f ms", safe_base);
                     baseline_str = b_buf;
 
-                    wchar_t d_buf[128];
-                    if (summary.rolling_baseline_ms > 0.0) {
-                        double ratio = summary.estimated_dynamic_floor_ms / summary.rolling_baseline_ms;
-                        swprintf_s(d_buf, L"\u2265 %.1f ms (%.2f\u00D7)", summary.estimated_dynamic_floor_ms, ratio);
+                    wchar_t d_buf[128]{};
+                    if (safe_base > 0.0) {
+                        double ratio = std::clamp(safe_dyn / safe_base, 0.0, 1e6);
+                        wfmt(d_buf, L"\u2265 %.1f ms (%.2f\u00D7)", safe_dyn, ratio);
                     } else {
-                        swprintf_s(d_buf, L"\u2265 %.1f ms", summary.estimated_dynamic_floor_ms);
+                        wfmt(d_buf, L"\u2265 %.1f ms", safe_dyn);
                     }
                     dyn_trig_str = d_buf;
 
-                    wchar_t bf_buf[128];
-                    swprintf_s(bf_buf, L"\u2265 %.1f ms (%s)", summary.estimated_binding_floor_ms,
+                    wchar_t bf_buf[128]{};
+                    wfmt(bf_buf, L"\u2265 %.1f ms (%s)", safe_bind,
                                (summary.binding_floor_source == BindingFloorSource::DYNAMIC ? L"Dynamic" : L"Static"));
                     bind_floor_str = bf_buf;
                 }
 
-                double base_thresh = invert_effective_static_threshold(summary.static_floor_ms);
-                wchar_t sf_buf[128];
-                swprintf_s(sf_buf, L"\u2265 %.1f ms (%.1f ms + 5%% margin)", summary.static_floor_ms, base_thresh);
+                const double safe_static = std::isfinite(summary.static_floor_ms) ? std::clamp(summary.static_floor_ms, 0.0, 1e6) : 0.0;
+                double base_thresh = invert_effective_static_threshold(safe_static);
+                wchar_t sf_buf[128]{};
+                wfmt(sf_buf, L"\u2265 %.1f ms (%.1f ms + 5%% margin)", safe_static, base_thresh);
                 std::wstring static_thresh_str = sf_buf;
 
                 const int pad_x = scale(16);
@@ -816,76 +834,84 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             // 4. Culprit Attribution Card (Top 5 + Other)
             int table_y = cadence_y + cadence_h + scale(12);
             int btn_h = scale(34); // Standard 34px dialog action button height matching Settings dialog
-            int table_h = height - margin - btn_h - scale(12) - table_y;
+            int table_h = std::max(0, height - margin - btn_h - scale(12) - table_y);
             RECT table_rc = { margin, table_y, width - margin, table_y + table_h };
-            draw_rounded_card(mem_dc, table_rc, RGB(28, 33, 44), RGB(40, 48, 66), scale(6));
+            if (table_h > 0) {
+                draw_rounded_card(mem_dc, table_rc, RGB(28, 33, 44), RGB(40, 48, 66), scale(6));
+            }
 
-            // Table Title
-            SelectObject(mem_dc, state->font_bold);
-            SetTextColor(mem_dc, RGB(241, 245, 249));
-            RECT tbl_title_rc = { table_rc.left + scale(16), table_rc.top + scale(12), table_rc.right - scale(16), table_rc.top + scale(32) };
-            DrawTextW(mem_dc, L"Top Stutter Causes", -1, &tbl_title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (table_h >= scale(64)) {
+                int saved_dc = SaveDC(mem_dc);
+                IntersectClipRect(mem_dc, table_rc.left, table_rc.top, table_rc.right, table_rc.bottom);
 
-            if (summary.judder_episodes > 0 || summary.periodic_trend.detected) {
-                wchar_t meta_buf[256]{};
-                if (summary.judder_episodes > 0 && summary.periodic_trend.detected) {
-                    wfmt(meta_buf,
-                         L"Judder: %llu ep (%.1f ms)  |  Periodic: %u/%u every ~%.1fs (\u00B1%.1fs)",
-                         summary.judder_episodes, summary.judder_total_span_ms,
-                         summary.periodic_trend.matched_count, summary.periodic_trend.total_count,
-                         summary.periodic_trend.interval_sec, summary.periodic_trend.jitter_sec);
-                } else if (summary.judder_episodes > 0) {
-                    wfmt(meta_buf, L"Judder: %llu episode(s), %.1f ms total span (worst %.1f ms)",
-                         summary.judder_episodes, summary.judder_total_span_ms, summary.worst_judder_span_ms);
-                } else {
-                    wfmt(meta_buf, L"Periodic: %u/%u every ~%.1fs (\u00B1%.1fs)",
-                         summary.periodic_trend.matched_count, summary.periodic_trend.total_count,
-                         summary.periodic_trend.interval_sec, summary.periodic_trend.jitter_sec);
+                // Table Title
+                SelectObject(mem_dc, state->font_bold);
+                SetTextColor(mem_dc, RGB(241, 245, 249));
+                RECT tbl_title_rc = { table_rc.left + scale(16), table_rc.top + scale(12), table_rc.right - scale(16), table_rc.top + scale(32) };
+                DrawTextW(mem_dc, L"Top Stutter Causes", -1, &tbl_title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                if (summary.judder_episodes > 0 || summary.periodic_trend.detected) {
+                    wchar_t meta_buf[256]{};
+                    if (summary.judder_episodes > 0 && summary.periodic_trend.detected) {
+                        wfmt(meta_buf,
+                             L"Judder: %llu ep (%.1f ms)  |  Periodic: %u/%u every ~%.1fs (\u00B1%.1fs)",
+                             summary.judder_episodes, summary.judder_total_span_ms,
+                             summary.periodic_trend.matched_count, summary.periodic_trend.total_count,
+                             summary.periodic_trend.interval_sec, summary.periodic_trend.jitter_sec);
+                    } else if (summary.judder_episodes > 0) {
+                        wfmt(meta_buf, L"Judder: %llu episode(s), %.1f ms total span (worst %.1f ms)",
+                             summary.judder_episodes, summary.judder_total_span_ms, summary.worst_judder_span_ms);
+                    } else {
+                        wfmt(meta_buf, L"Periodic: %u/%u every ~%.1fs (\u00B1%.1fs)",
+                             summary.periodic_trend.matched_count, summary.periodic_trend.total_count,
+                             summary.periodic_trend.interval_sec, summary.periodic_trend.jitter_sec);
+                    }
+                    RECT tbl_meta_rc = tbl_title_rc;
+                    tbl_meta_rc.left = table_rc.left + scale(170);
+                    SelectObject(mem_dc, state->font_small);
+                    SetTextColor(mem_dc, RGB(148, 163, 184));
+                    DrawTextW(mem_dc, meta_buf, -1, &tbl_meta_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
-                RECT tbl_meta_rc = tbl_title_rc;
-                tbl_meta_rc.left = table_rc.left + scale(170);
-                SelectObject(mem_dc, state->font_small);
-                SetTextColor(mem_dc, RGB(148, 163, 184));
-                DrawTextW(mem_dc, meta_buf, -1, &tbl_meta_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                const TableColumn columns[] = {
+                    { L"HYPOTHESIS",  0,          ColumnAlign::Left   }, // Dynamically auto-stretched
+                    { L"TOP DRIVER",  scale(175), ColumnAlign::Left   },
+                    { L"COUNT",       scale(70),  ColumnAlign::Center },
+                    { L"TOTAL STALL", scale(105), ColumnAlign::Right  },
+                    { L"STALL %",     scale(112), ColumnAlign::Right  },
+                };
+
+                std::vector<std::vector<RowCell>> rows;
+                rows.reserve(summary.culprits.size());
+                for (const auto& c : summary.culprits) {
+                    wchar_t stl_buf[64]{};
+                    wchar_t pct_buf[64]{};
+                    wfmt(stl_buf, L"%.1f ms", c.total_stall_ms);
+                    wfmt(pct_buf, L"%.1f%%", c.stall_pct);
+                    rows.push_back({
+                        { utf8_to_wide(display::hypothesis_display(c.hypothesis)) },
+                        { c.top_driver_module.empty() ? L"-" : utf8_to_wide(c.top_driver_module) },
+                        { std::to_wstring(c.count) },
+                        { stl_buf },
+                        { pct_buf, RGB(226, 232, 240), c.stall_pct },
+                    });
+                }
+
+                const wchar_t* empty_msg = !has_data
+                    ? L"No session telemetry recorded yet."
+                    : L"No stutters recorded in current session. Frame pacing is smooth.";
+
+                HBRUSH br_alt = CreateSolidBrush(COLOR_TABLE_ROW_ALT);
+                HPEN   pen_dv = CreatePen(PS_SOLID, 1, RGB(40, 48, 66));
+
+                draw_table(mem_dc, table_rc, dpi, columns, 5, rows,
+                           state->font_small, state->font_regular,
+                           br_alt, pen_dv, empty_msg);
+
+                DeleteObject(br_alt);
+                DeleteObject(pen_dv);
+                RestoreDC(mem_dc, saved_dc);
             }
-
-            const TableColumn columns[] = {
-                { L"HYPOTHESIS",  0,          ColumnAlign::Left   }, // Dynamically auto-stretched
-                { L"TOP DRIVER",  scale(175), ColumnAlign::Left   },
-                { L"COUNT",       scale(70),  ColumnAlign::Center },
-                { L"TOTAL STALL", scale(105), ColumnAlign::Right  },
-                { L"STALL %",     scale(112), ColumnAlign::Right  },
-            };
-
-            std::vector<std::vector<RowCell>> rows;
-            rows.reserve(summary.culprits.size());
-            for (const auto& c : summary.culprits) {
-                wchar_t stl_buf[64]{};
-                wchar_t pct_buf[64]{};
-                wfmt(stl_buf, L"%.1f ms", c.total_stall_ms);
-                wfmt(pct_buf, L"%.1f%%", c.stall_pct);
-                rows.push_back({
-                    { utf8_to_wide(display::hypothesis_display(c.hypothesis)) },
-                    { c.top_driver_module.empty() ? L"-" : utf8_to_wide(c.top_driver_module) },
-                    { std::to_wstring(c.count) },
-                    { stl_buf },
-                    { pct_buf, RGB(226, 232, 240), c.stall_pct },
-                });
-            }
-
-            const wchar_t* empty_msg = !has_data
-                ? L"No session telemetry recorded yet."
-                : L"No stutters recorded in current session. Frame pacing is smooth.";
-
-            HBRUSH br_alt = CreateSolidBrush(COLOR_TABLE_ROW_ALT);
-            HPEN   pen_dv = CreatePen(PS_SOLID, 1, RGB(40, 48, 66));
-
-            draw_table(mem_dc, table_rc, dpi, columns, 5, rows,
-                       state->font_small, state->font_regular,
-                       br_alt, pen_dv, empty_msg);
-
-            DeleteObject(br_alt);
-            DeleteObject(pen_dv);
 
             // Footer vertical divider between Export JSON and Reset
             {
@@ -900,6 +926,9 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             }
 
             // Blit buffer to screen
+            if (old_mem_font) {
+                SelectObject(mem_dc, old_mem_font);
+            }
             mem_dc.blit();
             EndPaint(hwnd, &ps);
             return 0;
@@ -916,7 +945,6 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
         }
 
         case WM_NCDESTROY: {
-            s_benchmark_dialog_open.store(false, std::memory_order_release);
             KillTimer(hwnd, IDT_BENCH_REFRESH);
             if (state) {
                 if (state->font_title) DeleteObject(state->font_title);
@@ -949,6 +977,11 @@ void ShowBenchmarkView(
         // Already open: do not allow second dialog
         return;
     }
+    struct DialogOpenGuard {
+        ~DialogOpenGuard() noexcept {
+            s_benchmark_dialog_open.store(false, std::memory_order_release);
+        }
+    } dialog_open_guard;
 
     HINSTANCE hInstance = parent_hwnd ? (HINSTANCE)GetWindowLongPtrW(parent_hwnd, GWLP_HINSTANCE) : GetModuleHandleW(NULL);
 
@@ -972,12 +1005,10 @@ void ShowBenchmarkView(
     );
 
     if (!hDlg) {
-        s_benchmark_dialog_open.store(false, std::memory_order_release);
         return;
     }
 
     const auto quit_code = run_modal_message_loop(hDlg, parent_hwnd);
-    s_benchmark_dialog_open.store(false, std::memory_order_release);
 
     if (quit_code.has_value()) {
         PostQuitMessage(*quit_code);

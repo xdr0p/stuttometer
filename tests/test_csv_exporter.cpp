@@ -295,11 +295,55 @@ static void test_csv_locale_independence_and_restoration() {
     std::cout << "  -> CSV locale independence & restoration (C3-11) PASSED.\n";
 }
 
+static void test_directory_rotation_unicode_filenames() {
+    std::cout << "[TEST] Validating Unicode (CJK/Cyrillic) filenames in rotate_directory_by_prefix (H-5)...\n";
+
+    std::error_code ec;
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / L"stutto_rot_uni_\u65e5\u672c\u8a9e_\u041f\u0440\u0438\u0432\u0435\u0442";
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+    STUTTO_ASSERT(!ec);
+
+    const std::string prefix_utf8 = "stutto_\xe6\x97\xa5\xe6\x9c\xac_\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82_";
+    const std::wstring prefix_w = L"stutto_\u65e5\u672c_\u041f\u0440\u0438\u0432\u0435\u0442_";
+    const auto now = std::filesystem::file_time_type::clock::now();
+
+    for (int i = 0; i < 6; ++i) {
+        const std::filesystem::path fpath = test_dir / (prefix_w + std::to_wstring(i) + L".csv");
+        std::ofstream out(fpath, std::ios::binary);
+        out << "ok";
+        out.close();
+        std::filesystem::last_write_time(fpath, now - std::chrono::minutes(6 - i), ec);
+    }
+
+    // Unrelated Unicode file must remain untouched
+    const std::filesystem::path keep_other = test_dir / L"keep_\u4e2d\u6587.csv";
+    {
+        std::ofstream out(keep_other, std::ios::binary);
+        out << "keep";
+    }
+
+    stuttometer::rotate_directory_by_prefix(test_dir, prefix_utf8, ".csv", 3);
+
+    // Oldest 3 (0, 1, 2) deleted; newest 3 (3, 4, 5) kept
+    for (int i = 0; i < 3; ++i) {
+        STUTTO_ASSERT(!std::filesystem::exists(test_dir / (prefix_w + std::to_wstring(i) + L".csv")));
+    }
+    for (int i = 3; i < 6; ++i) {
+        STUTTO_ASSERT(std::filesystem::exists(test_dir / (prefix_w + std::to_wstring(i) + L".csv")));
+    }
+    STUTTO_ASSERT(std::filesystem::exists(keep_other));
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> Unicode directory rotation (H-5) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer CSV Exporter Unit Tests ===\n";
     try {
         test_csv_export_and_crlf();
         test_directory_rotation();
+        test_directory_rotation_unicode_filenames();
         test_csv_field_escaping();
         test_csv_stream_state_preservation();
         test_csv_export_to_file_flush_and_error();

@@ -164,7 +164,7 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
         for (const auto& ev : diag.evidence) {
             nlohmann::json ev_obj = {
                 {"event_type", ev.event_type},
-                {"driver_module", ev.driver_module},
+                {"driver_module", sanitize_prose(ev.driver_module)},
                 {"routine_address", redact_addresses_ ? std::string("0x0000000000000000") : ev.routine_address},
                 {"duration_us", ev.duration_us},
                 {"cpu_core", ev.cpu_core},

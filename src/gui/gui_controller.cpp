@@ -115,7 +115,11 @@ GuiController::~GuiController() {
 }
 
 void GuiController::shutdown() {
-    watcher_.stop();
+    {
+        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
+        watcher_stopping_ = true;
+        watcher_.stop();
+    }
     if (log_redirector_) {
         log_redirector_->set_shutting_down(true);
     }
@@ -221,27 +225,40 @@ bool GuiController::start_session_async(const GuiConfig& config) {
     }
 
     stop_worker_requested_.store(false, std::memory_order_release);
-    state_.store(GuiSessionState::STARTING, std::memory_order_release);
-    PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::STARTING), 0);
+    {
+        std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
+        state_.store(GuiSessionState::STARTING, std::memory_order_release);
+        post_state_change_locked(GuiSessionState::STARTING);
+    }
 
     try {
         session_thread_ = std::thread(&GuiController::session_worker_loop, this, config);
     } catch (const std::exception& ex) {
         std::cerr << "[STUTTOMETER] Error: Failed to start session worker thread: " << ex.what() << "\n";
-        state_.store(GuiSessionState::IDLE, std::memory_order_release);
-        PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::IDLE), 0);
+        {
+            std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
+            state_.store(GuiSessionState::IDLE, std::memory_order_release);
+            post_state_change_locked(GuiSessionState::IDLE);
+        }
         return false;
     }
     return true;
 }
 
 void GuiController::stop_session_async() {
-    if (!is_capturing()) return;
-
-    stop_worker_requested_.store(true, std::memory_order_release);
-    state_.store(GuiSessionState::STOPPING, std::memory_order_release);
-    PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::STOPPING), 0);
-
+    std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
+    GuiSessionState cur = state_.load(std::memory_order_acquire);
+    while (cur == GuiSessionState::STARTING ||
+           cur == GuiSessionState::RUNNING ||
+           cur == GuiSessionState::DEGRADED_USER_ONLY ||
+           cur == GuiSessionState::DEGRADED_KERNEL_ONLY) {
+        if (state_.compare_exchange_weak(cur, GuiSessionState::STOPPING,
+                                         std::memory_order_acq_rel, std::memory_order_acquire)) {
+            stop_worker_requested_.store(true, std::memory_order_release);
+            post_state_change_locked(GuiSessionState::STOPPING);
+            return;
+        }
+    }
     // Thread joins will complete on background worker and post IDLE
 }
 
@@ -280,9 +297,13 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
     }
 
     if (should_stop_watcher) {
+        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
         watcher_.stop();
     } else if (should_start_watcher) {
-        watcher_.start(process_name, make_watcher_callbacks(), /* exact_match_only= */ true);
+        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
+        if (!watcher_stopping_ && is_capturing()) {
+            watcher_.start(process_name, make_watcher_callbacks(), /* exact_match_only= */ true, pid);
+        }
     } else if (pid != 0) {
         refresh_display_timing_for_pid(pid);
     }
@@ -305,7 +326,8 @@ void GuiController::refresh_display_timing_for_pid(uint32_t pid) noexcept {
             active_pacing_profile_,
             disp.vblank_interval_ms,
             active_spike_multiplier_,
-            active_min_spike_delta_ms_);
+            active_min_spike_delta_ms_,
+            active_frame_trigger_mode_);
     }
 }
 
@@ -359,7 +381,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 config.pacing_profile,
                 trig_config.present_threshold_ms,
                 config.spike_multiplier,
-                config.min_spike_delta_ms
+                config.min_spike_delta_ms,
+                config.frame_trigger_mode
             );
             if (config.target_pid != 0 || !config.target_process_name.empty()) {
                 // Attach sink if target PID is set OR if waiting for a target process by name (Resolves S-10-2)
@@ -375,6 +398,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
         {
             std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
             active_pacing_profile_ = config.pacing_profile;
+            active_frame_trigger_mode_ = config.frame_trigger_mode;
             active_spike_multiplier_ = config.spike_multiplier;
             active_min_spike_delta_ms_ = config.min_spike_delta_ms;
             active_trigger_engine_ = std::move(trigger_engine);
@@ -405,15 +429,28 @@ void GuiController::session_worker_loop(GuiConfig config) {
             session_mgr.reset();
             finish_session_idle();
             return;
-        } else if (start_result == SessionStartResult::DEGRADED_USER_ONLY) {
-            state_.store(GuiSessionState::DEGRADED_USER_ONLY, std::memory_order_release);
-            PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::DEGRADED_USER_ONLY), 0);
+        }
+        GuiSessionState target_state = GuiSessionState::RUNNING;
+        if (start_result == SessionStartResult::DEGRADED_USER_ONLY) {
+            target_state = GuiSessionState::DEGRADED_USER_ONLY;
         } else if (start_result == SessionStartResult::DEGRADED_KERNEL_ONLY) {
-            state_.store(GuiSessionState::DEGRADED_KERNEL_ONLY, std::memory_order_release);
-            PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::DEGRADED_KERNEL_ONLY), 0);
-        } else {
-            state_.store(GuiSessionState::RUNNING, std::memory_order_release);
-            PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::RUNNING), 0);
+            target_state = GuiSessionState::DEGRADED_KERNEL_ONLY;
+        }
+        GuiSessionState expected_starting = GuiSessionState::STARTING;
+        bool started_ok = false;
+        {
+            std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
+            started_ok = state_.compare_exchange_strong(expected_starting, target_state,
+                                                        std::memory_order_acq_rel, std::memory_order_acquire);
+            if (started_ok) {
+                post_state_change_locked(target_state);
+            }
+        }
+        if (!started_ok) {
+            session_mgr->stop();
+            session_mgr.reset();
+            finish_session_idle();
+            return;
         }
 
     DriverSymbolResolver driver_resolver;
@@ -421,8 +458,12 @@ void GuiController::session_worker_loop(GuiConfig config) {
     CorrelationEngine correlator(driver_resolver, thresholds, session_mgr.get());
 
     // Dedicated background thread for asynchronous process name watcher (zero jitter on trigger loop)
-    if (!config.target_process_name.empty()) {
-        watcher_.start(config.target_process_name, make_watcher_callbacks(), /* exact_match_only= */ true);
+    {
+        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
+        watcher_stopping_ = false;
+        if (!config.target_process_name.empty() && !stop_worker_requested_.load(std::memory_order_acquire) && is_capturing()) {
+            watcher_.start(config.target_process_name, make_watcher_callbacks(), /* exact_match_only= */ true, config.target_pid);
+        }
     }
 
     SessionBundleWriter bundle_writer;
@@ -527,11 +568,13 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 std::cerr << "[STUTTOMETER] Error: All ETW trace consumers terminated unexpectedly.\n";
                 stop_worker_requested_.store(true, std::memory_order_release);
             } else {
-                auto cur = state_.load(std::memory_order_relaxed);
+                auto cur = state_.load(std::memory_order_acquire);
                 if (cur == GuiSessionState::RUNNING) {
                     auto new_state = session_mgr->kernel_consumer_failed() ? GuiSessionState::DEGRADED_USER_ONLY : GuiSessionState::DEGRADED_KERNEL_ONLY;
-                    state_.store(new_state, std::memory_order_release);
-                    PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(new_state), 0);
+                    std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
+                    if (state_.compare_exchange_strong(cur, new_state, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        post_state_change_locked(new_state);
+                    }
                 } else if ((cur == GuiSessionState::DEGRADED_USER_ONLY && session_mgr->user_consumer_failed()) ||
                            (cur == GuiSessionState::DEGRADED_KERNEL_ONLY && session_mgr->kernel_consumer_failed())) {
                     std::cerr << "[STUTTOMETER] Error: All ETW trace consumers terminated unexpectedly.\n";
@@ -657,7 +700,11 @@ void GuiController::session_worker_loop(GuiConfig config) {
         std::this_thread::sleep_for(std::chrono::milliseconds(gui_constants::SESSION_LOOP_SLEEP_MS));
     }
 
-    watcher_.stop();
+    {
+        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
+        watcher_stopping_ = true;
+        watcher_.stop();
+    }
 
     // Teardown ETW sessions (joins threads off the UI thread)
     session_mgr->stop();
@@ -693,6 +740,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
 void GuiController::finish_session_idle(bool stop_watcher) noexcept {
     if (stop_watcher) {
+        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
+        watcher_stopping_ = true;
         watcher_.stop();
     }
     {
@@ -702,9 +751,10 @@ void GuiController::finish_session_idle(bool stop_watcher) noexcept {
             engine_to_destroy = std::move(active_trigger_engine_);
         }
     }
-    state_.store(GuiSessionState::IDLE, std::memory_order_release);
-    if (hwnd_ && IsWindow(hwnd_)) {
-        PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(GuiSessionState::IDLE), 0);
+    {
+        std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
+        state_.store(GuiSessionState::IDLE, std::memory_order_release);
+        post_state_change_locked(GuiSessionState::IDLE);
     }
 }
 
@@ -734,6 +784,12 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     GetWindowRect(hwnd, &rc);
     if ((rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0) return TRUE;
 
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return TRUE;
+
+    if (ctx->seen_pids.contains(pid)) return TRUE;
+
     // Guard against hung processes blocking cross-process WM_GETTEXT
     if (IsHungAppWindow(hwnd)) return TRUE;
 
@@ -749,12 +805,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
         &result_len
     );
     if (lr == 0 || result_len == 0) return TRUE;
-
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0 || pid == GetCurrentProcessId()) return TRUE;
-
-    if (ctx->seen_pids.find(pid) != ctx->seen_pids.end()) return TRUE;
+    title_buf[std::size(title_buf) - 1] = L'\0';
 
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProcess) return TRUE;

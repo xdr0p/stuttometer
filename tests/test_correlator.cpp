@@ -3566,6 +3566,192 @@ int main() {
             std::cout << "  -> Audio GlitchDetection Monitor-All caveat & fallback evidence PASSED.\n";
         }
 
+        // Phase 4 Regression Tests: H-7, H-8, H-9, M-7, M-11, L-8
+        {
+            std::cout << "[TEST] Phase 4 Correlator: H-7 PSO filter, H-8 ranking, H-9 switch-out, M-7 D4 overlap, M-11 NaN...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+            const uint64_t trig_qpc = 500'000'000ULL;
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelatorThresholds thresh{};
+            stuttometer::CorrelationEngine correlator(resolver, thresh);
+            stuttometer::CorrelateOptions opts{};
+            opts.window_pre_ms = 250.0;
+            opts.window_post_ms = 30.0;
+            opts.correlation_post_ms = 30.0;
+            stuttometer::ProviderContext pctx{};
+            pctx.kernel_dpc_active = true;
+            pctx.kernel_disk_active = true;
+            pctx.kernel_cswitch_active = true;
+            pctx.user_vram_paging_active = true;
+            pctx.user_d3d12_active = true;
+            pctx.user_dwm_active = true;
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+            trig.trigger_timestamp_qpc = trig_qpc;
+            trig.duration_ms = 120.0;
+            trig.baseline_avg_ms = 10.0;
+            trig.baseline_fps = 100.0;
+            trig.spike_ratio = 12.0;
+            trig.target_pid = 1000;
+            trig.target_tid = 2000;
+
+            // H-7: Unrelated-PID D3D12_PSO_CREATE must be excluded
+            {
+                stuttometer::EtwEventRecord bg_pso{};
+                bg_pso.category = static_cast<uint16_t>(stuttometer::EventCategory::D3D12_PSO_CREATE);
+                bg_pso.qpc_timestamp = trig_qpc;
+                bg_pso.pid = 9999; // unrelated
+                bg_pso.tid = 8888;
+                bg_pso.duration_us = 80'000;
+                auto rep = correlator.correlate({bg_pso}, trig, qpc_freq, opts, pctx);
+                for (const auto& d : rep.diagnoses) {
+                    STUTTO_ASSERT(d.hypothesis != "d3d12_shader_pso_compilation_stall");
+                }
+            }
+
+            // H-8: Target VRAM/Disk candidate must outrank slightly larger background candidate
+            {
+                stuttometer::EtwEventRecord bg_disk{};
+                bg_disk.category = static_cast<uint16_t>(stuttometer::EventCategory::DISK);
+                bg_disk.qpc_timestamp = trig_qpc;
+                bg_disk.pid = 9999;
+                bg_disk.duration_us = 25'000;
+                bg_disk.auxiliary_data = 4096;
+
+                stuttometer::EtwEventRecord tgt_disk = bg_disk;
+                tgt_disk.pid = 1000;
+                tgt_disk.duration_us = 20'000;
+
+                auto rep_disk = correlator.correlate({bg_disk, tgt_disk}, trig, qpc_freq, opts, pctx);
+                bool found_disk = false;
+                for (const auto& d : rep_disk.diagnoses) {
+                    if (d.hypothesis == "disk_io_stall") {
+                        found_disk = true;
+                        STUTTO_ASSERT(!d.evidence.empty());
+                        STUTTO_ASSERT(d.evidence[0].pid == 1000);
+                    }
+                }
+                STUTTO_ASSERT(found_disk);
+
+                stuttometer::EtwEventRecord bg_vram{};
+                bg_vram.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGKRNL_VRAM_PAGING);
+                bg_vram.qpc_timestamp = trig_qpc;
+                bg_vram.pid = 9999;
+                bg_vram.flags = stuttometer::EventFlags::VRAM_DEMOTED_COMMITMENT;
+                bg_vram.auxiliary_data = 160ULL * 1024ULL * 1024ULL;
+
+                stuttometer::EtwEventRecord tgt_vram = bg_vram;
+                tgt_vram.pid = 1000;
+                tgt_vram.auxiliary_data = 140ULL * 1024ULL * 1024ULL;
+
+                auto rep_vram = correlator.correlate({bg_vram, tgt_vram}, trig, qpc_freq, opts, pctx);
+                bool found_vram = false;
+                for (const auto& d : rep_vram.diagnoses) {
+                    if (d.hypothesis == "vram_exhaustion_paging_stall") {
+                        found_vram = true;
+                        STUTTO_ASSERT(!d.evidence.empty());
+                        STUTTO_ASSERT(d.evidence[0].pid == 1000);
+                        STUTTO_ASSERT(d.evidence[0].routine_address == "0x0000000000000000"); // L-8
+                    }
+                }
+                STUTTO_ASSERT(found_vram);
+
+                // DWM per-candidate vblank normalization (H-8)
+                stuttometer::EtwEventRecord dwm_200hz{};
+                dwm_200hz.category = static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH);
+                dwm_200hz.qpc_timestamp = trig_qpc;
+                dwm_200hz.pid = 4;
+                dwm_200hz.duration_us = 15'000; // 3 vblanks at 200Hz (5ms)
+                dwm_200hz.payload.dwm.vblank_us = 5'000;
+                dwm_200hz.payload.dwm.missed_vblanks = 0; // test fallback L-8
+
+                stuttometer::EtwEventRecord dwm_60hz{};
+                dwm_60hz.category = static_cast<uint16_t>(stuttometer::EventCategory::DWM_GLITCH);
+                dwm_60hz.qpc_timestamp = trig_qpc;
+                dwm_60hz.pid = 4;
+                dwm_60hz.duration_us = 18'000; // ~1 vblank at 60Hz (16.67ms)
+                dwm_60hz.payload.dwm.vblank_us = 16'667;
+                dwm_60hz.payload.dwm.missed_vblanks = 1;
+
+                auto rep_dwm = correlator.correlate({dwm_60hz, dwm_200hz}, trig, qpc_freq, opts, pctx);
+                bool found_dwm = false;
+                for (const auto& d : rep_dwm.diagnoses) {
+                    if (d.hypothesis == "dwm_compositor_stall") {
+                        found_dwm = true;
+                        STUTTO_ASSERT(!d.evidence.empty());
+                        STUTTO_ASSERT(d.evidence[0].duration_us == 15'000);
+                        STUTTO_ASSERT(d.evidence[0].extra_info == "Missed vblanks: 3"); // L-8
+                    }
+                }
+                STUTTO_ASSERT(found_dwm);
+            }
+
+            // H-9: CSWITCH switch-out at +345 ms must be rejected despite long duration overlapping window
+            {
+                stuttometer::EtwEventRecord late_out{};
+                late_out.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                late_out.qpc_timestamp = trig_qpc + 345ULL * 10'000ULL;
+                late_out.pid = 9999;
+                late_out.tid = 8888;
+                late_out.duration_us = 400'000; // start_offset_ms = -55ms, but switch-out is at +345ms
+                late_out.payload.cswitch.prev_pid = 1000;
+                late_out.payload.cswitch.prev_tid = 2000;
+
+                auto rep_cs = correlator.correlate({late_out}, trig, qpc_freq, opts, pctx);
+                for (const auto& d : rep_cs.diagnoses) {
+                    STUTTO_ASSERT(d.hypothesis != "context_switch_interference");
+                }
+            }
+
+            // M-7: D4 interval overlap detects a PSO ending after +5ms that started inside the stall gap
+            {
+                stuttometer::EtwEventRecord spanning_pso{};
+                spanning_pso.category = static_cast<uint16_t>(stuttometer::EventCategory::D3D12_PSO_CREATE);
+                spanning_pso.qpc_timestamp = trig_qpc + 20ULL * 10'000ULL; // ends at +20ms
+                spanning_pso.pid = 1000;
+                spanning_pso.tid = 2000;
+                spanning_pso.duration_us = 80'000; // starts at -60ms (inside [-125, +5]ms gap)
+
+                // Add post-frame timeline so classify_event_context runs past empty check
+                std::vector<stuttometer::EtwEventRecord> snap;
+                snap.push_back(spanning_pso);
+                for (int i = -2; i <= 2; ++i) {
+                    stuttometer::EtwEventRecord f{};
+                    f.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+                    f.pid = 1000;
+                    f.duration_us = 10'000;
+                    f.qpc_timestamp = (i >= 0)
+                        ? (trig_qpc + static_cast<uint64_t>(i) * 100'000ULL)
+                        : (trig_qpc - static_cast<uint64_t>(-i) * 100'000ULL);
+                    snap.push_back(f);
+                }
+                auto rep_d4 = correlator.correlate(snap, trig, qpc_freq, opts, pctx);
+                STUTTO_ASSERT(rep_d4.event_context.stutter_evidence_dominant);
+            }
+
+            // M-11: NaN / Inf trigger fields are sanitized cleanly
+            {
+                stuttometer::TriggerInfo nan_trig = trig;
+                nan_trig.duration_ms = std::numeric_limits<double>::quiet_NaN();
+                nan_trig.baseline_avg_ms = std::numeric_limits<double>::infinity();
+                nan_trig.baseline_fps = -std::numeric_limits<double>::infinity();
+                nan_trig.spike_ratio = std::numeric_limits<double>::quiet_NaN();
+
+                auto rep_nan = correlator.correlate({}, nan_trig, qpc_freq, opts, pctx);
+                STUTTO_ASSERT(std::isfinite(rep_nan.trigger.duration_ms));
+                STUTTO_ASSERT(std::isfinite(rep_nan.trigger.baseline_avg_ms));
+                STUTTO_ASSERT(std::isfinite(rep_nan.trigger.baseline_fps));
+                STUTTO_ASSERT(std::isfinite(rep_nan.trigger.spike_ratio));
+                for (const auto& d : rep_nan.diagnoses) {
+                    STUTTO_ASSERT(std::isfinite(d.confidence));
+                }
+            }
+
+            std::cout << "  -> Phase 4 Correlator regression tests PASSED.\n";
+        }
+
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

@@ -36,6 +36,7 @@ namespace pacing_tuning {
     inline constexpr uint16_t HYSTERESIS_BASE_Q100       = 100;
     inline constexpr uint16_t HYSTERESIS_MAX_Q100        = 125;
     inline constexpr uint16_t HYSTERESIS_STEP_Q100       = 5;
+    inline constexpr double   HYBRID_STATIC_LIFT_EPSILON_MS = 0.1;
 }
 
 // Strongly-typed trigger reason identifier
@@ -640,7 +641,7 @@ inline FramePacingResult evaluate_frame_pacing(
 ) noexcept {
     judder_min_alternations = std::max<uint8_t>(1, judder_min_alternations);
     FramePacingResult res{};
-    if (!std::isfinite(dur_ms)) {
+    if (!std::isfinite(dur_ms) || dur_ms <= 0.0) {
         return res;
     }
 
@@ -693,7 +694,7 @@ inline FramePacingResult evaluate_frame_pacing(
     // (e.g. effective_static = 5.25 ms at 200 Hz vs ~8.5 ms actual for a 120 FPS title).
     // Placed before dynamic checks so both candidate promotion and static fallback share the adjusted ceiling.
     if (mode == FrameTriggerMode::HYBRID && stats.sample_count >= 4 &&
-        effective_static_threshold_ms < mean_ms) {
+        effective_static_threshold_ms < (calculate_effective_static_threshold(mean_ms) - pacing_tuning::HYBRID_STATIC_LIFT_EPSILON_MS)) {
         effective_static_threshold_ms = std::max(
             effective_static_threshold_ms,
             mean_ms + min_spike_delta_ms

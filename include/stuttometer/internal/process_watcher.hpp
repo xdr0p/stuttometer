@@ -41,20 +41,20 @@ public:
     ProcessWatcher(ProcessWatcher&&) = delete;
     ProcessWatcher& operator=(ProcessWatcher&&) = delete;
 
-    void start(std::string target_process, WatcherCallbacks callbacks, bool exact_match_only = false);
+    void start(std::string target_process, WatcherCallbacks callbacks, bool exact_match_only = false, uint32_t initial_attached_pid = 0);
     void stop();
     bool is_running() const noexcept { return is_running_.load(std::memory_order_acquire); }
 
     // Public for synchronous zero-allocation test validation
     // noexcept: all Win32 calls + stack math, no dynamic allocation-capable operations
     uint32_t find_target_pid_snapshot() const noexcept;
-    uint64_t get_poll_count_for_test() const noexcept { return poll_count_for_test_.load(std::memory_order_relaxed); }
+    uint64_t get_poll_count_for_test() const noexcept { return poll_count_for_test_.load(std::memory_order_acquire); }
     bool is_exact_match_mode_for_test() const noexcept { return exact_match_only_; }
     uint32_t attached_pid_for_test() const noexcept { return attached_pid_.load(std::memory_order_relaxed); }
     bool set_target_for_test(std::string_view target_process);
 
 private:
-    std::optional<uint32_t> try_find_target_pid_snapshot() const noexcept;
+    std::optional<uint32_t> try_find_target_pid_snapshot(uint32_t preferred_pid = 0) const noexcept;
     void worker_loop(WatcherCallbacks callbacks);
     void stop_locked();
     bool prepare_target(std::string_view target_process);

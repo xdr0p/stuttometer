@@ -1069,6 +1069,35 @@ static void test_classify_severity_judder_clamping() {
     std::cout << "  -> classify_severity judder clamping PASSED.\n";
 }
 
+static void test_attribution_nan_confidence_and_pso_pid_guard() {
+    std::cout << "[TEST] Testing compute_attribution NaN confidence & unrelated-PID PSO guard (H-7, M-11)...\n";
+
+    stuttometer::DiagnosticReport rep{};
+    rep.trigger.target_pid = 1000;
+    rep.target_process = "Game.exe";
+
+    stuttometer::Diagnosis nan_diag{};
+    nan_diag.hypothesis = "disk_io_stall";
+    nan_diag.confidence = std::numeric_limits<double>::quiet_NaN();
+    rep.diagnoses.push_back(nan_diag);
+    auto attr_nan = stuttometer::compute_attribution(rep, 0);
+    STUTTO_ASSERT(attr_nan.tag == stuttometer::AttributionTag::UNKNOWN);
+
+    rep.diagnoses.clear();
+    stuttometer::Diagnosis pso_diag{};
+    pso_diag.hypothesis = "d3d12_shader_pso_compilation_stall";
+    pso_diag.confidence = 0.85;
+    stuttometer::EvidenceItem ev{};
+    ev.pid = 9999; // unrelated PID
+    pso_diag.evidence.push_back(ev);
+    rep.diagnoses.push_back(pso_diag);
+    auto attr_pso = stuttometer::compute_attribution(rep, 0);
+    STUTTO_ASSERT(attr_pso.tag == stuttometer::AttributionTag::EXTERNAL_CONTENTION);
+    STUTTO_ASSERT(attr_pso.pid == 9999);
+
+    std::cout << "  -> NaN confidence & unrelated-PID PSO guard PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Attribution Unit Tests ===\n";
     try {
@@ -1084,6 +1113,7 @@ int main() {
         test_classify_severity_non_finite_guards();
         test_dwm_mixed_refresh_severity_classification();
         test_classify_severity_judder_clamping();
+        test_attribution_nan_confidence_and_pso_pid_guard();
         std::cout << ">>> All Attribution tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

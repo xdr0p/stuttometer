@@ -39,6 +39,25 @@ enum class DpcUnpackResult : uint8_t {
     return DpcUnpackResult::Ok;
 }
 
+// Normalizes sentinel PID 0xFFFFFFFF to 0 and resolves missing PIDs via tid_to_pid_.
+[[nodiscard]] inline uint32_t normalize_and_resolve_pid(
+    uint32_t raw_pid,
+    uint32_t tid,
+    internal::SetAssociativeCache<TidPidEntry, 32768, 8>& tid_to_pid
+) noexcept {
+    const uint32_t pid = (raw_pid == 0xFFFFFFFFU) ? 0U : raw_pid;
+    if (pid != 0U) {
+        return pid;
+    }
+    if (tid != 0U && tid != 0xFFFFFFFFU) {
+        TidPidEntry entry{};
+        if (tid_to_pid.lookup(tid, entry) && entry.pid != 0U && entry.pid != 0xFFFFFFFFU) {
+            return entry.pid;
+        }
+    }
+    return 0U;
+}
+
 // Timebase helpers (FILETIME_TICKS_PER_SEC, MIN_VALID_FILETIME, filetime_to_qpc) live in internal/timebase.hpp.
 } // namespace
 
@@ -55,6 +74,7 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
 
     const bool is_isr =
         ctx.opcode == KERNEL_OPCODE_ISR_CLASSIC || ctx.event_id == KERNEL_OPCODE_ISR_CLASSIC ||
+        ctx.opcode == KERNEL_OPCODE_ISR_MSI     || ctx.event_id == KERNEL_OPCODE_ISR_MSI ||
         (d.Task == 2 && ctx.opcode == 2);
 
     if (is_dpc || is_isr) {
@@ -224,6 +244,12 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
 
 void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::DISK);
+    if (rec.pid == 0xFFFFFFFFU) {
+        rec.pid = 0;
+    }
+    if (rec.tid == 0xFFFFFFFFU) {
+        rec.tid = 0;
+    }
 
     if (ctx.opcode == KERNEL_OPCODE_DISK_READ_INIT || ctx.opcode == KERNEL_OPCODE_DISK_WRITE_INIT) {
         if (p_event->UserDataLength >= 12 && p_event->UserData) {
@@ -231,8 +257,14 @@ void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventReco
             uint32_t issuing_tid = ctx.tid;
             std::memcpy(&irp, p_event->UserData, sizeof(uint64_t));
             std::memcpy(&issuing_tid, static_cast<const uint8_t*>(p_event->UserData) + 8, sizeof(uint32_t));
-            if (issuing_tid == 0) issuing_tid = ctx.tid;
-            in_flight_disk_.insert(irp, { ctx.timestamp, ctx.pid, issuing_tid, (ctx.opcode == KERNEL_OPCODE_DISK_WRITE_INIT) });
+            if (issuing_tid == 0 || issuing_tid == 0xFFFFFFFFU) issuing_tid = ctx.tid;
+            if (issuing_tid == 0xFFFFFFFFU) issuing_tid = 0;
+            const uint32_t resolved_pid = normalize_and_resolve_pid(ctx.pid, issuing_tid, tid_to_pid_);
+            rec.pid = resolved_pid;
+            if (issuing_tid != 0) {
+                rec.tid = issuing_tid;
+            }
+            in_flight_disk_.insert(irp, { ctx.timestamp, resolved_pid, issuing_tid, (ctx.opcode == KERNEL_OPCODE_DISK_WRITE_INIT) });
             rec.payload.file_key = irp;
             rec.auxiliary_data = 0;
             if (ctx.opcode == KERNEL_OPCODE_DISK_WRITE_INIT) {
@@ -259,18 +291,49 @@ void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventReco
             rec.auxiliary_data = size_bytes;
 
             DiskInFlight disk_data{};
-            if (in_flight_disk_.find_and_erase(irp, disk_data)) {
-                if (disk_data.pid != 0) {
-                    rec.pid = disk_data.pid;
-                    rec.tid = disk_data.tid;
-                    rec.duration_us = clamped_qpc_delta_us(
-                        ctx.timestamp, disk_data.start_qpc, qpc_freq_, DISK_SINGLE_EVENT_CAP_US);
-                } else {
-                    rec.duration_us = 0;
-                }
+            const bool paired = in_flight_disk_.find_and_erase(irp, disk_data);
+            uint32_t paired_tid = 0;
+            if (paired) {
                 if (disk_data.is_write) {
                     rec.flags |= EventFlags::DISK_IS_WRITE;
                 }
+                const uint32_t paired_pid = (disk_data.pid == 0xFFFFFFFFU) ? 0U : disk_data.pid;
+                paired_tid = (disk_data.tid == 0xFFFFFFFFU) ? 0U : disk_data.tid;
+                if (paired_pid != 0) {
+                    rec.pid = paired_pid;
+                    if (paired_tid != 0) {
+                        rec.tid = paired_tid;
+                    }
+                } else if (rec.tid == 0 && paired_tid != 0) {
+                    rec.tid = paired_tid;
+                }
+            }
+
+            if (rec.pid == 0 || rec.pid == 0xFFFFFFFFU) {
+                const bool is_64bit = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) == 0;
+                uint32_t issuing_tid = (ctx.tid == 0xFFFFFFFFU) ? 0U : ctx.tid;
+                if (is_64bit && p_event->UserDataLength >= 52) {
+                    uint32_t payload_tid = 0;
+                    std::memcpy(&payload_tid, raw + 48, sizeof(uint32_t));
+                    if (payload_tid != 0 && payload_tid != 0xFFFFFFFFU) {
+                        issuing_tid = payload_tid;
+                    }
+                }
+                if (issuing_tid == 0 && paired && paired_tid != 0) {
+                    issuing_tid = paired_tid;
+                }
+                rec.pid = normalize_and_resolve_pid(ctx.pid, issuing_tid, tid_to_pid_);
+                if (issuing_tid != 0 && rec.tid == 0) {
+                    rec.tid = issuing_tid;
+                }
+            }
+
+            if (rec.pid == 0xFFFFFFFFU) {
+                rec.pid = 0;
+            }
+            if (paired && rec.pid != 0 && disk_data.start_qpc > 0) {
+                rec.duration_us = clamped_qpc_delta_us(
+                    ctx.timestamp, disk_data.start_qpc, qpc_freq_, DISK_SINGLE_EVENT_CAP_US);
             } else {
                 rec.duration_us = 0;
             }
@@ -287,17 +350,30 @@ void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRec
     // Hard Page Fault (Opcode 32 / HardFault)
     if (ctx.opcode == KERNEL_OPCODE_HARDFAULT) {
         rec.category = static_cast<uint16_t>(EventCategory::PAGE_FAULT);
+        if (rec.pid == 0xFFFFFFFFU) {
+            rec.pid = 0;
+        }
+        if (rec.tid == 0xFFFFFFFFU) {
+            rec.tid = 0;
+        }
         bool data_ok = false;
         if (p_event->UserDataLength >= 40 && p_event->UserData) {
             const auto* raw = static_cast<const uint8_t*>(p_event->UserData);
             int64_t initial_time = 0;
             uint64_t file_object = 0;
+            uint32_t fault_tid = 0;
             uint32_t byte_count = 0;
             std::memcpy(&initial_time, raw + 0, sizeof(int64_t));
             std::memcpy(&file_object, raw + 24, sizeof(uint64_t));
+            std::memcpy(&fault_tid, raw + 32, sizeof(uint32_t));
             std::memcpy(&byte_count, raw + 36, sizeof(uint32_t));
             rec.payload.file_key = file_object;
             rec.auxiliary_data = byte_count;
+            if (fault_tid != 0 && fault_tid != 0xFFFFFFFFU) {
+                rec.tid = fault_tid;
+            }
+            const uint32_t effective_tid = (fault_tid != 0 && fault_tid != 0xFFFFFFFFU) ? fault_tid : rec.tid;
+            rec.pid = normalize_and_resolve_pid(ctx.pid, effective_tid, tid_to_pid_);
 
             if (initial_time <= 0) {
                 rec.duration_us = 0;

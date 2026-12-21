@@ -75,6 +75,7 @@ private:
     void emit_meta_line();
     bool write_checked(const char* data, size_t len) noexcept;
     void record_io_error(const char* op) noexcept;
+    void record_io_error(const char* op, const std::error_code& ec) noexcept;
 
     size_t ring_capacity_{DEFAULT_RING_CAPACITY};
     size_t ring_mask_{DEFAULT_RING_CAPACITY - 1};
@@ -104,6 +105,7 @@ private:
     std::atomic<uint64_t> io_errors_{0};
     std::atomic<bool> io_error_logged_{false};
 
+    std::mutex stop_mutex_;
     std::thread worker_thread_;
 
     std::mutex meta_mutex_;

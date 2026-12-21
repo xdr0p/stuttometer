@@ -57,7 +57,7 @@ bool ProcessWatcher::prepare_target(std::string_view target_process) {
     return true;
 }
 
-void ProcessWatcher::start(std::string target_process, WatcherCallbacks callbacks, bool exact_match_only) {
+void ProcessWatcher::start(std::string target_process, WatcherCallbacks callbacks, bool exact_match_only, uint32_t initial_attached_pid) {
     std::lock_guard<std::mutex> lock(watcher_mutex_);
     stop_locked();
     if (!prepare_target(target_process)) {
@@ -66,7 +66,7 @@ void ProcessWatcher::start(std::string target_process, WatcherCallbacks callback
 
     target_process_ = std::move(target_process);
     exact_match_only_ = exact_match_only;
-    attached_pid_.store(0, std::memory_order_release);
+    attached_pid_.store(initial_attached_pid, std::memory_order_release);
     stop_flag_.store(false, std::memory_order_release);
     is_running_.store(true, std::memory_order_release);
     worker_thread_ = std::thread(&ProcessWatcher::worker_loop, this, callbacks);
@@ -94,7 +94,7 @@ void ProcessWatcher::stop_locked() {
     is_running_.store(false, std::memory_order_release);
 }
 
-std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot() const noexcept {
+std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot(uint32_t preferred_pid) const noexcept {
     if (target_wide_.empty()) {
         return 0;
     }
@@ -121,7 +121,7 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot() const noe
         return std::nullopt;
     }
 
-    uint32_t exact_pid = 0;
+    uint32_t first_exact_pid = 0;
 
     // Pass 2: Prefix match (only when !target_has_exe_)
     uint32_t best_prefix_pid = 0;
@@ -141,8 +141,16 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot() const noe
         // Pass 1: Exact Match
         if (_wcsicmp(pe.szExeFile, target_wide_.c_str()) == 0 ||
             (!target_has_exe_ && _wcsicmp(pe.szExeFile, target_wide_exe_.c_str()) == 0)) {
-            exact_pid = pe.th32ProcessID;
-            break;
+            if (preferred_pid != 0 && pe.th32ProcessID == preferred_pid) {
+                return preferred_pid;
+            }
+            if (first_exact_pid == 0) {
+                first_exact_pid = pe.th32ProcessID;
+            }
+            if (preferred_pid == 0) {
+                break;
+            }
+            continue;
         }
 
         if (exact_match_only_) {
@@ -182,7 +190,7 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot() const noe
         }
     } while (Process32NextW(raw_snapshot, &pe));
 
-    if (exact_pid != 0) return exact_pid;
+    if (first_exact_pid != 0) return first_exact_pid;
     if (exact_match_only_) return 0;
     if (best_prefix_pid != 0) return best_prefix_pid;
     if (best_substr_pid != 0) return best_substr_pid;
@@ -204,8 +212,6 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
     // Edge case note: If a target launches and terminates within a single 250ms watcher interval,
     // ETW handles both transitions in the engine, but the GUI never sees the transient process.
     while (!stop_flag_.load(std::memory_order_relaxed)) {
-        poll_count_for_test_.fetch_add(1, std::memory_order_relaxed);
-
         // Reconcile local attached_pid_ against TriggerEngine's live active PID on every poll,
         // routing ETW-won transitions through the idempotent transition callbacks.
         if (callbacks.get_active_pid) {
@@ -233,11 +239,11 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
             }
         }
 
-        const std::optional<uint32_t> opt_pid = try_find_target_pid_snapshot();
+        const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
+        const std::optional<uint32_t> opt_pid = try_find_target_pid_snapshot(current_attached);
 
         if (opt_pid.has_value()) {
             const uint32_t found_pid = opt_pid.value();
-            const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
 
             if (found_pid != 0) {
                 // Case 2c: Process restarted with a different PID; detach old PID first
@@ -277,6 +283,8 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                 // Case 3b: Steady state waiting (found_pid == 0 and attached_pid_ == 0) -> no-op
             }
         }
+
+        poll_count_for_test_.fetch_add(1, std::memory_order_release);
 
         // Poll 250ms (5 * 50ms) while waiting for target to launch; poll ~2s once attached
         const bool is_waiting = callbacks.is_waiting ? callbacks.is_waiting(callbacks.user_data) : false;

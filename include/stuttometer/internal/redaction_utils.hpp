@@ -26,12 +26,19 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                               text[i + 1] == ':' &&
                               (text[i + 2] == '\\' || text[i + 2] == '/'));
 
-        // Check for UNC path, e.g. "\\server\share"
+        // Check for UNC path, e.g. "\\server\share" or "//server/share"
         bool is_unc_path = false;
         size_t unc_slash_pos = 0;
-        if (i + 3 < text.size() &&
-            text[i] == '\\' && text[i + 1] == '\\' &&
-            (i == 0 || (!std::isalnum(static_cast<unsigned char>(text[i - 1])) && text[i - 1] != '\\'))) {
+        const bool backslash_unc =
+            (i + 3 < text.size() &&
+             text[i] == '\\' && text[i + 1] == '\\' &&
+             (i == 0 || (!std::isalnum(static_cast<unsigned char>(text[i - 1])) && text[i - 1] != '\\')));
+        const bool fwdslash_unc =
+            (i + 3 < text.size() &&
+             text[i] == '/' && text[i + 1] == '/' &&
+             (i == 0 || (!std::isalnum(static_cast<unsigned char>(text[i - 1])) &&
+                         text[i - 1] != ':' && text[i - 1] != '/')));
+        if (backslash_unc || fwdslash_unc) {
             size_t s = i + 2;
             while (s < text.size() && text[s] != '\\' && text[s] != '/' &&
                    text[s] != ' ' && text[s] != '\t' && text[s] != '\r' && text[s] != '\n' &&
@@ -68,6 +75,12 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
             } else if (starts_with_ci("\\SystemRoot\\")) {
                 is_nt_path = true;
                 nt_min_end = i + 12;
+            } else if (starts_with_ci("\\DosDevices\\")) {
+                is_nt_path = true;
+                nt_min_end = i + 12;
+            } else if (starts_with_ci("\\Global??\\")) {
+                is_nt_path = true;
+                nt_min_end = i + 10;
             }
         }
 
@@ -79,14 +92,26 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                 }
             }
 
-            auto is_embedded_apostrophe = [&](size_t pos, size_t start) -> bool {
-                return text[pos] == '\'' &&
-                       pos > start &&
-                       std::isalnum(static_cast<unsigned char>(text[pos - 1])) &&
-                       pos + 1 < text.size() &&
-                       (std::isalnum(static_cast<unsigned char>(text[pos + 1])) ||
-                        text[pos + 1] == '\\' ||
-                        text[pos + 1] == '/');
+            auto is_embedded_apostrophe = [&](size_t pos, size_t start, bool allow_plural_possessive) -> bool {
+                if (text[pos] != '\'' ||
+                    pos <= start ||
+                    !std::isalnum(static_cast<unsigned char>(text[pos - 1])) ||
+                    pos + 1 >= text.size()) {
+                    return false;
+                }
+                const char next = text[pos + 1];
+                if (std::isalnum(static_cast<unsigned char>(next)) ||
+                    next == '\\' ||
+                    next == '/') {
+                    return true;
+                }
+                if (allow_plural_possessive && next == ' ' && pos + 2 < text.size()) {
+                    const char after_space = text[pos + 2];
+                    return std::isalnum(static_cast<unsigned char>(after_space)) ||
+                           after_space == '\\' ||
+                           after_space == '/';
+                }
+                return false;
             };
 
             size_t close_quote_pos = std::string_view::npos;
@@ -97,7 +122,7 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                     if (candidate == std::string_view::npos) {
                         break;
                     }
-                    if (quote_char == '\'' && is_embedded_apostrophe(candidate, i)) {
+                    if (quote_char == '\'' && is_embedded_apostrophe(candidate, i, false)) {
                         search_pos = candidate + 1;
                         continue;
                     }
@@ -125,27 +150,44 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                 }
             }
 
-            // Unquoted Path: scan until hard delimiter with balanced paren tracking
+            // Unquoted Path: scan until hard delimiter with balanced paren/bracket/brace tracking
             const size_t min_end = is_drive_path ? (i + 3) : (is_unc_path ? (unc_slash_pos + 1) : nt_min_end);
             size_t end = min_end;
             int paren_depth = 0;
+            int bracket_depth = 0;
+            int brace_depth = 0;
             while (end < text.size()) {
                 char c = text[end];
                 if (c == '\'') {
-                    if (!is_embedded_apostrophe(end, i)) {
+                    if (!is_embedded_apostrophe(end, i, true)) {
                         break;
                     }
                 } else if (c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '`' ||
-                    c == ',' || c == ';' || c == ']' || c == '}' || c == '>' || c == '<') {
+                    c == ',' || c == ';' || c == '>' || c == '<') {
                     break;
-                }
-                if (c == '(') {
+                } else if (c == '(') {
                     ++paren_depth;
                 } else if (c == ')') {
                     if (paren_depth > 0) {
                         --paren_depth;
                     } else {
                         // Unbalanced closing paren opened before path
+                        break;
+                    }
+                } else if (c == '[') {
+                    ++bracket_depth;
+                } else if (c == ']') {
+                    if (bracket_depth > 0) {
+                        --bracket_depth;
+                    } else {
+                        break;
+                    }
+                } else if (c == '{') {
+                    ++brace_depth;
+                } else if (c == '}') {
+                    if (brace_depth > 0) {
+                        --brace_depth;
+                    } else {
                         break;
                     }
                 }

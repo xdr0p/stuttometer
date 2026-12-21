@@ -640,6 +640,17 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
     if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
         return;
     }
+
+    const uint64_t cur_state = target_state_.load(std::memory_order_acquire);
+    const uint32_t target_pid = benchmark_detail::unpack_pid(cur_state);
+    const uint32_t current_epoch = benchmark_detail::unpack_epoch(cur_state);
+
+    // Note N-1: Accept-all when target_pid == 0 (waiting for target mode or pure monitor-all)
+    // Check PID before PAUSE_CEILING_MS so unrelated processes never inflate dropped_pause_frames_ (L-7).
+    if (target_pid != 0 && pid != target_pid) {
+        return;
+    }
+
     // D-1: Checking duration_ms directly is necessary and sufficient: the ETW subsystem
     // already suppresses baseline-reset frames (is_baseline_reset == true), and checking
     // duration directly avoids cross-producer MPSC data races that would arise from
@@ -649,19 +660,21 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
         return;
     }
 
-    const uint64_t cur_state = target_state_.load(std::memory_order_acquire);
-    const uint32_t target_pid = benchmark_detail::unpack_pid(cur_state);
-    const uint32_t current_epoch = benchmark_detail::unpack_epoch(cur_state);
-
-    // Note N-1: Accept-all when target_pid == 0 (waiting for target mode or pure monitor-all)
-    if (target_pid != 0 && pid != target_pid) {
-        return;
-    }
-
-    // Latch session start tick on the first accepted frame of this epoch
-    if (session_start_tick_ms_.load(std::memory_order_relaxed) == 0) {
-        uint64_t expected_tick = 0;
-        session_start_tick_ms_.compare_exchange_strong(expected_tick, GetTickCount64(), std::memory_order_release);
+    // Latch epoch-tagged session start tick on the first accepted frame of this epoch (M-10)
+    const uint64_t ep22 = static_cast<uint64_t>(current_epoch & 0x3FFFFFU);
+    uint64_t cur_tick_state = start_tick_state_.load(std::memory_order_relaxed);
+    while (true) {
+        const uint64_t unpacked_ep = cur_tick_state >> 42;
+        const uint64_t unpacked_tick = cur_tick_state & 0x3FFFFFFFFFFULL;
+        if (unpacked_ep > ep22 || (unpacked_ep == ep22 && unpacked_tick != 0)) {
+            break;
+        }
+        const uint64_t now_tick = GetTickCount64() & 0x3FFFFFFFFFFULL;
+        const uint64_t desired = (ep22 << 42) | (now_tick == 0 ? 1ULL : now_tick);
+        if (start_tick_state_.compare_exchange_weak(
+                cur_tick_state, desired, std::memory_order_release, std::memory_order_relaxed)) {
+            break;
+        }
     }
 
     const uint64_t ticket = head_.fetch_add(1, std::memory_order_relaxed);
@@ -676,6 +689,46 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
     slot.timestamp_qpc = timestamp_qpc;
     slot.epoch = current_epoch;
     slot.sequence.fetch_add(1, std::memory_order_release);
+
+    // Update epoch-tagged total frames counter AFTER publishing the slot so an acquire load
+    // of total_frames_state_ in get_summary() before reading head_ guarantees every counted
+    // slot is already published when the ring has not wrapped.
+    const uint64_t ep24 = static_cast<uint64_t>(current_epoch & 0xFFFFFFU);
+    uint64_t cur_frames_state = total_frames_state_.load(std::memory_order_relaxed);
+    while (true) {
+        const uint64_t unpacked_ep = cur_frames_state >> 40;
+        const uint64_t unpacked_cnt = cur_frames_state & 0xFFFFFFFFFFULL;
+        if (unpacked_ep > ep24) {
+            break;
+        }
+        const uint64_t next_cnt = (unpacked_ep < ep24)
+            ? 1ULL
+            : ((unpacked_cnt + 1ULL) & 0xFFFFFFFFFFULL);
+        const uint64_t desired = (ep24 << 40) | next_cnt;
+        if (total_frames_state_.compare_exchange_weak(
+                cur_frames_state, desired, std::memory_order_release, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+
+    // Update epoch-tagged max frametime (microseconds) beyond ring capacity (M-8 / M-10)
+    const uint32_t dur_us = saturating_double_to_u32(duration_ms * 1000.0);
+    uint64_t cur_max_state = max_frametime_state_.load(std::memory_order_relaxed);
+    while (true) {
+        const uint32_t unpacked_ep = static_cast<uint32_t>(cur_max_state >> 32);
+        const uint32_t unpacked_max = static_cast<uint32_t>(cur_max_state & 0xFFFFFFFFULL);
+        if (unpacked_ep > current_epoch) {
+            break;
+        }
+        if (unpacked_ep == current_epoch && dur_us <= unpacked_max) {
+            break;
+        }
+        const uint64_t desired = (static_cast<uint64_t>(current_epoch) << 32) | static_cast<uint64_t>(dur_us);
+        if (max_frametime_state_.compare_exchange_weak(
+                cur_max_state, desired, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
 }
 
 void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
@@ -807,19 +860,24 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     summary.redacted = redact;
 
     const PacingProfile snap_profile = pacing_profile_.load(std::memory_order_relaxed);
+    const FrameTriggerMode snap_mode = trigger_mode_.load(std::memory_order_relaxed);
     const double snap_present_threshold = present_threshold_ms_.load(std::memory_order_relaxed);
     const double snap_spike_mult = spike_multiplier_.load(std::memory_order_relaxed);
     const double snap_min_delta = min_spike_delta_ms_.load(std::memory_order_relaxed);
-    const bool snap_has_telemetry = has_live_telemetry_.load(std::memory_order_acquire);
+    const bool raw_has_telemetry = has_live_telemetry_.load(std::memory_order_acquire);
+    const uint32_t snap_telemetry_epoch = live_telemetry_epoch_.load(std::memory_order_acquire);
     double snap_live_baseline = 0.0;
     double snap_live_mult = 2.0;
     double snap_live_delta = 4.0;
-    if (snap_has_telemetry) {
+    if (raw_has_telemetry) {
         snap_live_baseline = live_baseline_ms_.load(std::memory_order_relaxed);
         snap_live_mult = live_effective_mult_.load(std::memory_order_relaxed);
         snap_live_delta = live_effective_delta_.load(std::memory_order_relaxed);
     }
 
+    // Snapshot total_frames_state_ with acquire BEFORE reading head_ so every frame counted
+    // in frames_packed has already published its ring slot (paired with release in ingest_frame).
+    const uint64_t frames_packed = total_frames_state_.load(std::memory_order_acquire);
     uint64_t start_head = epoch_start_head_.load(std::memory_order_acquire);
     uint64_t current_head = head_.load(std::memory_order_acquire);
 
@@ -867,12 +925,43 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         }
     }
 
-    summary.total_frames = valid_count;
+    const bool snap_has_telemetry = raw_has_telemetry && (snap_telemetry_epoch == snap_epoch);
+
+    const uint64_t ep24_snap = static_cast<uint64_t>(snap_epoch & 0xFFFFFFU);
+    const uint64_t epoch_total_frames = ((frames_packed >> 40) == ep24_snap)
+        ? (frames_packed & 0xFFFFFFFFFFULL)
+        : 0ULL;
+
+    const uint64_t max_packed = max_frametime_state_.load(std::memory_order_relaxed);
+    const double epoch_max_ms = (static_cast<uint32_t>(max_packed >> 32) == snap_epoch)
+        ? (static_cast<double>(static_cast<uint32_t>(max_packed & 0xFFFFFFFFULL)) / 1000.0)
+        : 0.0;
+
+    summary.total_frames = std::max<uint64_t>(valid_count, epoch_total_frames);
     summary.is_monitor_all = (snap_pid == 0);
     summary.target_pid = redact ? 0 : snap_pid;
     summary.pacing_profile = snap_profile;
     summary.static_floor_ms = calculate_effective_static_threshold(snap_present_threshold);
     summary.dropped_pause_frames = dropped_pause_frames_.load(std::memory_order_relaxed);
+
+    auto apply_binding_floor = [&](BenchmarkSummary& s) noexcept {
+        if (snap_mode == FrameTriggerMode::STATIC_ONLY) {
+            s.estimated_binding_floor_ms = s.static_floor_ms;
+            s.binding_floor_source = BindingFloorSource::STATIC;
+        } else if (snap_mode == FrameTriggerMode::DYNAMIC_ONLY) {
+            s.estimated_binding_floor_ms = s.estimated_dynamic_floor_ms;
+            s.binding_floor_source = BindingFloorSource::DYNAMIC;
+        } else {
+            const bool lifted = s.static_floor_ms < (calculate_effective_static_threshold(s.rolling_baseline_ms) - pacing_tuning::HYBRID_STATIC_LIFT_EPSILON_MS);
+            if (lifted || s.estimated_dynamic_floor_ms <= s.static_floor_ms) {
+                s.estimated_binding_floor_ms = s.estimated_dynamic_floor_ms;
+                s.binding_floor_source = BindingFloorSource::DYNAMIC;
+            } else {
+                s.estimated_binding_floor_ms = s.static_floor_ms;
+                s.binding_floor_source = BindingFloorSource::STATIC;
+            }
+        }
+    };
 
     // Presentation Cadence State Machine (strictly prior to std::sort)
     if (snap_has_telemetry) {
@@ -883,13 +972,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
             snap_live_baseline * snap_live_mult,
             snap_live_baseline + snap_live_delta
         );
-        if (summary.estimated_dynamic_floor_ms <= summary.static_floor_ms) {
-            summary.estimated_binding_floor_ms = summary.estimated_dynamic_floor_ms;
-            summary.binding_floor_source = BindingFloorSource::DYNAMIC;
-        } else {
-            summary.estimated_binding_floor_ms = summary.static_floor_ms;
-            summary.binding_floor_source = BindingFloorSource::STATIC;
-        }
+        apply_binding_floor(summary);
     } else if (valid_count >= bench_tuning::FALLBACK_MIN_SAMPLES) {
         // State 2: Standalone Fallback (valid_count >= bench_tuning::FALLBACK_MIN_SAMPLES)
         const size_t N = std::min<size_t>(valid_count, bench_tuning::FALLBACK_WINDOW_SIZE);
@@ -945,13 +1028,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
             summary.rolling_baseline_ms * eff_mult,
             summary.rolling_baseline_ms + eff_delta
         );
-        if (summary.estimated_dynamic_floor_ms <= summary.static_floor_ms) {
-            summary.estimated_binding_floor_ms = summary.estimated_dynamic_floor_ms;
-            summary.binding_floor_source = BindingFloorSource::DYNAMIC;
-        } else {
-            summary.estimated_binding_floor_ms = summary.static_floor_ms;
-            summary.binding_floor_source = BindingFloorSource::STATIC;
-        }
+        apply_binding_floor(summary);
     } else {
         // State 3: Warmup / Empty Session / Monitor-All
         summary.rolling_baseline_ms = 0.0;
@@ -961,19 +1038,23 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         summary.binding_floor_source = BindingFloorSource::NONE;
     }
 
-    const uint64_t start_tick = session_start_tick_ms_.load(std::memory_order_acquire);
+    const uint64_t tick_packed = start_tick_state_.load(std::memory_order_acquire);
+    const uint64_t ep22_snap = static_cast<uint64_t>(snap_epoch & 0x3FFFFFU);
+    const uint64_t start_tick = ((tick_packed >> 42) == ep22_snap)
+        ? (tick_packed & 0x3FFFFFFFFFFULL)
+        : 0ULL;
     if (start_tick == 0 || valid_count == 0) {
         summary.duration_ms = 0.0;
     } else {
         const uint64_t end_tick = session_end_tick_ms_.load(std::memory_order_acquire);
-        const uint64_t ref_tick = (end_tick != 0) ? end_tick : GetTickCount64();
+        const uint64_t ref_tick = (end_tick != 0) ? end_tick : (GetTickCount64() & 0x3FFFFFFFFFFULL);
         summary.duration_ms = (ref_tick >= start_tick) ? static_cast<double>(ref_tick - start_tick) : 0.0;
     }
 
     if (valid_count > 0) {
         std::sort(scratch_buffer_.get(), scratch_buffer_.get() + valid_count, std::greater<double>());
 
-        summary.frametimes.max_frametime_ms = scratch_buffer_[0];
+        summary.frametimes.max_frametime_ms = std::max(scratch_buffer_[0], epoch_max_ms);
         if (sum_dur_ms > 0.0) {
             summary.frametimes.avg_fps = (static_cast<double>(valid_count) * 1000.0) / sum_dur_ms;
         }
@@ -1149,9 +1230,11 @@ void SessionBenchmark::set_pacing_context(
     PacingProfile profile,
     double present_threshold_ms,
     double spike_multiplier,
-    double min_spike_delta_ms
+    double min_spike_delta_ms,
+    FrameTriggerMode mode
 ) noexcept {
     pacing_profile_.store(profile, std::memory_order_relaxed);
+    trigger_mode_.store(mode, std::memory_order_relaxed);
     present_threshold_ms_.store(present_threshold_ms, std::memory_order_relaxed);
     spike_multiplier_.store(spike_multiplier, std::memory_order_relaxed);
     min_spike_delta_ms_.store(min_spike_delta_ms, std::memory_order_relaxed);
@@ -1162,19 +1245,25 @@ void SessionBenchmark::update_pacing_telemetry(
     double effective_mult,
     double effective_delta
 ) noexcept {
+    const uint32_t cur_epoch = benchmark_detail::unpack_epoch(target_state_.load(std::memory_order_acquire));
     live_baseline_ms_.store(baseline_ms, std::memory_order_relaxed);
     live_effective_mult_.store(effective_mult, std::memory_order_relaxed);
     live_effective_delta_.store(effective_delta, std::memory_order_relaxed);
+    live_telemetry_epoch_.store(cur_epoch, std::memory_order_release);
     has_live_telemetry_.store(true, std::memory_order_release);
 }
 
 void SessionBenchmark::freeze_duration() noexcept {
-    if (session_start_tick_ms_.load(std::memory_order_acquire) == 0) {
+    const uint32_t current_epoch = benchmark_detail::unpack_epoch(target_state_.load(std::memory_order_acquire));
+    const uint64_t tick_packed = start_tick_state_.load(std::memory_order_acquire);
+    const uint64_t unpacked_ep = tick_packed >> 42;
+    const uint64_t unpacked_tick = tick_packed & 0x3FFFFFFFFFFULL;
+    if (unpacked_ep != static_cast<uint64_t>(current_epoch & 0x3FFFFFU) || unpacked_tick == 0) {
         return;
     }
     uint64_t expected_end = 0;
     session_end_tick_ms_.compare_exchange_strong(
-        expected_end, GetTickCount64(), std::memory_order_release);
+        expected_end, GetTickCount64() & 0x3FFFFFFFFFFULL, std::memory_order_release);
 }
 
 void SessionBenchmark::retarget(uint32_t new_pid) {
@@ -1191,7 +1280,6 @@ void SessionBenchmark::retarget(uint32_t new_pid) {
     dropped_pause_frames_.store(0, std::memory_order_relaxed);
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
-    session_start_tick_ms_.store(0, std::memory_order_release);
     session_end_tick_ms_.store(0, std::memory_order_release);
 }
 
@@ -1214,7 +1302,6 @@ void SessionBenchmark::reset() {
     // are serialized under summary_mutex_, eliminating any concurrent reset races.
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
-    session_start_tick_ms_.store(0, std::memory_order_release);
     session_end_tick_ms_.store(0, std::memory_order_release);
 }
 

@@ -145,10 +145,23 @@ public:
         while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
             cpu_pause();
         }
+        const uint64_t prev = target_state_.load(std::memory_order_acquire);
+        const uint32_t prev_pid = static_cast<uint32_t>(prev >> 32);
+        const bool prev_waiting = (prev & 1ULL) != 0;
+
         const uint64_t val = (static_cast<uint64_t>(pid) << 32) | (waiting_for_process ? 1ULL : 0ULL);
         target_state_.store(val, std::memory_order_release);
+        has_target_name_.store(waiting_for_process || pid != 0, std::memory_order_release);
+
+        if (!prev_waiting && prev_pid != 0 && (waiting_for_process || prev_pid != pid)) {
+            record_recent_detached_locked(prev_pid);
+        }
         if (!waiting_for_process) {
-            last_detached_pid_.store(0, std::memory_order_release);
+            if (pid == 0) {
+                clear_recent_detached_locked();
+            } else {
+                remove_recent_detached_locked(pid);
+            }
         }
         on_target_changed(pid);
         target_transition_lock_.clear(std::memory_order_release);
@@ -369,6 +382,11 @@ private:
     ) noexcept;
 
     void on_target_changed(uint32_t new_pid) noexcept;
+    void reset_to_completed_locked(uint64_t current_qpc, bool skip_cooldown) noexcept;
+    void record_recent_detached_locked(uint32_t pid) noexcept;
+    void remove_recent_detached_locked(uint32_t pid) noexcept;
+    bool is_recent_detached_locked(uint32_t pid) const noexcept;
+    void clear_recent_detached_locked() noexcept;
 
     const TriggerConfig config_;
     const uint64_t qpc_freq_;
@@ -386,10 +404,13 @@ private:
     std::atomic<uint64_t> last_dxgi_timestamp_qpc_{0};
     std::atomic<uint64_t> target_attach_qpc_{0};
     std::atomic<uint32_t> last_target_pid_{0};
-    // Idempotent detach token: stores the PID that transitioned to waiting; only meaningful while target_state_ is in waiting state.
-    std::atomic<uint32_t> last_detached_pid_{0};
+    std::atomic<bool> has_target_name_{false};
+    // Idempotent detach history ring guarded by target_transition_lock_.
+    // Allows ProcessWatcher reconciliation to succeed for recently detached PIDs even across Stop(A)->Start(B).
+    uint32_t recent_detached_pids_[8]{};
+    uint8_t recent_detached_idx_{0};
 
-    // Bounded leaf spinlock serializing target_state_, last_detached_pid_, and on_target_changed()
+    // Bounded leaf spinlock serializing target_state_, recent_detached_pids_, and on_target_changed()
     // across try_attach_pid(), try_detach_pid(), and update_target_pid().
     // Load-bearing invariant: NEVER hold across user/GUI callbacks, SessionBenchmark mutexes,
     // or blocking Win32 calls. Hot-path readers (should_trigger_on_process, resolve_non_game_target_pid)
@@ -437,6 +458,7 @@ private:
     std::atomic<uint64_t> frozen_timestamp_qpc_{0};
     std::atomic<uint64_t> cooldown_target_qpc_{0};
     std::atomic<uint64_t> active_trigger_event_qpc_{0};
+    std::atomic<uint32_t> active_trigger_pid_{0};
     std::atomic<bool> report_consumed_{false};
 
     // Stream-level lock-free rolling statistics table

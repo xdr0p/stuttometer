@@ -535,7 +535,9 @@ static void test_raw_window_redact_addresses_all_categories() {
         make_rec(stuttometer::EventCategory::MEM_VIRTUAL_ALLOC, 0x00007FF600007777ULL, 1048576ULL),
         make_rec(stuttometer::EventCategory::DISK,              0xFFFF918E00008888ULL, 65536ULL),
         make_rec(stuttometer::EventCategory::PAGE_FAULT,        0x00007FF600009999ULL, 4096ULL),
-        make_rec(stuttometer::EventCategory::DXGI,              0x0000000100000200ULL, 0x0000000012345678ULL)
+        make_rec(stuttometer::EventCategory::DXGI,              0x0000000100000200ULL, 0x0000000012345678ULL),
+        make_rec(stuttometer::EventCategory::DXGKRNL_MMIOFLIP,  0x0000000100000300ULL, 0xFFFFF8020000AAAAULL),
+        make_rec(stuttometer::EventCategory::D3D12_PSO_CREATE,  0x0000000100000400ULL, 0x00007FF70000BBBBULL)
     };
     std::vector<std::vector<stuttometer::EtwEventRecord>> raw_windows{recs};
 
@@ -546,7 +548,7 @@ static void test_raw_window_redact_addresses_all_categories() {
     ));
     const auto j_ra = nlohmann::json::parse(out_ra);
     const auto& rw_ra = j_ra["reports"][0]["raw_window"];
-    STUTTO_ASSERT(rw_ra.size() == 7);
+    STUTTO_ASSERT(rw_ra.size() == 9);
 
     // DPC, ISR, PROFILE: both p and aux zeroed
     for (size_t i = 0; i < 3; ++i) {
@@ -558,24 +560,26 @@ static void test_raw_window_redact_addresses_all_categories() {
         STUTTO_ASSERT(rw_ra[i]["p"].get<uint64_t>() == 0ULL);
         STUTTO_ASSERT(rw_ra[i]["aux"].get<uint64_t>() == recs[i].auxiliary_data);
     }
-    // DXGI control: both p and aux preserved
-    STUTTO_ASSERT(rw_ra[6]["p"].get<uint64_t>() == recs[6].payload.payload_u64);
-    STUTTO_ASSERT(rw_ra[6]["aux"].get<uint64_t>() == recs[6].auxiliary_data);
+    // DXGI, DXGKRNL_MMIOFLIP, D3D12_PSO_CREATE (H-10): p preserved, aux zeroed
+    for (size_t i = 6; i < 9; ++i) {
+        STUTTO_ASSERT(rw_ra[i]["p"].get<uint64_t>() == recs[i].payload.payload_u64);
+        STUTTO_ASSERT(rw_ra[i]["aux"].get<uint64_t>() == 0ULL);
+    }
 
-    // redact_addresses = false: all 7 preserve original p and aux
+    // redact_addresses = false: all 9 preserve original p and aux
     std::string out_no_ra;
     STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
         out_no_ra, reports, summary, /*redact=*/true, nullptr, nullptr, &raw_windows, /*redact_addresses=*/false
     ));
     const auto j_no = nlohmann::json::parse(out_no_ra);
     const auto& rw_no = j_no["reports"][0]["raw_window"];
-    STUTTO_ASSERT(rw_no.size() == 7);
-    for (size_t i = 0; i < 7; ++i) {
+    STUTTO_ASSERT(rw_no.size() == 9);
+    for (size_t i = 0; i < 9; ++i) {
         STUTTO_ASSERT(rw_no[i]["p"].get<uint64_t>() == recs[i].payload.payload_u64);
         STUTTO_ASSERT(rw_no[i]["aux"].get<uint64_t>() == recs[i].auxiliary_data);
     }
 
-    std::cout << "  -> raw_window --redact-addresses all 7 categories (C3-1) PASSED.\n";
+    std::cout << "  -> raw_window --redact-addresses all 9 categories (C3-1, H-10) PASSED.\n";
 }
 
 static void test_bundle_invalid_utf8_and_atomic_export() {
@@ -655,6 +659,73 @@ static void test_bundle_invalid_utf8_and_atomic_export() {
     std::cout << "  -> SessionBundle invalid UTF-8 & atomic export (C3-6) PASSED.\n";
 }
 
+static void test_phase5_filename_uniqueness_append_newline_and_annotation_redaction() {
+    std::cout << "[TEST] Verifying Phase 5 filename uniqueness (M-21), partial-line append recovery (M-21), and annotation sanitization (L-13)...\n";
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_phase5_bundle";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1. Rapid same-second filename uniqueness
+    const auto f1 = stuttometer::SessionBundleWriter::make_session_filename(tmp_dir);
+    const auto f2 = stuttometer::SessionBundleWriter::make_session_filename(tmp_dir);
+    STUTTO_ASSERT(f1 != f2);
+
+    // 2. Partial-line append recovery (existing non-empty file without trailing '\n')
+    const auto append_path = tmp_dir / "partial.jsonl";
+    {
+        std::ofstream seed(append_path, std::ios::binary | std::ios::trunc);
+        seed << R"({"type":"header","bundle_schema":"1.0"})"; // intentionally no trailing '\n'
+    }
+    {
+        stuttometer::SessionBundleWriter writer;
+        STUTTO_ASSERT(writer.open(append_path, nlohmann::json::object(), false, 20, false, false));
+        STUTTO_ASSERT(writer.write_cli_summary(1, 25.0));
+        writer.close();
+    }
+    {
+        std::ifstream ifs(append_path);
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty()) lines.push_back(line);
+        }
+        STUTTO_ASSERT(lines.size() == 2);
+        STUTTO_ASSERT(nlohmann::json::parse(lines[0])["type"] == "header");
+        STUTTO_ASSERT(nlohmann::json::parse(lines[1])["type"] == "summary");
+    }
+
+    // 3. Annotation redaction: strips 0x7F, scrubs paths, remaps PIDs when redact=true, truncates last
+    stuttometer::DiagnosticReport rep{};
+    rep.trigger.target_pid = 9876;
+    rep.target_process = "Game.exe";
+    std::vector<stuttometer::DiagnosticReport> reports{rep};
+    stuttometer::BenchmarkSummary summary{};
+    summary.target_pid = 9876;
+    summary.target_process = "Game.exe";
+
+    stuttometer::BundleAnnotation ann{};
+    ann.context = "gameplay";
+    ann.verdict = "correct";
+    ann.note = std::string("Del\x7F") + " PID 9876 path C:\\Users\\Alice\\save.dat";
+
+    std::string out_json;
+    STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+        out_json, reports, summary, /*redact=*/true, &ann, nullptr, nullptr, false
+    ));
+    const auto j = nlohmann::json::parse(out_json);
+    const std::string note = j["annotation"]["note"].get<std::string>();
+    STUTTO_ASSERT(note.find('\x7F') == std::string::npos);
+    STUTTO_ASSERT(note.find("9876") == std::string::npos);
+    STUTTO_ASSERT(note.find("PID 1") != std::string::npos);
+    STUTTO_ASSERT(note.find("C:\\Users\\Alice") == std::string::npos);
+    STUTTO_ASSERT(note.find("[PATH_REDACTED]") != std::string::npos);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> Phase 5 filename uniqueness, append newline, and annotation sanitization PASSED.\n";
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
@@ -665,6 +736,7 @@ int main() {
     test_annotation_utf8_truncation_and_redact_addresses();
     test_raw_window_redact_addresses_all_categories();
     test_bundle_invalid_utf8_and_atomic_export();
+    test_phase5_filename_uniqueness_append_newline_and_annotation_redaction();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

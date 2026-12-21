@@ -40,7 +40,6 @@ function Render-OsdToast {
         [string]$CalloutHex = "#ef4444",
         [string]$DiagSummary = "nvlddmkm.sys: DPC routine execution spike (94% Conf)",
         [string]$AttrTag = "EXTERNAL CONTENTION",
-        [string]$AccentHex = "#a85a4a",
         [string]$ConfText = "",
         [int]$Alpha = 235,
         [bool]$AddShadow = $true
@@ -166,6 +165,8 @@ function Render-OsdToast {
     $stripeBrush.Dispose()
     $bgBrush.Dispose()
     $pen.Dispose()
+    $formatLeft.Dispose()
+    $formatRight.Dispose()
     $g.Dispose()
 
     $bmp.Save($OutputPath, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -258,7 +259,7 @@ Render-OsdToast -OutputPath "$assetsPath\osd_toast.png" -Scale 2.0 `
     -ProcessName "Cyberpunk2077.exe" `
     -Callout "68.4 ms STUTTER" -CalloutHex "#ef4444" `
     -DiagSummary "nvlddmkm.sys: DPC routine execution spike" `
-    -AttrTag "EXTERNAL CONTENTION" -AccentHex "#a85a4a" `
+    -AttrTag "EXTERNAL CONTENTION" `
     -ConfText "94% CONF" -AddShadow $true
 
 # 2. Frame-Bounded Clean PNG (No outer margin/shadow)
@@ -266,7 +267,7 @@ Render-OsdToast -OutputPath "$assetsPath\osd_toast_clean.png" -Scale 2.0 `
     -ProcessName "Cyberpunk2077.exe" `
     -Callout "68.4 ms STUTTER" -CalloutHex "#ef4444" `
     -DiagSummary "nvlddmkm.sys: DPC routine execution spike" `
-    -AttrTag "EXTERNAL CONTENTION" -AccentHex "#a85a4a" `
+    -AttrTag "EXTERNAL CONTENTION" `
     -ConfText "94% CONF" -AddShadow $false
 
 # 3. Game Engine Stall Snapshot (Game Engine - Muted Ochre #a87a3c, Warning #f59e0b)
@@ -274,7 +275,7 @@ Render-OsdToast -OutputPath "$assetsPath\osd_toast_game_engine.png" -Scale 2.0 `
     -ProcessName "EldenRing.exe" `
     -Callout "34.2 ms STUTTER" -CalloutHex "#f59e0b" `
     -DiagSummary "Main thread stalled waiting on worker thread lock" `
-    -AttrTag "GAME ENGINE" -AccentHex "#a87a3c" `
+    -AttrTag "GAME ENGINE" `
     -ConfText "88% CONF" -AddShadow $true
 
 # 4. Audio Glitch Snapshot (External Contention - Rust-Brick #a85a4a, Danger #ef4444)
@@ -282,7 +283,7 @@ Render-OsdToast -OutputPath "$assetsPath\osd_toast_audio_glitch.png" -Scale 2.0 
     -ProcessName "audiodg.exe" `
     -Callout "AUDIO GLITCH (x2)" -CalloutHex "#ef4444" `
     -DiagSummary "RealtekAudio.sys: Endpoint buffer underrun detected" `
-    -AttrTag "EXTERNAL CONTENTION" -AccentHex "#a85a4a" `
+    -AttrTag "EXTERNAL CONTENTION" `
     -ConfText "96% CONF" -AddShadow $true
 
 # 5. In-Game Context View
@@ -290,17 +291,18 @@ Render-InGameContext -OutputPath "$assetsPath\osd_toast_ingame.png" -ToastImageP
 
 # 6. Render C++ Visual Card via test_card_renderer with STUTTO_DUMP_CARD_DIR
 $cardTestExe = "$PSScriptRoot\..\build\Release\test_card_renderer.exe"
-if (Test-Path $cardTestExe) {
-    Write-Host "Rendering Visual Card via CardRenderer engine..." -ForegroundColor Cyan
-    $env:STUTTO_DUMP_CARD_DIR = $assetsPath
-    & $cardTestExe | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Remove-Item Env:\STUTTO_DUMP_CARD_DIR -ErrorAction SilentlyContinue
-        throw "test_card_renderer failed during snapshot generation with exit code $LASTEXITCODE"
-    }
-    Remove-Item Env:\STUTTO_DUMP_CARD_DIR
-    # Clean up unreferenced auxiliary cards to keep repo clean
-    Remove-Item -Path "$assetsPath\dummy_card_audio_glitch.png", "$assetsPath\dummy_card_contention.png", "$assetsPath\dummy_card_dwm.png" -ErrorAction SilentlyContinue
+if (-not (Test-Path $cardTestExe)) {
+    throw "Required executable not found: $cardTestExe. Build Release targets before running render_snapshots.ps1."
 }
+Write-Host "Rendering Visual Card via CardRenderer engine..." -ForegroundColor Cyan
+$env:STUTTO_DUMP_CARD_DIR = $assetsPath
+& $cardTestExe | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item Env:\STUTTO_DUMP_CARD_DIR -ErrorAction SilentlyContinue
+    throw "test_card_renderer failed during snapshot generation with exit code $LASTEXITCODE"
+}
+Remove-Item Env:\STUTTO_DUMP_CARD_DIR
+# Clean up unreferenced auxiliary cards to keep repo clean
+Remove-Item -Path "$assetsPath\dummy_card_audio_glitch.png", "$assetsPath\dummy_card_contention.png", "$assetsPath\dummy_card_dwm.png" -ErrorAction SilentlyContinue
 
 Write-Host "Visual assets rendered successfully to $assetsPath!" -ForegroundColor Green

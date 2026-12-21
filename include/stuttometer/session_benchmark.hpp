@@ -176,7 +176,8 @@ public:
         PacingProfile profile,
         double present_threshold_ms,
         double spike_multiplier,
-        double min_spike_delta_ms
+        double min_spike_delta_ms,
+        FrameTriggerMode mode = FrameTriggerMode::HYBRID
     ) noexcept;
 
     void update_pacing_telemetry(
@@ -211,16 +212,23 @@ private:
     // Indivisible 64-bit target state: High 32 bits = target_pid, Low 32 bits = epoch
     std::atomic<uint64_t> target_state_{0};
     // Note N-2: Uses GetTickCount64() with ~10-16ms resolution, sufficient for MM:SS display
-    alignas(64) std::atomic<uint64_t> session_start_tick_ms_{0};
+    // Packed start tick state: [epoch (22 bits)][tick_ms (42 bits)]
+    alignas(64) std::atomic<uint64_t> start_tick_state_{0};
     std::atomic<uint64_t> session_end_tick_ms_{0};
+    // Packed total frames state: [epoch (24 bits)][count (40 bits)]
+    std::atomic<uint64_t> total_frames_state_{0};
+    // Packed max frametime state: [epoch (32 bits)][dur_us (32 bits)]
+    std::atomic<uint64_t> max_frametime_state_{0};
     std::atomic<uint64_t> dropped_pause_frames_{0};
 
     // Pacing context & live telemetry
     std::atomic<PacingProfile> pacing_profile_{PacingProfile::AUTO_ADAPTIVE};
+    std::atomic<FrameTriggerMode> trigger_mode_{FrameTriggerMode::HYBRID};
     std::atomic<double> present_threshold_ms_{DEFAULT_60HZ_VBLANK_MS};
     std::atomic<double> spike_multiplier_{2.0};
     std::atomic<double> min_spike_delta_ms_{4.0};
     std::atomic<bool> has_live_telemetry_{false};
+    std::atomic<uint32_t> live_telemetry_epoch_{0};
     std::atomic<double> live_baseline_ms_{0.0};
     std::atomic<double> live_effective_mult_{2.0};
     std::atomic<double> live_effective_delta_{4.0};

@@ -1008,9 +1008,82 @@ static void test_v2_non_balanced_presets_preserve_without_judder_alt() {
     std::cout << "  -> PASSED\n";
 }
 
+// 18. Phase 6: 5-arg const char* overload (M-18), uint32_t bounds (M-16), minimal v2+ preset (M-17)
+static void test_phase6_gui_config_hardening() {
+    std::cout << "[TEST] 18. Phase 6 GUI config hardening (M-16, M-17, M-18)...\n";
+
+    // M-18: 5-arg overload with string literal must not convert "Game.exe" to bool advanced_unlocked
+    {
+        GuiConfig cfg;
+        nlohmann::json j = serialize_gui_settings_to_json(cfg, 0x7A, 2, true, "Game.exe");
+        STUTTO_ASSERT(j["advanced_unlocked"] == false);
+        STUTTO_ASSERT(j["last_target_process"] == "Game.exe");
+    }
+
+    // M-16: Out-of-range uint32_t values (> UINT32_MAX, negative) must not wrap modulo 2^32
+    {
+        nlohmann::json j;
+        j["settings_version"] = 6;
+        j["dpc_threshold_us"] = 4294968296ULL; // wraps to 1000 if truncated to uint32_t
+        j["disk_threshold_ms"] = -1;
+        j["osd_duration_ms"] = 4294968296ULL;
+
+        GuiConfig out;
+        out.dpc_threshold_us = 2500;
+        out.disk_threshold_ms = 42;
+        out.osd_duration_ms = 4000;
+        uint32_t vk = 0, mods = 0;
+        bool snd = false, adv = false;
+        std::string proc, browsed;
+        deserialize_gui_settings_from_json(j, out, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(out.dpc_threshold_us == 2500);
+        STUTTO_ASSERT(out.disk_threshold_ms == 42);
+        STUTTO_ASSERT(out.osd_duration_ms == 4000);
+    }
+
+    // M-17: Minimal v2+ preset file without pacing fields preserves preset; divergent spike_multiplier demotes
+    {
+        nlohmann::json j_min = {
+            {"settings_version", 2},
+            {"detection_preset", "competitive"}
+        };
+        GuiConfig out_min;
+        uint32_t vk = 0, mods = 0;
+        bool snd = false, adv = false;
+        std::string proc, browsed;
+        deserialize_gui_settings_from_json(j_min, out_min, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(out_min.detection_preset == DetectionPreset::COMPETITIVE);
+
+        nlohmann::json j_div = {
+            {"settings_version", 6},
+            {"detection_preset", "competitive"},
+            {"spike_multiplier", 4.5}
+        };
+        GuiConfig out_div;
+        deserialize_gui_settings_from_json(j_div, out_div, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(out_div.detection_preset == DetectionPreset::CUSTOM);
+        STUTTO_ASSERT(out_div.pacing_profile == PacingProfile::CUSTOM);
+        STUTTO_ASSERT(std::abs(out_div.spike_multiplier - 4.5) < 1e-6);
+
+        // Non-spike preset divergence demotes detection_preset without spuriously changing pacing_profile
+        nlohmann::json j_judder_div = {
+            {"settings_version", 6},
+            {"detection_preset", "competitive"},
+            {"judder_min_alternations", 12}
+        };
+        GuiConfig out_judder_div;
+        deserialize_gui_settings_from_json(j_judder_div, out_judder_div, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(out_judder_div.detection_preset == DetectionPreset::CUSTOM);
+        STUTTO_ASSERT(out_judder_div.pacing_profile == PacingProfile::AUTO_ADAPTIVE);
+        STUTTO_ASSERT(out_judder_div.judder_min_alternations == 12);
+    }
+
+    std::cout << "  -> PASSED\n";
+}
+
 int main() {
     std::cout << "========================================\n";
-    std::cout << "Running test_gui_settings (17 scenarios)\n";
+    std::cout << "Running test_gui_settings (18 scenarios)\n";
     std::cout << "========================================\n";
 
     try {
@@ -1031,11 +1104,12 @@ int main() {
         test_ui_scale_roundtrip_and_snapping();
         test_custom_preset_preserves_severity_and_vblanks();
         test_v2_non_balanced_presets_preserve_without_judder_alt();
+        test_phase6_gui_config_hardening();
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << "\n";
         return 1;
     }
 
-    std::cout << "All 17 GUI settings test scenarios PASSED!\n";
+    std::cout << "All 18 GUI settings test scenarios PASSED!\n";
     return 0;
 }

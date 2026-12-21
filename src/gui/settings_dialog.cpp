@@ -11,6 +11,7 @@
 
 #include <string>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace stuttometer::gui {
@@ -193,10 +194,16 @@ struct SettingsDialogState {
     double custom_spike_mult{2.0};
     double custom_min_delta{4.0};
     uint8_t custom_judder_min_alt{5};
+    ReportSeverity min_report_severity{ReportSeverity::WARNING};
+    double judder_swing_ratio{0.50};
+    uint8_t dwm_min_missed_vblanks{2};
+    uint8_t kernel_frame_stall_min_missed_vblanks{2};
     uint32_t osd_duration_ms{3500};
     uint32_t target_pid{0};
     DisplayRefreshInfo detected_display{};
     bool smi_threshold_manual{false};
+    bool smi_edited_by_user{false};
+    bool defaults_reset{false};
     // Set to true around any programmatic edit-control update (e.g. SetWindowTextW) to prevent spurious manual-flag commitment
     bool suppress_change_notification{false};
 
@@ -463,6 +470,9 @@ static void toggle_advanced_settings(HWND hwnd, SettingsDialogState* state) {
             L"Modifying ETW provider tiers, buffer capacities, frame pacing triggers, or anomaly thresholds can impact diagnostic accuracy, memory consumption, or ETW tracing overhead.\n\nAre you sure you want to unlock advanced settings?",
             L"Advanced Settings Safeguard",
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (!IsWindow(hwnd)) return;
+        state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!state) return;
         if (res == IDYES) {
             state->advanced_unlocked = true;
             SendMessageW(state->h_chk_advanced, BM_SETCHECK, BST_CHECKED, 0);
@@ -1275,6 +1285,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 state->target_pid = active_cfg.target_pid;
                 state->detected_display = query_display_refresh_info(state->target_pid);
                 state->smi_threshold_manual = g_settings_config.smi_threshold_manual;
+                state->smi_edited_by_user = false;
+                state->min_report_severity = g_settings_config.min_report_severity;
+                state->judder_swing_ratio = g_settings_config.judder_swing_ratio;
+                state->dwm_min_missed_vblanks = g_settings_config.dwm_min_missed_vblanks;
+                state->kernel_frame_stall_min_missed_vblanks = g_settings_config.kernel_frame_stall_min_missed_vblanks;
                 state->hotkey_vk = g_hotkey_vk;
                 state->hotkey_mods = g_hotkey_mods;
                 state->advanced_unlocked = g_advanced_unlocked;
@@ -1766,6 +1781,10 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
                     state->current_profile = gc.pacing_profile;
                     state->previous_preset = gc.pacing_profile;
+                    state->min_report_severity = gc.min_report_severity;
+                    state->judder_swing_ratio = gc.judder_swing_ratio;
+                    state->dwm_min_missed_vblanks = gc.dwm_min_missed_vblanks;
+                    state->kernel_frame_stall_min_missed_vblanks = gc.kernel_frame_stall_min_missed_vblanks;
                     SendMessageW(state->h_combo_pacing_profile, CB_SETCURSEL, profile_to_combo_index(gc.pacing_profile), 0);
 
                     apply_profile_edit_texts(state, gc.pacing_profile);
@@ -1800,6 +1819,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                             L"Custom profile allows modifying frame pacing multipliers and minimum spike deltas, which directly affect stutter detection sensitivity.\n\nAre you sure you want to unlock advanced settings?",
                             L"Advanced Settings Safeguard",
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                        if (!IsWindow(hwnd)) return 0;
+                        state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                        if (!state) return 0;
                         if (res == IDYES) {
                             state->advanced_unlocked = true;
                             SendMessageW(state->h_chk_advanced, BM_SETCHECK, BST_CHECKED, 0);
@@ -1872,7 +1894,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             if (wmId == IDC_SET_EDIT_SMI && HIWORD(wParam) == EN_CHANGE) {
                 if (!state->suppress_change_notification) {
-                    state->smi_threshold_manual = true;
+                    state->smi_edited_by_user = true;
                 }
                 if (state->h_content) InvalidateRect(state->h_content, NULL, FALSE);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -1896,6 +1918,15 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     }
                     pFileOpen->SetTitle(L"Select Stuttometer Auto-Save Reports Folder");
                     if (SUCCEEDED(pFileOpen->Show(hwnd))) {
+                        if (!IsWindow(hwnd)) {
+                            pFileOpen->Release();
+                            return 0;
+                        }
+                        state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                        if (!state) {
+                            pFileOpen->Release();
+                            return 0;
+                        }
                         IShellItem* pItem = nullptr;
                         if (SUCCEEDED(pFileOpen->GetResult(&pItem))) {
                             PWSTR pszFilePath = nullptr;
@@ -1915,7 +1946,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             if (wmId == IDC_SET_BTN_RESET) {
                 ScopedNotificationSuppressor suppress_guard(state->suppress_change_notification);
+                state->defaults_reset = true;
                 state->smi_threshold_manual = false;
+                state->smi_edited_by_user = false;
 
                 state->hotkey_vk = VK_F11;
                 state->hotkey_mods = MOD_CONTROL;
@@ -1960,6 +1993,15 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 state->detected_display = query_display_refresh_info(state->target_pid);
 
                 state->current_preset = DetectionPreset::BALANCED;
+                {
+                    TriggerConfig def_tc;
+                    GuiConfig def_gc;
+                    apply_detection_preset(DetectionPreset::BALANCED, def_tc, def_gc);
+                    state->min_report_severity = def_gc.min_report_severity;
+                    state->judder_swing_ratio = def_gc.judder_swing_ratio;
+                    state->dwm_min_missed_vblanks = def_gc.dwm_min_missed_vblanks;
+                    state->kernel_frame_stall_min_missed_vblanks = def_gc.kernel_frame_stall_min_missed_vblanks;
+                }
                 SendMessageW(state->h_combo_preset, CB_SETCURSEL, 0, 0);
                 state->current_profile = PacingProfile::AUTO_ADAPTIVE;
                 state->previous_preset = PacingProfile::AUTO_ADAPTIVE;
@@ -1986,41 +2028,46 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             }
 
             if (wmId == IDC_SET_BTN_SAVE) {
-                wchar_t fps_raw_buf[64]{};
-                GetWindowTextW(state->h_edit_target_fps, fps_raw_buf, 64);
-                std::wstring w_fps_input(fps_raw_buf);
-                size_t start = w_fps_input.find_first_not_of(L" \t\r\n");
-                size_t end = w_fps_input.find_last_not_of(L" \t\r\n");
-                if (start == std::wstring::npos) {
-                    w_fps_input.clear();
-                } else {
-                    w_fps_input = w_fps_input.substr(start, end - start + 1);
-                }
-                std::replace(w_fps_input.begin(), w_fps_input.end(), L',', L'.');
+                bool new_present_manual = state->defaults_reset ? false : g_settings_config.present_threshold_manual;
+                double new_present_threshold_ms = state->defaults_reset ? stuttometer::DEFAULT_60HZ_VBLANK_MS : g_settings_config.present_threshold_ms;
 
-                bool new_present_manual = false;
-                double new_present_threshold_ms = stuttometer::DEFAULT_60HZ_VBLANK_MS;
-
-                if (w_fps_input.empty() || _wcsicmp(w_fps_input.c_str(), L"Auto") == 0) {
-                    new_present_manual = false;
-                    new_present_threshold_ms = stuttometer::DEFAULT_60HZ_VBLANK_MS;
-                } else {
-                    wchar_t* end_ptr = nullptr;
-                    _locale_t c_locale = _create_locale(LC_ALL, "C");
-                    double v_fps = _wcstod_l(w_fps_input.c_str(), &end_ptr, c_locale);
-                    _free_locale(c_locale);
-                    if (end_ptr == w_fps_input.c_str() || *end_ptr != L'\0' || std::isnan(v_fps) || std::isinf(v_fps) || v_fps < 10.0 || v_fps > 500.0) {
-                        show_centered_message_box(hwnd, L"Please enter a valid Target FPS Floor between 10 and 500, or 'Auto'.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
-                        return 0;
+                if (IsWindowEnabled(state->h_edit_target_fps)) {
+                    wchar_t fps_raw_buf[64]{};
+                    GetWindowTextW(state->h_edit_target_fps, fps_raw_buf, 64);
+                    std::wstring w_fps_input(fps_raw_buf);
+                    size_t start = w_fps_input.find_first_not_of(L" \t\r\n");
+                    size_t end = w_fps_input.find_last_not_of(L" \t\r\n");
+                    if (start == std::wstring::npos) {
+                        w_fps_input.clear();
+                    } else {
+                        w_fps_input = w_fps_input.substr(start, end - start + 1);
                     }
-                    new_present_manual = true;
-                    new_present_threshold_ms = fps_to_present_threshold_ms(v_fps);
+                    std::replace(w_fps_input.begin(), w_fps_input.end(), L',', L'.');
+
+                    if (w_fps_input.empty() || _wcsicmp(w_fps_input.c_str(), L"Auto") == 0) {
+                        new_present_manual = false;
+                        new_present_threshold_ms = stuttometer::DEFAULT_60HZ_VBLANK_MS;
+                    } else {
+                        wchar_t* end_ptr = nullptr;
+                        _locale_t c_locale = get_cached_c_locale();
+                        double v_fps = c_locale
+                            ? _wcstod_l(w_fps_input.c_str(), &end_ptr, c_locale)
+                            : wcstod(w_fps_input.c_str(), &end_ptr);
+                        if (end_ptr == w_fps_input.c_str() || *end_ptr != L'\0' || std::isnan(v_fps) || std::isinf(v_fps) || v_fps < 10.0 || v_fps > 500.0) {
+                            show_centered_message_box(hwnd, L"Please enter a valid Target FPS Floor between 10 and 500, or 'Auto'.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            return 0;
+                        }
+                        new_present_manual = true;
+                        new_present_threshold_ms = fps_to_present_threshold_ms(v_fps);
+                    }
                 }
 
-                // Strictly validate custom pacing / judder inputs before mutating g_settings_config
+                // Strictly validate enabled custom pacing / judder / SMI inputs before mutating g_settings_config
                 double new_custom_spike_mult = g_settings_config.spike_multiplier;
                 double new_custom_min_delta = g_settings_config.min_spike_delta_ms;
                 uint8_t new_custom_judder_alt = g_settings_config.judder_min_alternations;
+                double new_smi_threshold_ms = state->defaults_reset ? 33.3 : g_settings_config.smi_severity_threshold_ms;
+                bool smi_parsed_ok = false;
                 const bool effective_custom_preset =
                     (state->current_preset == DetectionPreset::CUSTOM || state->current_profile == PacingProfile::CUSTOM);
                 {
@@ -2060,16 +2107,20 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     };
 
                     if (state->current_profile == PacingProfile::CUSTOM) {
-                        if (!parse_strict_double(state->h_edit_spike_mult, 1.2, 10.0, new_custom_spike_mult)) {
-                            show_centered_message_box(hwnd, L"Please enter a valid Spike Multiplier between 1.2 and 10.0.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
-                            return 0;
+                        if (IsWindowEnabled(state->h_edit_spike_mult)) {
+                            if (!parse_strict_double(state->h_edit_spike_mult, 1.2, 10.0, new_custom_spike_mult)) {
+                                show_centered_message_box(hwnd, L"Please enter a valid Spike Multiplier between 1.2 and 10.0.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                                return 0;
+                            }
                         }
-                        if (!parse_strict_double(state->h_edit_min_delta, 1.0, 50.0, new_custom_min_delta)) {
-                            show_centered_message_box(hwnd, L"Please enter a valid Min Spike Delta between 1.0 and 50.0 ms.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
-                            return 0;
+                        if (IsWindowEnabled(state->h_edit_min_delta)) {
+                            if (!parse_strict_double(state->h_edit_min_delta, 1.0, 50.0, new_custom_min_delta)) {
+                                show_centered_message_box(hwnd, L"Please enter a valid Min Spike Delta between 1.0 and 50.0 ms.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                                return 0;
+                            }
                         }
                     }
-                    if (effective_custom_preset) {
+                    if (effective_custom_preset && IsWindowEnabled(state->h_edit_judder_min_alt)) {
                         long long parsed_alt = 0;
                         if (!parse_strict_int(state->h_edit_judder_min_alt, 1, 50, parsed_alt)) {
                             show_centered_message_box(hwnd, L"Please enter a valid Judder Min Alternations integer between 1 and 50.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
@@ -2077,8 +2128,12 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                         }
                         new_custom_judder_alt = static_cast<uint8_t>(parsed_alt);
                     }
+                    if (IsWindowEnabled(state->h_edit_smi)) {
+                        smi_parsed_ok = read_clamped_edit<double>(state->h_edit_smi, 10.0, 100.0, new_smi_threshold_ms);
+                    }
                 }
 
+                const bool saved_adv_unlocked = state->advanced_unlocked;
                 s_settings_saved = true;
                 g_hotkey_vk = state->hotkey_vk;
                 g_hotkey_mods = state->hotkey_mods;
@@ -2147,7 +2202,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 read_clamped_edit<uint32_t>(state->h_edit_isr,           50u,    50000u,  g_settings_config.isr_threshold_us);
                 read_clamped_edit<uint32_t>(state->h_edit_disk,          1u,     1000u,   g_settings_config.disk_threshold_ms);
                 read_clamped_edit<uint32_t>(state->h_edit_cswitch,       1u,     500u,    g_settings_config.cswitch_preempt_ms);
-                read_clamped_edit<double>  (state->h_edit_smi,           10.0,   100.0,   g_settings_config.smi_severity_threshold_ms);
+                g_settings_config.smi_severity_threshold_ms = new_smi_threshold_ms;
                 read_clamped_edit<uint32_t>(state->h_edit_mem_alloc,     1u,     1024u,   g_settings_config.mem_alloc_threshold_mb);
                 read_clamped_edit<uint32_t>(state->h_edit_mem_trim,      1u,     1024u,   g_settings_config.mem_trim_threshold_mb);
                 read_clamped_edit<uint32_t>(state->h_edit_mem_phys,      50u,    50000u,  g_settings_config.mem_physical_latency_us);
@@ -2161,7 +2216,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
                 g_settings_config.present_threshold_ms = new_present_threshold_ms;
                 g_settings_config.present_threshold_manual = new_present_manual;
-                g_settings_config.smi_threshold_manual = state->smi_threshold_manual;
+                if (state->smi_edited_by_user && smi_parsed_ok) {
+                    g_settings_config.smi_threshold_manual = true;
+                } else {
+                    g_settings_config.smi_threshold_manual = state->smi_threshold_manual;
+                }
 
                 g_settings_config.detection_preset = state->current_preset;
                 if (state->current_profile == PacingProfile::CUSTOM) {
@@ -2170,6 +2229,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 if (g_settings_config.detection_preset != DetectionPreset::CUSTOM) {
                     TriggerConfig dummy_tc;
                     apply_detection_preset(g_settings_config.detection_preset, dummy_tc, g_settings_config);
+                } else {
+                    g_settings_config.min_report_severity = state->min_report_severity;
+                    g_settings_config.judder_swing_ratio = state->judder_swing_ratio;
+                    g_settings_config.dwm_min_missed_vblanks = state->dwm_min_missed_vblanks;
+                    g_settings_config.kernel_frame_stall_min_missed_vblanks = state->kernel_frame_stall_min_missed_vblanks;
                 }
 
                 g_settings_config.pacing_profile = state->current_profile;
@@ -2201,56 +2265,59 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (!RegisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
                         append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
                         show_centered_message_box(hwnd, (L"Warning: The shortcut " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is currently in use by another application. Shortcut toggle capture will not be active until a different key is selected.").c_str(), L"Hotkey Conflict", MB_OK | MB_ICONWARNING);
+                        if (!IsWindow(hwnd)) return 0;
                     }
 
-                    UINT main_dpi = GetDpiForWindow(g_hwnd_main);
-                    if (main_dpi == 0) main_dpi = 96;
-                    RECT work_area{};
-                    HMONITOR hMon = MonitorFromWindow(g_hwnd_main, MONITOR_DEFAULTTONEAREST);
-                    MONITORINFO mi{};
-                    mi.cbSize = sizeof(mi);
-                    if (hMon && GetMonitorInfoW(hMon, &mi)) {
-                        work_area = mi.rcWork;
-                    } else {
-                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
-                    }
-                    apply_effective_ui_scale(g_settings_config.ui_scale, main_dpi, work_area, MAIN_WINDOW_STYLE);
-                    create_theme_fonts(main_dpi);
-                    apply_fonts_to_main_controls();
-                    g_osd_toast.hide();
-
-                    RECT rc_outer = { 0, 0, scale_px(MAIN_BASE_CLIENT_W, main_dpi), scale_px(MAIN_BASE_CLIENT_H, main_dpi) };
-                    DWORD dwStyle = static_cast<DWORD>(GetWindowLongPtrW(g_hwnd_main, GWL_STYLE));
-                    DWORD dwExStyle = static_cast<DWORD>(GetWindowLongPtrW(g_hwnd_main, GWL_EXSTYLE));
-                    AdjustWindowRectExForDpi(&rc_outer, dwStyle, FALSE, dwExStyle, main_dpi);
-                    int win_w = rc_outer.right - rc_outer.left;
-                    int win_h = rc_outer.bottom - rc_outer.top;
-
-                    RECT rc_cur{};
-                    GetWindowRect(g_hwnd_main, &rc_cur);
-                    const int cur_w = rc_cur.right - rc_cur.left;
-                    const int cur_h = rc_cur.bottom - rc_cur.top;
-                    int pos_x = rc_cur.left;
-                    int pos_y = rc_cur.top;
-                    if (work_area.right > work_area.left && work_area.bottom > work_area.top) {
-                        if (win_w != cur_w || win_h != cur_h) {
-                            pos_x = work_area.left + ((work_area.right - work_area.left) - win_w) / 2;
-                            pos_y = work_area.top + ((work_area.bottom - work_area.top) - win_h) / 2;
+                    if (g_hwnd_main && IsWindow(g_hwnd_main)) {
+                        UINT main_dpi = GetDpiForWindow(g_hwnd_main);
+                        if (main_dpi == 0) main_dpi = 96;
+                        RECT work_area{};
+                        HMONITOR hMon = MonitorFromWindow(g_hwnd_main, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                            work_area = mi.rcWork;
+                        } else {
+                            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
                         }
-                        if (pos_x + win_w > work_area.right)  pos_x = work_area.right - win_w;
-                        if (pos_y + win_h > work_area.bottom) pos_y = work_area.bottom - win_h;
-                        if (pos_x < work_area.left) pos_x = work_area.left;
-                        if (pos_y < work_area.top)  pos_y = work_area.top;
-                    }
-                    SetWindowPos(g_hwnd_main, NULL, pos_x, pos_y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        apply_effective_ui_scale(g_settings_config.ui_scale, main_dpi, work_area, MAIN_WINDOW_STYLE);
+                        create_theme_fonts(main_dpi);
+                        apply_fonts_to_main_controls();
+                        g_osd_toast.hide();
 
-                    update_metrics_text();
-                    relayout_main_window();
-                    if (g_h_list_stutters) InvalidateRect(g_h_list_stutters, NULL, TRUE);
-                    InvalidateRect(g_hwnd_main, NULL, TRUE);
+                        RECT rc_outer = { 0, 0, scale_px(MAIN_BASE_CLIENT_W, main_dpi), scale_px(MAIN_BASE_CLIENT_H, main_dpi) };
+                        DWORD dwStyle = static_cast<DWORD>(GetWindowLongPtrW(g_hwnd_main, GWL_STYLE));
+                        DWORD dwExStyle = static_cast<DWORD>(GetWindowLongPtrW(g_hwnd_main, GWL_EXSTYLE));
+                        AdjustWindowRectExForDpi(&rc_outer, dwStyle, FALSE, dwExStyle, main_dpi);
+                        int win_w = rc_outer.right - rc_outer.left;
+                        int win_h = rc_outer.bottom - rc_outer.top;
+
+                        RECT rc_cur{};
+                        GetWindowRect(g_hwnd_main, &rc_cur);
+                        const int cur_w = rc_cur.right - rc_cur.left;
+                        const int cur_h = rc_cur.bottom - rc_cur.top;
+                        int pos_x = rc_cur.left;
+                        int pos_y = rc_cur.top;
+                        if (work_area.right > work_area.left && work_area.bottom > work_area.top) {
+                            if (win_w != cur_w || win_h != cur_h) {
+                                pos_x = work_area.left + ((work_area.right - work_area.left) - win_w) / 2;
+                                pos_y = work_area.top + ((work_area.bottom - work_area.top) - win_h) / 2;
+                            }
+                            if (pos_x + win_w > work_area.right)  pos_x = work_area.right - win_w;
+                            if (pos_y + win_h > work_area.bottom) pos_y = work_area.bottom - win_h;
+                            if (pos_x < work_area.left) pos_x = work_area.left;
+                            if (pos_y < work_area.top)  pos_y = work_area.top;
+                        }
+                        SetWindowPos(g_hwnd_main, NULL, pos_x, pos_y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+                        update_metrics_text();
+                        relayout_main_window();
+                        if (g_h_list_stutters) InvalidateRect(g_h_list_stutters, NULL, TRUE);
+                        InvalidateRect(g_hwnd_main, NULL, TRUE);
+                    }
                 }
 
-                g_advanced_unlocked = state->advanced_unlocked;
+                g_advanced_unlocked = saved_adv_unlocked;
                 save_user_settings();
                 dismiss_modal_dialog(hwnd);
                 return 0;
@@ -2275,8 +2342,20 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
+static std::atomic<bool> s_settings_dialog_open{false};
+
 void ShowSettingsDialog(HWND hParent) {
     if (!hParent || !IsWindow(hParent)) return;
+
+    bool expected = false;
+    if (!s_settings_dialog_open.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    struct DialogOpenGuard {
+        ~DialogOpenGuard() noexcept {
+            s_settings_dialog_open.store(false, std::memory_order_release);
+        }
+    } dialog_open_guard;
 
     // Temporarily unregister global hotkey while settings dialog is active to allow re-assignment
     UnregisterHotKey(hParent, ID_HOTKEY_TOGGLE_CAPTURE);
@@ -2313,7 +2392,7 @@ void ShowSettingsDialog(HWND hParent) {
 
     const auto quit_code = run_modal_message_loop(hSettingsDlg, hParent);
 
-    if (hParent && IsWindow(hParent)) {
+    if (!quit_code.has_value() && hParent && IsWindow(hParent)) {
         UINT parent_dpi = GetDpiForWindow(hParent);
         if (parent_dpi == 0) parent_dpi = 96;
         if (g_current_dpi != parent_dpi) {

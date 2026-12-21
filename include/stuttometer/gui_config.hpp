@@ -136,6 +136,19 @@ inline nlohmann::json serialize_gui_settings_to_json(
     return serialize_gui_settings_to_json(config, hotkey_vk, hotkey_mods, sound_cues, false, last_target_process, "");
 }
 
+// Explicit const char* overload prevents string literals (e.g. "Game.exe") from converting to bool advanced_unlocked (M-18)
+inline nlohmann::json serialize_gui_settings_to_json(
+    const GuiConfig& config,
+    uint32_t hotkey_vk,
+    uint32_t hotkey_mods,
+    bool sound_cues,
+    const char* last_target_process
+) {
+    return serialize_gui_settings_to_json(
+        config, hotkey_vk, hotkey_mods, sound_cues, false,
+        last_target_process ? std::string(last_target_process) : std::string{}, "");
+}
+
 // 4-parameter overload preserving backwards compatibility
 inline nlohmann::json serialize_gui_settings_to_json(
     const GuiConfig& config,

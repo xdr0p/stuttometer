@@ -18,8 +18,47 @@ jobs:
       - name: Check core header hygiene
         run: python scripts/check_header_hygiene.py
 
-      - name: Configure CMake (MSVC x64)
-        run: cmake -S . -B build -A x64
+      - name: Check version parity and no em dashes
+        shell: python {0}
+        run: |
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          ver_hpp = (root / "include/stuttometer/version.hpp").read_text(encoding="utf-8")
+          m_hpp = re.search(r'#define STUTTOMETER_VERSION_QUAD_STRING "(\d+\.\d+\.\d+\.\d+)"', ver_hpp)
+          manifest = (root / "src/gui/stuttometer_gui.manifest").read_text(encoding="utf-8")
+          m_man = re.search(r'<assemblyIdentity\b(?=[^>]*\bname="Stuttometer\.GUI")[^>]*\bversion="(\d+\.\d+\.\d+\.\d+)"', manifest)
+          if not m_hpp or not m_man or m_hpp.group(1) != m_man.group(1):
+              print(f"ERROR: Version parity mismatch: version.hpp={m_hpp.group(1) if m_hpp else None}, manifest={m_man.group(1) if m_man else None}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Version parity OK: {m_hpp.group(1)}")
+
+          exts = {".hpp", ".h", ".cpp", ".cc", ".rc", ".md", ".ps1"}
+          code_exts = {".hpp", ".h", ".cpp", ".cc", ".rc"}
+          scan_dirs = ["include", "src", "scripts"]
+          hits = []
+          for target in [root / d for d in scan_dirs] + [root / "README.md"]:
+              paths = [target] if target.is_file() else sorted(target.rglob("*"))
+              for p in paths:
+                  if not p.is_file() or p.suffix.lower() not in exts:
+                      continue
+                  for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                      if p.suffix.lower() in code_exts and line.lstrip().startswith("//"):
+                          continue
+                      if "\u2014" in line or "\\u2014" in line.lower():
+                          hits.append(f"{p.as_posix()}:{lineno}")
+          if hits:
+              print("ERROR: Disallowed em dash (U+2014) found:\n  " + "\n  ".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print("No em dashes check OK.")
+
+      - name: Configure CMake (MSVC x64, /WX enabled)
+        run: cmake -S . -B build -A x64 -DSTUTTO_WERROR=ON
+
+      - name: Build (Debug)
+        run: cmake --build build --config Debug --parallel
+
+      - name: Run CTest (Debug)
+        run: ctest --test-dir build -C Debug --output-on-failure
 
       - name: Build (Release)
         run: cmake --build build --config Release --parallel

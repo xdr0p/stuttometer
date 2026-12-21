@@ -159,11 +159,17 @@ DriverSymbolResolver::DriverSymbolResolver() {
 }
 
 void DriverSymbolResolver::refresh(bool force) const {
+    std::lock_guard<std::mutex> lock(refresh_mutex_);
+    refresh_locked(force);
+}
+
+void DriverSymbolResolver::refresh_locked(bool force) const {
     const uint64_t now_qpc = get_current_qpc();
     const uint64_t qpc_freq = get_qpc_frequency();
     if (!force) {
         const uint64_t last = last_refresh_qpc_.load(std::memory_order_relaxed);
-        if (last > 0 && qpc_delta_to_ms(now_qpc - last, qpc_freq) < privilege_tuning::DRIVER_REFRESH_RATE_LIMIT_MS) {
+        if (last > 0 && now_qpc >= last &&
+            qpc_delta_to_ms(now_qpc - last, qpc_freq) < privilege_tuning::DRIVER_REFRESH_RATE_LIMIT_MS) {
             return; // Rate-limit: avoid spamming EnumDeviceDrivers more than once per 5 seconds
         }
     }
@@ -263,8 +269,8 @@ std::string DriverSymbolResolver::resolve_driver_name(uint64_t routine_address) 
     const uint64_t now_qpc = get_current_qpc();
     const uint64_t qpc_freq = get_qpc_frequency();
     const uint64_t last = last_refresh_qpc_.load(std::memory_order_relaxed);
-    if (last == 0 || qpc_delta_to_ms(now_qpc - last, qpc_freq) >= privilege_tuning::DRIVER_REFRESH_FALLBACK_MS) {
-        refresh(true);
+    if (last == 0 || (now_qpc >= last && qpc_delta_to_ms(now_qpc - last, qpc_freq) >= privilege_tuning::DRIVER_REFRESH_FALLBACK_MS)) {
+        refresh_locked(true);
         current_drivers = drivers_.load(std::memory_order_acquire);
         if (current_drivers) {
             std::string name = lookup_in_current(*current_drivers);
@@ -434,6 +440,9 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
 
     const auto now = std::chrono::steady_clock::now();
     const std::wstring target_wname = utf8_to_utf16(clean_name);
+    if (target_wname.empty()) {
+        return 0;
+    }
     const bool has_exe_ext = (clean_name.length() >= 4 && _stricmp(clean_name.c_str() + clean_name.length() - 4, ".exe") == 0);
 
     std::string cache_key = clean_name;
@@ -441,12 +450,23 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
         return static_cast<char>(std::tolower(c));
     });
 
+    bool has_cached = false;
+    ProcessResolveCacheEntry cached_entry{};
     {
         std::lock_guard<std::mutex> lock(s_resolve_mutex);
         auto it = s_resolve_cache.find(cache_key);
         if (it != s_resolve_cache.end()) {
-            if (it->second.pid != 0) {
-                HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, it->second.pid);
+            has_cached = true;
+            cached_entry = it->second;
+        }
+    }
+
+    if (has_cached) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - cached_entry.cached_at).count();
+        if (cached_entry.pid != 0) {
+            const bool fuzzy_expired = (cached_entry.tier != ResolveMatchTier::EXACT && elapsed_ms >= 1000);
+            if (!fuzzy_expired) {
+                HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, cached_entry.pid);
                 if (h_proc) {
                     DWORD exit_code = 0;
                     if (GetExitCodeProcess(h_proc, &exit_code) && exit_code == STILL_ACTIVE) {
@@ -455,36 +475,42 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                             size_t slash = path_str.find_last_of(L"\\/");
                             std::wstring exe_name = (slash != std::wstring::npos) ? path_str.substr(slash + 1) : path_str;
                             bool tier_matched = false;
-                            switch (it->second.tier) {
+                            switch (cached_entry.tier) {
                                 case ResolveMatchTier::EXACT:
                                     tier_matched = matches_process_name(utf16_to_utf8(exe_name), clean_name);
                                     break;
                                 case ResolveMatchTier::PREFIX:
-                                    tier_matched = !has_exe_ext && !target_wname.empty() &&
+                                    tier_matched = !has_exe_ext &&
                                         _wcsnicmp(exe_name.c_str(), target_wname.c_str(), target_wname.length()) == 0;
                                     break;
                                 case ResolveMatchTier::SUBSTRING:
-                                    tier_matched = !target_wname.empty() &&
-                                        contains_case_insensitive_w(exe_name, target_wname);
+                                    tier_matched = contains_case_insensitive_w(exe_name, target_wname);
                                     break;
                                 case ResolveMatchTier::NONE:
                                 default:
                                     break;
                             }
                             if (tier_matched) {
-                                it->second.cached_at = now;
+                                {
+                                    std::lock_guard<std::mutex> lock(s_resolve_mutex);
+                                    auto it = s_resolve_cache.find(cache_key);
+                                    if (it != s_resolve_cache.end() &&
+                                        it->second.pid == cached_entry.pid &&
+                                        it->second.tier == cached_entry.tier) {
+                                        it->second.cached_at = now;
+                                    }
+                                }
                                 CloseHandle(h_proc);
-                                return it->second.pid;
+                                return cached_entry.pid;
                             }
                         }
                     }
                     CloseHandle(h_proc);
                 }
-            } else {
-                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.cached_at).count();
-                if (elapsed_ms < privilege_tuning::PID_RESOLVE_NEGATIVE_TTL_MS) {
-                    return 0; // Short negative cache TTL
-                }
+            }
+        } else {
+            if (elapsed_ms < privilege_tuning::PID_RESOLVE_NEGATIVE_TTL_MS) {
+                return 0; // Short negative cache TTL
             }
         }
     }
@@ -600,21 +626,28 @@ void rotate_directory_by_prefix(
     const std::string& extension,
     size_t max_count
 ) {
+    const std::wstring prefix_w = utf8_to_utf16(filename_prefix);
+    const std::wstring ext_w = utf8_to_utf16(extension);
+    if ((!filename_prefix.empty() && prefix_w.empty()) || (!extension.empty() && ext_w.empty())) {
+        return;
+    }
+
     std::error_code dir_ec;
     struct EntryInfo {
         std::filesystem::path path;
         std::filesystem::file_time_type mtime;
     };
     std::vector<EntryInfo> entries;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, dir_ec)) {
-        if (dir_ec) break;
+    std::filesystem::directory_iterator it(dir, dir_ec);
+    const std::filesystem::directory_iterator end;
+    for (; !dir_ec && it != end; it.increment(dir_ec)) {
         std::error_code ec;
-        if (entry.is_regular_file(ec) && entry.path().extension() == extension) {
-            const std::string fname = entry.path().filename().string();
-            if (fname.rfind(filename_prefix, 0) == 0) {
-                auto mtime = entry.last_write_time(ec);
+        if (it->is_regular_file(ec) && !ec && it->path().extension().native() == ext_w) {
+            const std::wstring fname_native = it->path().filename().native();
+            if (fname_native.rfind(prefix_w, 0) == 0) {
+                auto mtime = it->last_write_time(ec);
                 if (!ec) {
-                    entries.push_back({entry.path(), mtime});
+                    entries.push_back({it->path(), mtime});
                 }
             }
         }
@@ -704,8 +737,8 @@ DisplayRefreshInfo query_display_refresh_info(uint32_t target_pid) noexcept {
 std::string get_current_username() {
 #ifdef _WIN32
     static const std::string cached_user = []() -> std::string {
-        wchar_t buf[256]{};
-        DWORD size = 256;
+        wchar_t buf[257]{};
+        DWORD size = 257;
         if (GetUserNameW(buf, &size) && size > 1) {
             int needed = WideCharToMultiByte(CP_UTF8, 0, buf, size - 1, nullptr, 0, nullptr, nullptr);
             if (needed > 0) {

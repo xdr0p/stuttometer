@@ -571,6 +571,7 @@ void test_mpsc_heavy_overrun_seqlock_integrity() {
     }
 
     uint64_t popped = 0;
+    std::atomic<bool> consumer_error{false};
     std::thread consumer([&]() {
         while (!start.load(std::memory_order_acquire)) {
             std::this_thread::yield();
@@ -578,17 +579,19 @@ void test_mpsc_heavy_overrun_seqlock_integrity() {
         auto verify_record = [&](const FilteredEvent& rec) {
             const int p = static_cast<int>(rec.cpu_index);
             const uint64_t i = rec.qpc_timestamp;
-            STUTTO_ASSERT(p >= 0 && p < NUM_PRODUCERS);
-            STUTTO_ASSERT(i >= 1 && i <= EVENTS_PER_PRODUCER);
-            STUTTO_ASSERT(rec.target_pid == static_cast<uint32_t>(1000 + p));
-            STUTTO_ASSERT(rec.target_tid == static_cast<uint32_t>(2000 + (i % 100)));
-            STUTTO_ASSERT(rec.duration_ms == static_cast<double>(i) * 0.25);
-            STUTTO_ASSERT(rec.baseline_avg_ms == static_cast<double>(p + 1) * 1.5);
-            STUTTO_ASSERT(rec.spike_ratio == static_cast<double>(i % 97) * 0.5);
-            STUTTO_ASSERT(rec.reason == static_cast<uint16_t>((p * 7 + i) & 0xFFFF));
-            STUTTO_ASSERT(rec.source == static_cast<uint16_t>((p + 3) & 0xFFFF));
-            STUTTO_ASSERT(rec.severity == static_cast<uint8_t>((i + p) & 0xFF));
-            STUTTO_ASSERT(rec.filter_kind == static_cast<uint8_t>(i & 1));
+            if (p < 0 || p >= NUM_PRODUCERS ||
+                i < 1 || i > EVENTS_PER_PRODUCER ||
+                rec.target_pid != static_cast<uint32_t>(1000 + p) ||
+                rec.target_tid != static_cast<uint32_t>(2000 + (i % 100)) ||
+                rec.duration_ms != static_cast<double>(i) * 0.25 ||
+                rec.baseline_avg_ms != static_cast<double>(p + 1) * 1.5 ||
+                rec.spike_ratio != static_cast<double>(i % 97) * 0.5 ||
+                rec.reason != static_cast<uint16_t>((p * 7 + i) & 0xFFFF) ||
+                rec.source != static_cast<uint16_t>((p + 3) & 0xFFFF) ||
+                rec.severity != static_cast<uint8_t>((i + p) & 0xFF) ||
+                rec.filter_kind != static_cast<uint8_t>(i & 1)) {
+                consumer_error.store(true, std::memory_order_relaxed);
+            }
         };
 
         FilteredEvent out{};
@@ -610,6 +613,7 @@ void test_mpsc_heavy_overrun_seqlock_integrity() {
     for (auto& t : producers) t.join();
     consumer.join();
 
+    STUTTO_ASSERT(!consumer_error.load(std::memory_order_relaxed));
     STUTTO_ASSERT(popped + ring.dropped_filtered() == TOTAL_EVENTS);
     STUTTO_ASSERT(ring.dropped_filtered() > 0);
 }
@@ -726,14 +730,17 @@ void test_pop_concurrent_flood_bounded_and_post_drain_exact() {
         });
     }
 
+    std::atomic<bool> consumer_error{false};
     auto verify_rec = [&](const FilteredEvent& rec) {
         const int p = static_cast<int>(rec.cpu_index);
         const uint64_t i = rec.qpc_timestamp;
-        STUTTO_ASSERT(p >= 0 && p < NUM_PRODUCERS);
-        STUTTO_ASSERT(i >= 1 && i <= EVENTS_PER_PRODUCER);
-        STUTTO_ASSERT(rec.target_pid == static_cast<uint32_t>(5000 + p));
-        STUTTO_ASSERT(rec.target_tid == static_cast<uint32_t>(i & 0xFFFF));
-        STUTTO_ASSERT(rec.duration_ms == static_cast<double>(i) * 0.5);
+        if (p < 0 || p >= NUM_PRODUCERS ||
+            i < 1 || i > EVENTS_PER_PRODUCER ||
+            rec.target_pid != static_cast<uint32_t>(5000 + p) ||
+            rec.target_tid != static_cast<uint32_t>(i & 0xFFFF) ||
+            rec.duration_ms != static_cast<double>(i) * 0.5) {
+            consumer_error.store(true, std::memory_order_relaxed);
+        }
     };
 
     uint64_t popped = 0;
@@ -761,6 +768,7 @@ void test_pop_concurrent_flood_bounded_and_post_drain_exact() {
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
 
+    STUTTO_ASSERT(!consumer_error.load(std::memory_order_relaxed));
     STUTTO_ASSERT(elapsed_ms < 10000);
     STUTTO_ASSERT(popped + ring.dropped_filtered() == TOTAL_EVENTS);
     std::cout << "  -> Concurrent flood bounded (" << elapsed_ms << " ms) & post-drain exact PASSED.\n";

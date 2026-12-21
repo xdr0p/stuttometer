@@ -43,10 +43,12 @@ static int GetEncoderClsid(const WCHAR* format, CLSID* pClsid) {
     std::vector<uint8_t> memory(size);
     auto* pImageCodecInfo = reinterpret_cast<Gdiplus::ImageCodecInfo*>(memory.data());
 
-    Gdiplus::GetImageEncoders(num, size, pImageCodecInfo);
+    if (Gdiplus::GetImageEncoders(num, size, pImageCodecInfo) != Gdiplus::Ok) {
+        return -1;
+    }
 
     for (UINT j = 0; j < num; ++j) {
-        if (wcscmp(pImageCodecInfo[j].MimeType, format) == 0) {
+        if (pImageCodecInfo[j].MimeType && wcscmp(pImageCodecInfo[j].MimeType, format) == 0) {
             *pClsid = pImageCodecInfo[j].Clsid;
             return static_cast<int>(j);
         }
@@ -56,6 +58,9 @@ static int GetEncoderClsid(const WCHAR* format, CLSID* pClsid) {
 
 [[nodiscard]] inline std::pair<int,int>
 compute_dib_dimensions(const CardRenderOptions& opts) noexcept {
+    if (!std::isfinite(opts.dpi_scale) || opts.dpi_scale <= 0.0) {
+        return { 0, 0 };
+    }
     int w = static_cast<int>(std::lround(opts.base_width  * opts.dpi_scale));
     int h = static_cast<int>(std::lround(opts.base_height * opts.dpi_scale));
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
@@ -859,8 +864,8 @@ static void draw_card(
                         g.DrawRectangle(&pen_bar_edge, bx, by, bar_w, bh);
                     }
                 }
-                // Ensure exact peak pixel is solidly amber even at top edge
-                g.FillRectangle(&br_bar_peak, peak.X - 1.5f * s, peak.Y - 1.0f * s, 3.0f * s, 3.0f * s);
+                // Ensure exact peak pixel is solidly amber without protruding above the bar edge
+                g.FillRectangle(&br_bar_peak, peak.X - 1.5f * s, peak.Y, 3.0f * s, 2.0f * s);
             } else {
                 // Sharp unsmoothed line (> 60 frames), with 2px column min/max bucketing when dense
                 Pen curve_pen(color_accent_emerald, 1.5f * s);
@@ -868,17 +873,19 @@ static void draw_card(
                 curve_pen.SetStartCap(Gdiplus::LineCapRound);
                 curve_pen.SetEndCap(Gdiplus::LineCapRound);
 
-                const int num_cols = std::max(1, static_cast<int>(pg.data_w / (2.0f * s)));
+                const int num_cols = std::clamp(static_cast<int>(pg.data_w / (2.0f * s)), 1, std::max(1, width));
                 if (pt_count > static_cast<size_t>(num_cols)) {
                     struct ColBucket {
                         bool  used{false};
                         float first_y{0.0f};
                         float min_y{0.0f};
+                        float min_y_x{0.0f};
                         float max_y{0.0f};
                         float last_y{0.0f};
                     };
                     std::vector<ColBucket> buckets(static_cast<size_t>(num_cols));
                     for (size_t i = 0; i < pt_count; ++i) {
+                        const float px = detail::timeline_x_at(pg, i, pt_count);
                         const double d_clamp = std::clamp(detail::sanitize_ms(report.frame_timeline[i].duration_ms), 0.0, max_ms);
                         const float py = pg.plot_y + pg.plot_h - static_cast<float>((d_clamp / max_ms) * pg.plot_h);
                         const size_t col = std::min(
@@ -889,8 +896,12 @@ static void draw_card(
                         if (!b.used) {
                             b.used = true;
                             b.first_y = b.min_y = b.max_y = b.last_y = py;
+                            b.min_y_x = px;
                         } else {
-                            b.min_y = std::min(b.min_y, py);
+                            if (py < b.min_y) {
+                                b.min_y = py;
+                                b.min_y_x = px;
+                            }
                             b.max_y = std::max(b.max_y, py);
                             b.last_y = py;
                         }
@@ -913,7 +924,7 @@ static void draw_card(
                         const float cx = pg.data_x_min + (static_cast<float>(c) + 0.5f) * col_step;
                         push_dedup(cx, b.first_y);
                         push_dedup(cx, b.max_y);
-                        push_dedup(cx, b.min_y);
+                        push_dedup(b.min_y_x, b.min_y);
                         push_dedup(cx, b.last_y);
                     }
                     if (poly_pts.size() > 1) {
@@ -1106,7 +1117,8 @@ std::vector<uint8_t> CardRenderer::render_card_to_png_bytes(
             return {};
         }
 
-        if (options.base_width <= 0 || options.base_height <= 0 || options.dpi_scale <= 0.0) {
+        if (options.base_width <= 0 || options.base_height <= 0 ||
+            !std::isfinite(options.dpi_scale) || options.dpi_scale <= 0.0) {
             return {};
         }
 
@@ -1132,24 +1144,30 @@ std::vector<uint8_t> CardRenderer::render_card_to_png_bytes(
 
             IStream* pStream = nullptr;
             if (CreateStreamOnHGlobal(nullptr, TRUE, &pStream) == S_OK && pStream) {
+                struct StreamGuard {
+                    IStream* s{nullptr};
+                    ~StreamGuard() noexcept { if (s) s->Release(); }
+                } stream_guard{pStream};
+
                 CLSID pngClsid;
                 if (GetEncoderClsid(L"image/png", &pngClsid) != -1) {
                     if (bitmap.Save(pStream, &pngClsid, nullptr) == Gdiplus::Ok) {
                         STATSTG stat{};
                         if (SUCCEEDED(pStream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0) {
-                            if (stat.cbSize.QuadPart > MAXDWORD) { pStream->Release(); return {}; }
+                            if (stat.cbSize.QuadPart > MAXDWORD) { return {}; }
                             LARGE_INTEGER zero{};
                             zero.QuadPart = 0;
                             pStream->Seek(zero, STREAM_SEEK_SET, nullptr);
                             result.resize(static_cast<size_t>(stat.cbSize.QuadPart));
                             ULONG read = 0;
-                            if (SUCCEEDED(pStream->Read(result.data(), static_cast<ULONG>(result.size()), &read))) {
-                                result.resize(read);
+                            if (FAILED(pStream->Read(result.data(), static_cast<ULONG>(result.size()), &read)) ||
+                                read != result.size()) {
+                                result.clear();
+                                return {};
                             }
                         }
                     }
                 }
-                pStream->Release();
             }
         }
 
@@ -1197,7 +1215,8 @@ std::vector<uint8_t> CardRenderer::render_card_to_dib_bytes(
             return {};
         }
 
-        if (options.base_width <= 0 || options.base_height <= 0 || options.dpi_scale <= 0.0) {
+        if (options.base_width <= 0 || options.base_height <= 0 ||
+            !std::isfinite(options.dpi_scale) || options.dpi_scale <= 0.0) {
             return {};
         }
 
@@ -1223,6 +1242,10 @@ std::vector<uint8_t> CardRenderer::render_card_to_dib_bytes(
         if (bitmap.GetHBITMAP(to_gdiplus_color(COLOR_BG), &hbm) != Gdiplus::Ok || !hbm) {
             return {};
         }
+        struct BitmapGuard {
+            HBITMAP bm{nullptr};
+            ~BitmapGuard() noexcept { if (bm) DeleteObject(bm); }
+        } bm_guard{hbm};
 
         DWORD row_stride = ((final_w * 3 + 3) & ~3);
         DWORD image_bytes = row_stride * final_h;
@@ -1241,11 +1264,13 @@ std::vector<uint8_t> CardRenderer::render_card_to_dib_bytes(
 
         uint8_t* pPixels = dib.data() + sizeof(BITMAPINFOHEADER);
         HDC screen_dc = GetDC(nullptr);
+        if (!screen_dc) {
+            return {};
+        }
         BITMAPINFO bi{};
         bi.bmiHeader = *bih;
         int lines = GetDIBits(screen_dc, hbm, 0, final_h, pPixels, &bi, DIB_RGB_COLORS);
         ReleaseDC(nullptr, screen_dc);
-        DeleteObject(hbm);
 
         if (lines != final_h) {
             return {};

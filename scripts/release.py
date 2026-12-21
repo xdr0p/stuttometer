@@ -65,7 +65,7 @@ VERSION_TARGETS = [
     },
     {
         "file": "src/gui/stuttometer_gui.manifest",
-        "pattern": r'(<assemblyIdentity\s+version=")\d+\.\d+\.\d+\.\d+(")',
+        "pattern": r'(<assemblyIdentity\b(?=[^>]*\bname="Stuttometer\.GUI")[^>]*\bversion=")\d+\.\d+\.\d+\.\d+(")',
         "template": r'\g<1>{quad}\g<2>'
     }
 ]
@@ -178,6 +178,120 @@ def audit_codebase_for_stray_versions(old_version, allow_stray=False):
         print(f"  [PASS] Zero hardcoded '{old_version}' literals found in C++ codebase.")
 
 
+def get_manifest_version():
+    """Reads assembly version (X.Y.Z.W) from src/gui/stuttometer_gui.manifest."""
+    manifest_path = os.path.join(ROOT_DIR, "src", "gui", "stuttometer_gui.manifest")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    m = re.search(
+        r'<assemblyIdentity\b(?=[^>]*\bname="Stuttometer\.GUI")[^>]*\bversion="(\d+\.\d+\.\d+\.\d+)"',
+        content,
+    )
+    if not m:
+        raise ValueError(
+            "Could not determine Stuttometer.GUI assemblyIdentity version from src/gui/stuttometer_gui.manifest"
+        )
+    return m.group(1)
+
+
+def check_version_parity():
+    """Verifies version.hpp quad string matches src/gui/stuttometer_gui.manifest."""
+    current_ver = get_current_version()
+    expected_quad = f"{current_ver}.0"
+    manifest_quad = get_manifest_version()
+    if manifest_quad != expected_quad:
+        raise RuntimeError(
+            f"Version parity check FAILED: version.hpp={expected_quad}, "
+            f"stuttometer_gui.manifest={manifest_quad}"
+        )
+    print(f"  [PASS] Version parity OK ({expected_quad}).")
+
+
+def check_header_hygiene():
+    """Runs scripts/check_header_hygiene.py and fails if violations are found."""
+    script_path = os.path.join(ROOT_DIR, "scripts", "check_header_hygiene.py")
+    run_cmd([sys.executable, script_path], check=True)
+
+
+def run_preflight_checks(target_ver, dry_run=False, skip_push=False):
+    """Runs pre-flight validation checks before modifying version files."""
+    print("\n=== Pre-Flight Checks ===")
+    check_header_hygiene()
+    check_version_parity()
+
+    if dry_run or skip_push:
+        return
+
+    status_res = run_cmd(["git", "status", "--porcelain"], check=True)
+    if status_res.stdout.strip():
+        raise RuntimeError(
+            "Pre-flight check FAILED: working tree is not clean. "
+            "Commit or stash changes before running a release."
+        )
+    print("  [PASS] Working tree is clean.")
+
+    branch_res = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], check=True)
+    branch = branch_res.stdout.strip()
+    if branch != "main":
+        raise RuntimeError(
+            f"Pre-flight check FAILED: current branch is '{branch}', expected 'main'."
+        )
+    print("  [PASS] Branch is main.")
+
+    tag_name = f"v{target_ver}"
+    local_tag = run_cmd(["git", "tag", "--list", tag_name], check=True)
+    if local_tag.stdout.strip():
+        raise RuntimeError(
+            f"Pre-flight check FAILED: local tag '{tag_name}' already exists."
+        )
+    remote_tag = run_cmd(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag_name}"], check=True)
+    if remote_tag.stdout.strip():
+        raise RuntimeError(
+            f"Pre-flight check FAILED: remote tag '{tag_name}' already exists on origin."
+        )
+    print(f"  [PASS] Tag '{tag_name}' is unused locally and on origin.")
+
+    verify_github_auth(get_github_token())
+
+
+def snapshot_version_targets():
+    """Reads original raw contents of all VERSION_TARGETS files for rollback."""
+    snapshots = {}
+    for target in VERSION_TARGETS:
+        full_path = os.path.join(ROOT_DIR, target["file"])
+        with open(full_path, "rb") as f:
+            snapshots[full_path] = f.read()
+    return snapshots
+
+
+def rollback_version_targets(snapshots):
+    """Restores original contents of VERSION_TARGETS files on failure."""
+    print("\n[ROLLBACK] Restoring modified version target files...")
+    for full_path, data in snapshots.items():
+        try:
+            with open(full_path, "wb") as f:
+                f.write(data)
+            rel = os.path.relpath(full_path, ROOT_DIR)
+            print(f"  [RESTORED] {rel}")
+        except OSError as exc:
+            print(f"  [ERROR] Failed to restore {full_path}: {exc}", file=sys.stderr)
+
+
+def verify_github_auth(token):
+    """Validates GitHub token against /user endpoint."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "Stuttometer-Release-Script"
+    }
+    req = urllib.request.Request("https://api.github.com/user", headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        user_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        login = user_data.get("login")
+        print(f"[AUTH] Authenticated as GitHub user: {login}")
+        return login
+
+
 def get_github_token():
     """Retrieves GitHub token from Git Credential Manager."""
     proc = subprocess.Popen(
@@ -187,7 +301,14 @@ def get_github_token():
         stderr=subprocess.PIPE,
         text=True
     )
-    out, err = proc.communicate("protocol=https\nhost=github.com\n")
+    try:
+        out, err = proc.communicate("protocol=https\nhost=github.com\n", timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError("Timed out waiting for git credential fill (60s).")
+    if proc.returncode != 0:
+        raise RuntimeError(f"git credential fill failed ({proc.returncode}): {err.strip()}")
     for line in out.splitlines():
         if line.startswith("password="):
             return line.split("=", 1)[1]
@@ -407,7 +528,7 @@ def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
 
 
 def publish_github_release(version, title, body_text, skip_vt=False):
-    """Publishes release and uploads assets to GitHub via REST API."""
+    """Publishes release as a draft, uploads assets, then publishes atomically."""
     token = get_github_token()
     headers = {
         "Authorization": f"Bearer {token}",
@@ -415,11 +536,7 @@ def publish_github_release(version, title, body_text, skip_vt=False):
         "User-Agent": "Stuttometer-Release-Script"
     }
 
-    # Verify user
-    req = urllib.request.Request("https://api.github.com/user", headers=headers)
-    with urllib.request.urlopen(req) as resp:
-        user_data = json.loads(resp.read().decode())
-        print(f"[AUTH] Authenticated as GitHub user: {user_data.get('login')}")
+    verify_github_auth(token)
 
     tag_name = f"v{version}"
     release_name = f"Stuttometer {tag_name}" if not title else f"Stuttometer {tag_name} - {title}"
@@ -443,37 +560,70 @@ def publish_github_release(version, title, body_text, skip_vt=False):
         "target_commitish": "main",
         "name": release_name,
         "body": release_body,
-        "draft": False,
+        "draft": True,
         "prerelease": False
     }
 
-    print(f"\n[GITHUB] Creating Release {tag_name}...")
+    print(f"\n[GITHUB] Creating Draft Release {tag_name}...")
     req = urllib.request.Request(
         "https://api.github.com/repos/xdr0p/stuttometer/releases",
-        data=json.dumps(payload).encode(),
+        data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST"
     )
 
     try:
-        with urllib.request.urlopen(req) as resp:
-            rel_data = json.loads(resp.read().decode())
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            rel_data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
-        err = e.read().decode()
+        err = e.read().decode("utf-8", errors="replace")
         if e.code == 422:
             print(f"Release already exists for {tag_name}, fetching existing release...")
             req_get = urllib.request.Request(
                 f"https://api.github.com/repos/xdr0p/stuttometer/releases/tags/{tag_name}",
                 headers=headers
             )
-            with urllib.request.urlopen(req_get) as resp_get:
-                rel_data = json.loads(resp_get.read().decode())
+            try:
+                with urllib.request.urlopen(req_get, timeout=60) as resp_get:
+                    rel_data = json.loads(resp_get.read().decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as get_err:
+                if get_err.code == 404:
+                    # Existing release may be a draft; search releases list
+                    req_list = urllib.request.Request(
+                        "https://api.github.com/repos/xdr0p/stuttometer/releases?per_page=100",
+                        headers=headers
+                    )
+                    with urllib.request.urlopen(req_list, timeout=60) as resp_list:
+                        releases = json.loads(resp_list.read().decode("utf-8", errors="replace"))
+                    rel_data = next((r for r in releases if r.get("tag_name") == tag_name), None)
+                    if rel_data is None:
+                        raise RuntimeError(f"GitHub release 422 for {tag_name}, but could not locate existing release.")
+                else:
+                    raise
+
+            # Update release notes/metadata on existing release
+            patch_url = f"https://api.github.com/repos/xdr0p/stuttometer/releases/{rel_data['id']}"
+            patch_payload = {
+                "name": release_name,
+                "body": release_body,
+            }
+            req_patch = urllib.request.Request(
+                patch_url,
+                data=json.dumps(patch_payload).encode("utf-8"),
+                headers=headers,
+                method="PATCH"
+            )
+            with urllib.request.urlopen(req_patch, timeout=60) as resp_patch:
+                rel_data = json.loads(resp_patch.read().decode("utf-8", errors="replace"))
+            print(f"  -> Updated existing release notes for {tag_name}.")
         else:
             raise RuntimeError(f"GitHub release creation failed ({e.code}): {err}")
 
+    release_id = rel_data["id"]
     upload_url_base = rel_data["upload_url"].split("{")[0]
     html_url = rel_data["html_url"]
-    print(f"  -> GitHub Release: {html_url}")
+    existing_assets = {a["name"]: a["id"] for a in rel_data.get("assets", []) if "name" in a and "id" in a}
+    print(f"  -> GitHub Release (draft): {html_url}")
 
     upload_failures = []
     for fpath, aname, ctype in assets:
@@ -482,6 +632,18 @@ def publish_github_release(version, title, body_text, skip_vt=False):
             print(f"[ERROR] {msg}", file=sys.stderr)
             upload_failures.append(msg)
             continue
+
+        if aname in existing_assets:
+            del_id = existing_assets[aname]
+            print(f"[ASSET] Deleting duplicate existing asset {aname} (id={del_id})...")
+            del_req = urllib.request.Request(
+                f"https://api.github.com/repos/xdr0p/stuttometer/releases/assets/{del_id}",
+                headers=headers,
+                method="DELETE"
+            )
+            with urllib.request.urlopen(del_req, timeout=60) as del_resp:
+                del_resp.read()
+
         size = os.path.getsize(fpath)
         print(f"[ASSET] Uploading {aname} ({size} bytes)...")
         upload_url = f"{upload_url_base}?name={urllib.parse.quote(aname)}"
@@ -496,22 +658,33 @@ def publish_github_release(version, title, body_text, skip_vt=False):
 
         up_req = urllib.request.Request(upload_url, data=body, headers=up_headers, method="POST")
         try:
-            with urllib.request.urlopen(up_req) as resp:
-                asset_data = json.loads(resp.read().decode())
+            with urllib.request.urlopen(up_req, timeout=60) as resp:
+                asset_data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 print(f"  -> Uploaded: {asset_data.get('browser_download_url')}")
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode()
+            err_body = e.read().decode("utf-8", errors="replace")
             msg = f"Failed to upload {aname} (HTTP {e.code}): {err_body}"
             print(f"  -> [ERROR] {msg}", file=sys.stderr)
             upload_failures.append(msg)
 
     if upload_failures:
         raise RuntimeError(
-            f"GitHub release {tag_name} had {len(upload_failures)} asset upload failure(s):\n"
+            f"GitHub release {tag_name} had {len(upload_failures)} asset upload failure(s) (left in draft):\n"
             + "\n".join(f"  - {m}" for m in upload_failures)
         )
 
-    print(f"\n[DONE] Successfully published {tag_name} release to GitHub!")
+    print(f"[GITHUB] Publishing Release {tag_name} (draft=false)...")
+    publish_req = urllib.request.Request(
+        f"https://api.github.com/repos/xdr0p/stuttometer/releases/{release_id}",
+        data=json.dumps({"draft": False}).encode("utf-8"),
+        headers=headers,
+        method="PATCH"
+    )
+    with urllib.request.urlopen(publish_req, timeout=60) as pub_resp:
+        pub_data = json.loads(pub_resp.read().decode("utf-8", errors="replace"))
+        html_url = pub_data.get("html_url", html_url)
+
+    print(f"\n[DONE] Successfully published {tag_name} release to GitHub: {html_url}")
 
 
 def main():
@@ -532,7 +705,7 @@ def main():
     args = parser.parse_args()
 
     notes = args.notes.strip()
-    if notes and os.path.exists(notes):
+    if notes and os.path.isfile(notes):
         with open(notes, "r", encoding="utf-8") as f:
             notes = f.read().strip()
     elif notes:
@@ -570,28 +743,45 @@ def main():
 
     print(f"[INFO] Target version: v{target_ver} ({'DRY-RUN' if args.dry_run else 'APPLYING'})")
 
-    # Step 1: Update version in canonical files
-    print("\n=== Step 1: Updating Canonical Version Definitions ===")
-    for target in VERSION_TARGETS:
-        update_file_version(target, target_ver, dry_run=args.dry_run)
+    # Pre-flight validation
+    run_preflight_checks(target_ver, dry_run=args.dry_run, skip_push=args.skip_push)
 
-    # Step 2: Audit codebase to guarantee no hardcoded old versions remain
-    audit_codebase_for_stray_versions(current_ver, allow_stray=args.allow_stray_versions)
+    snapshots = None if args.dry_run else snapshot_version_targets()
+    try:
+        # Step 1: Update version in canonical files
+        print("\n=== Step 1: Updating Canonical Version Definitions ===")
+        for target in VERSION_TARGETS:
+            update_file_version(target, target_ver, dry_run=args.dry_run)
 
-    if args.dry_run:
-        print("\n[DRY-RUN] Version substitutions validated successfully.")
-        return
+        # Step 2: Audit codebase to guarantee no hardcoded old versions remain
+        audit_codebase_for_stray_versions(current_ver, allow_stray=args.allow_stray_versions)
 
-    # Step 3: Build and Test
-    if not args.skip_build:
-        print("\n=== Step 2: Compiling Release Configuration ===")
-        run_cmd("cmake --build build --config Release")
+        if args.dry_run:
+            print("\n[DRY-RUN] Version substitutions validated successfully.")
+            return
 
-        print("\n=== Step 3: Running Test Suite ===")
-        run_cmd("ctest --test-dir build -C Release --output-on-failure")
+        # Step 3: Build and Test
+        if not args.skip_build:
+            build_dir = os.path.join(ROOT_DIR, "build")
+            if not os.path.isdir(build_dir):
+                print("\n=== Configuring CMake (build/ missing) ===")
+                run_cmd(["cmake", "-S", ".", "-B", "build", "-A", "x64"])
 
-    # Step 4: Package Release Zip
-    package_release_zip(target_ver)
+            print("\n=== Step 2: Compiling Release Configuration ===")
+            run_cmd(["cmake", "--build", "build", "--config", "Release"])
+
+            print("\n=== Step 3: Running Test Suite ===")
+            run_cmd(["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"])
+
+        # Step 4: Package Release Zip
+        if args.skip_build and args.skip_push:
+            print("\n[PACKAGE] Skipping zip packaging (--skip-build --skip-push).")
+        else:
+            package_release_zip(target_ver)
+    except Exception:
+        if snapshots is not None:
+            rollback_version_targets(snapshots)
+        raise
 
     if args.skip_push:
         print(f"\n[LOCAL DONE] v{target_ver} updated and tested locally (--skip-push).")
@@ -603,7 +793,8 @@ def main():
     if args.title:
         commit_msg += f" - {args.title}"
 
-    run_cmd(["git", "add", "-u"])
+    version_files = [t["file"] for t in VERSION_TARGETS]
+    run_cmd(["git", "add", "--", *version_files])
     run_cmd(["git", "commit", "-m", commit_msg])
     tag_msg = f"Stuttometer v{target_ver}" + (f" - {args.title}" if args.title else "")
     run_cmd(["git", "tag", "-a", f"v{target_ver}", "-m", tag_msg])

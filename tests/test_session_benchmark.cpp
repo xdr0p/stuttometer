@@ -1749,6 +1749,86 @@ static void test_periodic_cache_invalidation_and_concurrency() {
     std::cout << "[TEST 42] PASSED\n";
 }
 
+static void test_phase4_benchmark_epoch_and_mode_floors() {
+    std::cout << "[TEST] Phase 4 SessionBenchmark: >262144 retention, post-reset freeze, PID pause filter, mode floors...\n";
+    using stuttometer::SessionBenchmark;
+    using stuttometer::PacingProfile;
+    using stuttometer::FrameTriggerMode;
+    using stuttometer::BindingFloorSource;
+    using stuttometer::PAUSE_CEILING_MS;
+    const uint64_t qpc_freq = 10'000'000ULL;
+
+    // 1. M-8: >262,144 frames retains exact total_frames and early max_frametime_ms
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(1000);
+        // First frame is a huge spike that will be overwritten in the ring
+        bm.ingest_frame(1000, 123.456, 1000);
+        constexpr uint64_t kExtra = SessionBenchmark::RING_CAPACITY + 50;
+        for (uint64_t i = 0; i < kExtra; ++i) {
+            bm.ingest_frame(1000, 8.0, 2000 + i * 80000ULL);
+        }
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == kExtra + 1);
+        STUTTO_ASSERT(std::abs(s.frametimes.max_frametime_ms - 123.456) < 0.01);
+    }
+
+    // 2. M-10: freeze_duration() on post-reset empty epoch does not latch stale end tick
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(1000);
+        bm.ingest_frame(1000, 10.0, 1000);
+        bm.reset();
+        bm.freeze_duration(); // empty epoch: must be a no-op
+        auto s_empty = bm.get_summary(false);
+        STUTTO_ASSERT(s_empty.duration_ms == 0.0);
+        STUTTO_ASSERT(s_empty.total_frames == 0);
+    }
+
+    // 3. L-7: dropped_pause_frames_ ignores unrelated PIDs
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(1000);
+        bm.ingest_frame(9999, PAUSE_CEILING_MS + 500.0, 1000); // wrong PID
+        STUTTO_ASSERT(bm.get_summary(false).dropped_pause_frames == 0);
+        bm.ingest_frame(1000, PAUSE_CEILING_MS + 500.0, 2000); // target PID
+        STUTTO_ASSERT(bm.get_summary(false).dropped_pause_frames == 1);
+    }
+
+    // 4. M-9: STATIC_ONLY / DYNAMIC_ONLY / HYBRID (lifted) cadence floor parity
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(1000);
+        for (int i = 0; i < 16; ++i) {
+            bm.ingest_frame(1000, 7.246, 1000 + static_cast<uint64_t>(i) * 72460ULL); // ~138 FPS
+        }
+        // 144 Hz vblank (~6.944ms) -> effective static threshold ~7.444ms < calculate_effective_static_threshold(7.246) (~7.746ms)
+        bm.set_pacing_context(PacingProfile::AUTO_ADAPTIVE, 6.944, 2.0, 4.0, FrameTriggerMode::HYBRID);
+        auto s_hyb = bm.get_summary(false);
+        STUTTO_ASSERT(s_hyb.binding_floor_source == BindingFloorSource::DYNAMIC);
+
+        bm.set_pacing_context(PacingProfile::AUTO_ADAPTIVE, 6.944, 2.0, 4.0, FrameTriggerMode::DYNAMIC_ONLY);
+        auto s_dyn = bm.get_summary(false);
+        STUTTO_ASSERT(s_dyn.binding_floor_source == BindingFloorSource::DYNAMIC);
+
+        bm.set_pacing_context(PacingProfile::AUTO_ADAPTIVE, 6.944, 2.0, 4.0, FrameTriggerMode::STATIC_ONLY);
+        auto s_stat = bm.get_summary(false);
+        STUTTO_ASSERT(s_stat.binding_floor_source == BindingFloorSource::STATIC);
+
+        // Borderline 59.9 FPS (16.695ms) @ 60 Hz (16.67ms) in HYBRID mode must stay STATIC (parity with evaluate_frame_pacing epsilon)
+        SessionBenchmark bm60(qpc_freq);
+        bm60.retarget(1000);
+        for (int i = 0; i < 16; ++i) {
+            bm60.ingest_frame(1000, 16.695, 1000 + static_cast<uint64_t>(i) * 166950ULL);
+        }
+        bm60.set_pacing_context(PacingProfile::AUTO_ADAPTIVE, 16.67, 2.0, 4.0, FrameTriggerMode::HYBRID);
+        auto s_60_hyb = bm60.get_summary(false);
+        STUTTO_ASSERT(s_60_hyb.binding_floor_source == BindingFloorSource::STATIC);
+    }
+
+    std::cout << "  -> Phase 4 SessionBenchmark regression tests PASSED.\n";
+}
+
 int main() {
     try {
         test_glass_smooth();
@@ -1793,8 +1873,9 @@ int main() {
         test_periodic_multi_seed_random_and_cooldown_fpr();
         test_periodic_period_boundaries_and_extreme_qpc();
         test_periodic_cache_invalidation_and_concurrency();
+        test_phase4_benchmark_epoch_and_mode_floors();
 
-        std::cout << "\nAll 42 Session Benchmark tests PASSED successfully!\n";
+        std::cout << "\nAll 43 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

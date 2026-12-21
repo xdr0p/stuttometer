@@ -54,7 +54,7 @@ cmake --build build --config Release
 - **Dynamic Display Refresh & VBlank Cadence:** Automatically queries the active monitor's physical refresh rate (Hz) and vblank interval (ms) via Win32 display APIs for the target game window, dynamically scaling Present stutter thresholds, DWM compositor glitch evaluations, and hardware SMI stall limits to the hardware cadence (e.g. 4.17 ms at 240 Hz, 6.94 ms at 144 Hz, 16.67 ms at 60 Hz).
 - **Hybrid Trigger Engine:** Tracks a zero-allocation rolling-mean frametime baseline with outlier quarantine and dynamic cadence adaptation to catch relative spikes (`--spike-multiplier`) and detects cadence variance ("judder"), the micro-stutters that never cross a fixed millisecond threshold. Static and dynamic trigger modes are also supported.
 - **Three-Tier Presentation Timing:**
-  - `Microsoft-Windows-DxgKrnl` (`MMIOFlip` / `FlipEvent` / `PresentStop`): hardware flip completion events (DirectX 12, Vulkan, DirectX 11).
+  - `Microsoft-Windows-DxgKrnl` (`MMIOFlip` / `FlipEvent`): hardware flip completion events (DirectX 12, Vulkan, DirectX 11).
   - `Microsoft-Windows-DXGI`: CPU-side Present submission latency to isolate API bottlenecks from GPU delivery stalls.
   - `Microsoft-Windows-Dwm-Core`: desktop compositor `SCHEDULE_GLITCH` (Task 17, Event ID 24) events with strict keyword/Event ID filtering and manifest validation. Rapid successive glitches within 50 ms use peak-retaining deduplication (`DWM_GLITCH_DEDUPLICATED` records go to NDJSON only).
 - **Audio Underrun Detection:** Subscribes to `Microsoft-Windows-Audio/GlitchDetection` (Channel 20, Task 123, keyword `0x0400000000000000`, Level 5) with TDH manifest validation and Event ID filtering (`26-49`), producing zero background event overhead during clean playback. Triggers on hardware/KS render glitches (`36, 37, 38, 44, 48, 49`) and target-process render overreads (`31, 32`); logs remaining GlitchDetection events (including capture/mic and closing marker `41`) to `--dump-events` NDJSON only. Active on `standard` and `full` provider tiers (disabled on `minimal`, or via `--no-audio` / GUI Settings).
@@ -101,7 +101,7 @@ Stuttometer is engineered for continuous background monitoring during active gam
 | :--- | ---:| :--- |
 | **Diagnostic Flight Recorder** | 16 MiB | 262,144 slots × 64 bytes (`Slot` cache-line aligned seqlocks; 16,777,216 bytes) |
 | **Session Benchmark Pacing Buffer** | 16 MiB | 262,144 slots × 64 bytes (`FrameSlot` cache-line aligned seqlocks; 16,777,216 bytes) |
-| **In-Flight Tracking Tables** | ~4 MB | 8 pre-allocated lock-free open-addressing hash tables + 2 single-threaded 8-way LRU set-associative caches |
+| **In-Flight Tracking Tables** | ~4 MB | 3 pre-allocated lock-free open-addressing hash tables + 9 single-threaded 8-way LRU set-associative caches |
 | **ETW Consumer Buffers & Win32 GUI** | ~8–10 MB | Kernel-mapped consumer pages (capped at 8 MB per session: 128 KB × 64 buffers, not all committed up front), GDI objects, and control state |
 | **Total Baseline Active Working Set** | **~48–50 MB** | Pre-allocated hot-path baseline; active GUI sessions dynamically retain up to 500 `DiagnosticReport` entries and up to 8 raw event windows (capped at 16 MiB total) as triggers accumulate |
 
@@ -272,7 +272,7 @@ Settings can be loaded from a JSON configuration file using `-c, --config <path>
 
 Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 - **Stdout Streaming (`--dump-events -`):** Emits newline-delimited JSON (NDJSON) to standard output. When active, all non-event diagnostic logging is redirected to `stderr`, and stdout is set to binary mode. Can be combined with `--output-dir <dir>` to capture per-trigger reports to disk while streaming raw events.
-- **Categorized Event Stream:** The stream captures all actionable stall categories (DXGI presents, DxgKrnl presents, audio glitches, DPC/ISR spikes, Disk I/O, context switches, DWM glitches, page faults, CPU throttling, antimalware scans, D3D12 PSO compilation, VRAM paging, and kernel memory allocations). High-frequency non-stall API trace events (such as per-draw D3D12 calls) are filtered to ensure high signal-to-noise ratio and zero consumer ring buffer saturation.
+- **Categorized Event Stream:** The stream captures all actionable stall categories (DXGI presents, DxgKrnl MMIOFlip/flip events, audio glitches, DPC/ISR spikes, Disk I/O, context switches, DWM glitches, page faults, CPU throttling, antimalware scans, D3D12 PSO compilation, VRAM paging, and kernel memory allocations). High-frequency non-stall API trace events (such as per-draw D3D12 calls) are filtered to ensure high signal-to-noise ratio and zero consumer ring buffer saturation.
 - **Filtered Trigger Diagnostics (`cat: "TRIGGER_FILTERED"`):** Sub-threshold triggers (below `--min-report-severity` or dropped by vblank floors) are recorded into a dedicated lock-free MPSC ring and streamed as category 20 (`TRIGGER_FILTERED`), enabling empirical tuning and calibration without state-machine report noise.
 - **NDJSON Schema (v3):**
   ```json
@@ -301,7 +301,8 @@ Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
 
 - `--export-csv <path>` writes the retained frame pacing timeline in RFC 4180 CRLF format.
 - When `--output-dir <dir>` is specified (default `--auto-save-mode per_trigger`), Stuttometer automatically writes both `stutto_report_<count>_<qpc>.json` (Diagnostic Report JSON Schema v1.6) and `stutto_pacing_<count>_<qpc>.csv` for every trigger, applying an automated 100-file rolling retention cap per prefix. DiagnosticReport (v1.6) and BenchmarkSummary (v1.5) version independently as a matter of policy.
-- When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS_<pid>.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, optional user annotation (`context`/`verdict`/`note`), and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1).
+- When `--auto-save-mode session_bundle` (with `--output-dir <dir>`) or `--session-file <path>` is specified, Stuttometer streams an incremental, crash-safe JSONL session bundle (`stutto_session_YYYYMMDD_HHMMSS_<pid>.jsonl` with a 20-file rolling retention cap in directory mode), flushing each report line immediately and appending a summary line on clean exit. In the GUI, **Export JSON** exports the in-memory session history, `BenchmarkSummary`, `os_build`, `config_snapshot`, and retained raw event windows for the last 8 triggers into a single JSON feedback bundle (`session_schema` v1.1). *(User annotations are supported by the schema/CLI format and are not currently exposed in the GUI Export JSON action.)*
+- When `--output <path>` or `--export-csv <path>` is specified without `--output-dir` (and `--max-reports` is not 1), Stuttometer emits an overwrite notice to `stderr`, warning that the file will be overwritten with the latest report or timeline on each subsequent trigger.
 - **Contributing Traces & Feedback:** See [Help Calibrate Stuttometer](#help-calibrate-stuttometer-send-a-trace) below.
 
 ---
@@ -316,7 +317,6 @@ Because games, GPUs, and monitor setups vary widely, real-world feedback bundles
    - Open the [**New Issue page**](https://github.com/xdr0p/stuttometer/issues/new/choose) (or go to the **Issues** tab at the top of the repo → **New issue**).
    - Pick **False Positive (Menu / Loading)**, **Missed Stutter**, or **ETW Error / Crash**.
    - **Drag and drop** your `stutto_session_*.json` file into the comment box and mention which stutter(s) were wrong (e.g., *"Stutter #2 and #3 were opening the map"*). *(If attaching a `--dump-events` `.ndjson` log, zip it or rename `.ndjson` to `.txt` so GitHub accepts the upload.)*
-- When `--output <path>` or `--export-csv <path>` is specified without `--output-dir` (and `--max-reports` is not 1), Stuttometer emits an overwrite notice to `stderr`, warning that the file will be overwritten with the latest report or timeline on each subsequent trigger.
 
 ### Exit Codes
 

@@ -73,7 +73,7 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
     // In DWM-composed borderless mode, flips originate from DWM/System (PID 4) and are filtered here;
     // DXGI_PRESENT_STUTTER and DWM_GLITCH handle composed presentation.
     const uint32_t dwm_pid = cached_dwm_pid_.load(std::memory_order_relaxed);
-    if (ctx.pid == 4 || (dwm_pid != 0 && ctx.pid == dwm_pid)) {
+    if (ctx.pid == 0 || ctx.pid == 4 || ctx.pid == 0xFFFFFFFFU || (dwm_pid != 0 && ctx.pid == dwm_pid)) {
         return;
     }
 

@@ -29,20 +29,28 @@ namespace sound_tuning {
 
 // Pure Tone Synthesizer for High-Precision Audio Cues (Zero disk files, zero latency, in-memory WASAPI/PlaySound)
 std::vector<uint8_t> generate_sine_wav(float freq_hz, float duration_sec, float volume) {
+    if (!std::isfinite(freq_hz) || !std::isfinite(duration_sec) || !std::isfinite(volume)) {
+        return {};
+    }
     if (freq_hz <= 0.0f || duration_sec <= 0.0f || volume <= 0.0f) {
         return {};
     }
+    duration_sec = std::min(duration_sec, 60.0f);
     volume = std::clamp(volume, 0.0f, 1.0f);
 
-    uint32_t sample_rate = sound_tuning::SAMPLE_RATE_HZ;
-    uint32_t total_samples = static_cast<uint32_t>(sample_rate * duration_sec);
+    const uint32_t sample_rate = sound_tuning::SAMPLE_RATE_HZ;
+    const size_t total_samples = static_cast<size_t>(static_cast<double>(sample_rate) * static_cast<double>(duration_sec));
     if (total_samples == 0) {
         return {};
     }
-    uint32_t data_size = total_samples * sizeof(int16_t);
-    uint32_t overall_size = 36 + data_size;
+    const size_t data_size_sz = total_samples * sizeof(int16_t);
+    if (data_size_sz > static_cast<size_t>(UINT32_MAX - 44U)) {
+        return {};
+    }
+    const uint32_t data_size = static_cast<uint32_t>(data_size_sz);
+    const uint32_t overall_size = 36U + data_size;
 
-    std::vector<uint8_t> buffer(44 + data_size);
+    std::vector<uint8_t> buffer(static_cast<size_t>(44) + data_size_sz);
     uint8_t* p = buffer.data();
 
     // RIFF Header
@@ -72,20 +80,20 @@ std::vector<uint8_t> generate_sine_wav(float freq_hz, float duration_sec, float 
     std::memcpy(p + 40, &data_size, 4);
 
     int16_t* samples = reinterpret_cast<int16_t*>(p + 44);
-    uint32_t fade_samples = std::min(static_cast<uint32_t>(sample_rate * sound_tuning::FADE_FRACTION), total_samples / 2); // anti-click fade envelope
+    const size_t fade_samples = std::min(static_cast<size_t>(sample_rate * sound_tuning::FADE_FRACTION), total_samples / 2); // anti-click fade envelope
 
     constexpr float pi = std::numbers::pi_v<float>;
 
-    for (uint32_t i = 0; i < total_samples; ++i) {
+    for (size_t i = 0; i < total_samples; ++i) {
         float gain = 1.0f;
         if (i < fade_samples) {
-            gain = static_cast<float>(i) / fade_samples;
+            gain = static_cast<float>(i) / static_cast<float>(fade_samples);
         } else if (i > total_samples - fade_samples) {
-            gain = static_cast<float>(total_samples - i) / fade_samples;
+            gain = static_cast<float>(total_samples - i) / static_cast<float>(fade_samples);
         }
-        float t = static_cast<float>(i) / sample_rate;
+        float t = static_cast<float>(i) / static_cast<float>(sample_rate);
         float sample_val = std::sin(2.0f * pi * freq_hz * t);
-        float decayed_gain = gain * (1.0f - sound_tuning::DECAY_STRENGTH * (static_cast<float>(i) / total_samples));
+        float decayed_gain = gain * (1.0f - sound_tuning::DECAY_STRENGTH * (static_cast<float>(i) / static_cast<float>(total_samples)));
         int16_t sample_i16 = static_cast<int16_t>(sample_val * decayed_gain * volume * 32767.0f);
         samples[i] = sample_i16;
     }

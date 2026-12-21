@@ -122,12 +122,15 @@ SessionBundleWriter::~SessionBundleWriter() {
 }
 
 std::filesystem::path SessionBundleWriter::make_session_filename(const std::filesystem::path& dir) {
+    static std::atomic<uint64_t> filename_seq{0};
 #ifdef _WIN32
     const int pid = _getpid();
 #else
     const int pid = static_cast<int>(getpid());
 #endif
-    const std::string name = "stutto_session_" + format_utc_filename_stamp() + "_" + std::to_string(pid) + ".jsonl";
+    const uint64_t seq = filename_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string name = "stutto_session_" + format_utc_filename_stamp() + "_" +
+                             std::to_string(pid) + "_" + std::to_string(seq) + ".jsonl";
     return dir / name;
 }
 
@@ -154,10 +157,19 @@ bool SessionBundleWriter::open(
     }
 
     bool needs_header = true;
+    bool needs_leading_newline = false;
     if (std::filesystem::exists(file_path, ec) && !ec) {
         const auto sz = std::filesystem::file_size(file_path, ec);
         if (!ec && sz > 0) {
             needs_header = false;
+            std::ifstream check(file_path, std::ios::in | std::ios::binary);
+            if (check.is_open()) {
+                check.seekg(-1, std::ios::end);
+                char last_byte = 0;
+                if (check.get(last_byte) && last_byte != '\n') {
+                    needs_leading_newline = true;
+                }
+            }
         }
     }
 
@@ -166,6 +178,18 @@ bool SessionBundleWriter::open(
         redact_ = false;
         redact_addresses_ = false;
         return false;
+    }
+
+    if (needs_leading_newline) {
+        file_ << '\n';
+        file_.flush();
+        if (!file_.good()) {
+            close();
+            remapper_ = IdRemapper{};
+            redact_ = false;
+            redact_addresses_ = false;
+            return false;
+        }
     }
 
     path_ = file_path;
@@ -278,7 +302,7 @@ std::string sanitize_vocab(std::string_view val, const char* const* allowed, siz
     return "unsure";
 }
 
-nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
+nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann, bool redact, IdRemapper* remapper) {
     static constexpr const char* CONTEXT_VOCAB[] = {
         "gameplay", "loading", "menu", "alt_tab", "transition_other", "unsure"
     };
@@ -287,17 +311,21 @@ nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
     };
 
     std::string clean_note;
-    clean_note.reserve((std::min)(ann.note.size(), size_t{200}));
+    clean_note.reserve(ann.note.size());
     for (unsigned char c : ann.note) {
         if (c == '\r' || c == '\n' || c == '\t') {
             clean_note.push_back(' ');
-        } else if (c >= 0x20) {
+        } else if (c >= 0x20 && c != 0x7F) {
             clean_note.push_back(static_cast<char>(c));
         }
-        if (clean_note.size() >= 200) break;
     }
-    // Trim any incomplete trailing UTF-8 sequence caused by the 200-byte cap
-    if (!clean_note.empty()) {
+    clean_note = redact_paths_and_usernames_in_text(clean_note);
+    if (redact && remapper) {
+        clean_note = remapper->remap_text(clean_note);
+    }
+    if (clean_note.size() > 200) {
+        clean_note.resize(200);
+        // Trim any incomplete trailing UTF-8 sequence caused by the 200-byte cap
         size_t len = clean_note.size();
         size_t cont = 0;
         while (len > 0 && (static_cast<unsigned char>(clean_note[len - 1]) & 0xC0u) == 0x80u) {
@@ -318,7 +346,6 @@ nlohmann::json sanitize_annotation_json(const BundleAnnotation& ann) {
             clean_note.clear();
         }
     }
-    clean_note = redact_paths_and_usernames_in_text(clean_note);
 
     return {
         {"context", sanitize_vocab(ann.context, CONTEXT_VOCAB, sizeof(CONTEXT_VOCAB) / sizeof(CONTEXT_VOCAB[0]))},
@@ -356,6 +383,10 @@ nlohmann::json serialize_raw_record_v2(const EtwEventRecord& rec, bool redact, I
                    cat == EventCategory::DISK ||
                    cat == EventCategory::PAGE_FAULT) {
             payload_u64 = 0;
+        } else if (cat == EventCategory::DXGKRNL_MMIOFLIP ||
+                   cat == EventCategory::D3D12_PSO_CREATE ||
+                   cat == EventCategory::DXGI) {
+            aux = 0;
         }
     }
 
@@ -406,7 +437,7 @@ bool SessionBundleExporter::export_session_to_stream(
     out << "  \"redacted\": " << (redact ? "true" : "false") << ",\n";
     if (annotation != nullptr) {
         out << "  \"annotation\": "
-            << sanitize_annotation_json(*annotation).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
+            << sanitize_annotation_json(*annotation, redact, redact ? &remapper : nullptr).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
             << ",\n";
     }
     if (config_snapshot != nullptr) {

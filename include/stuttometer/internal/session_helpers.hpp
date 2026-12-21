@@ -133,7 +133,7 @@ inline void save_per_trigger_reports(
     if (reporter.save_to_file(report, dir / json_name, redact, remapper)) {
         rotate_directory_by_prefix(dir, "stutto_report_", ".json", 100);
     } else {
-        std::cerr << log_prefix << "Failed to write report to '" << (dir / json_name).generic_string() << "'\n";
+        std::cerr << log_prefix << "Failed to write report to '" << utf16_to_utf8((dir / json_name).native()) << "'\n";
     }
     const std::string csv_name = "stutto_pacing_" + std::to_string(report_count + 1) + "_" + std::to_string(current_qpc) + ".csv";
     if (csv::export_to_file(report, dir / csv_name)) {

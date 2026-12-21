@@ -105,13 +105,24 @@ LRESULT CALLBACK OsdToast::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             return 0;
         }
 
+        case WM_CLOSE:
+            toast->hide();
+            return 0;
+
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            toast->hwnd_ = nullptr;
+            toast->timer_id_ = 0;
+            toast->state_ = State::HIDDEN;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
         case WM_DPICHANGED: {
+            if (toast->updating_position_) {
+                return 0; // Ignore double-scaled prc triggered by our own SetWindowPos
+            }
             UINT new_dpi = HIWORD(wParam);
             toast->recreate_fonts(new_dpi);
-            auto* prc = reinterpret_cast<RECT*>(lParam);
-            SetWindowPos(hwnd, HWND_TOPMOST, prc->left, prc->top,
-                         prc->right - prc->left, prc->bottom - prc->top,
-                         SWP_NOACTIVATE | SWP_NOZORDER);
+            toast->update_position(toast->last_position_, toast->last_target_pid_);
             InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
@@ -333,14 +344,21 @@ void OsdToast::update_position(OsdPosition position, uint32_t target_pid) noexce
     try {
         if (!hwnd_) return;
 
+        last_position_ = position;
+        last_target_pid_ = target_pid;
+
         HWND hTarget = (target_pid != 0) ? find_process_main_window(target_pid) : GetForegroundWindow();
         if (!hTarget) hTarget = GetDesktopWindow();
         HMONITOR hMon = MonitorFromWindow(hTarget, MONITOR_DEFAULTTONEAREST);
 
         MONITORINFO mi{};
         mi.cbSize = sizeof(MONITORINFO);
-        GetMonitorInfoW(hMon, &mi);
-        RECT work_area = mi.rcWork;
+        RECT work_area{};
+        if (hMon && GetMonitorInfoW(hMon, &mi)) {
+            work_area = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
+        }
 
         UINT dpi = query_monitor_dpi(hMon, hwnd_);
         if (dpi != current_dpi_ || font_scale_ != g_ui_scale) {
@@ -372,6 +390,11 @@ void OsdToast::update_position(OsdPosition position, uint32_t target_pid) noexce
                 break;
         }
 
+        struct PositionGuard {
+            bool& flag;
+            explicit PositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~PositionGuard() noexcept { flag = false; }
+        } pos_guard(updating_position_);
         SetWindowPos(hwnd_, HWND_TOPMOST, x, y, toast_w, toast_h, SWP_NOACTIVATE);
     } catch (...) {
     }
@@ -428,7 +451,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         SetTextColor(mem_dc, col_text_pri);
 
         std::wstring proc_w = utf8_to_wide(current_data_.process_name);
-        RECT rc_proc = { pad_left, r1_top, width - callout_w - scale_px(8, dpi), r1_bot };
+        RECT rc_proc = { pad_left, r1_top, (std::max)(pad_left, width - pad_right - callout_w - scale_px(8, dpi)), r1_bot };
         DrawTextW(mem_dc, proc_w.c_str(), -1, &rc_proc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         // Nit 2 Fix: OSD Duration Display for Audio Glitch vs Stutter

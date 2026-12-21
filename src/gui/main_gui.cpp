@@ -36,6 +36,7 @@ namespace stuttometer::gui {
 
 static HWND g_h_sev_tooltip = nullptr;
 static std::wstring g_sev_tooltip_text;
+static bool g_browse_dialog_open = false;
 
 static void update_severity_filter_tooltip() {
     const ReportSeverity active_min_sev = g_settings_config.min_report_severity;
@@ -108,6 +109,9 @@ static std::wstring get_status_bar_text() {
 
 static std::wstring get_trigger_mode_text() {
     if (g_settings_config.frame_trigger_mode == FrameTriggerMode::STATIC_ONLY) {
+        if (!g_settings_config.present_threshold_manual) {
+            return L"Trigger Mode: Static (Auto Floor)";
+        }
         int fps_val = static_cast<int>(std::round((g_settings_config.present_threshold_ms > 0.0) ? (1000.0 / g_settings_config.present_threshold_ms) : 60.0));
         return L"Trigger Mode: Static (" + std::to_wstring(fps_val) + L" FPS Floor)";
     }
@@ -1476,12 +1480,15 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         ShowBenchmarkView(hwnd, g_controller->get_session_benchmark(), g_settings_config.redact, []() {
                             return g_controller && g_controller->is_capturing();
                         });
+                        if (!IsWindow(hwnd)) return 0;
                     }
                     break;
                 }
 
                 case IDC_BTN_SETTINGS: {
+                    if (g_controller && g_controller->is_busy()) break;
                     ShowSettingsDialog(hwnd);
+                    if (!IsWindow(hwnd)) return 0;
                     update_severity_filter_tooltip();
                     if (g_h_sev_tooltip) {
                         SendMessageW(g_h_sev_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
@@ -1547,7 +1554,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         pDlg->SetFileTypes(ARRAYSIZE(filters), filters);
                         pDlg->SetTitle(L"Select Target Executable");
 
+                        struct BrowseDialogGuard {
+                            bool& flag;
+                            explicit BrowseDialogGuard(bool& f) noexcept : flag(f) { flag = true; }
+                            ~BrowseDialogGuard() noexcept { flag = false; }
+                        } browse_guard(g_browse_dialog_open);
                         if (SUCCEEDED(pDlg->Show(hwnd))) {
+                            if (!IsWindow(hwnd)) {
+                                pDlg->Release();
+                                return 0;
+                            }
                             IShellItem* pItem = nullptr;
                             if (SUCCEEDED(pDlg->GetResult(&pItem))) {
                                 PWSTR pszPath = nullptr;
@@ -1567,33 +1583,35 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                                     }
 
                                     // Synchronously update combo selection immediately so the user sees it selected
-                                    std::wstring browsed_w = utf8_to_wstring(g_browsed_target_process_name);
-                                    int match_idx = CB_ERR;
-                                    int count = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCOUNT, 0, 0));
-                                    for (int i = 0; i < count; ++i) {
-                                        LPARAM data = SendMessageW(g_h_combo_process, CB_GETITEMDATA, i, 0);
-                                        if (data >= 0 && data < static_cast<LPARAM>(g_cached_processes.size())) {
-                                            if (_wcsicmp(g_cached_processes[data].name.c_str(), browsed_w.c_str()) == 0) {
-                                                match_idx = i;
-                                                break;
+                                    if (g_h_combo_process && IsWindow(g_h_combo_process)) {
+                                        std::wstring browsed_w = utf8_to_wstring(g_browsed_target_process_name);
+                                        int match_idx = CB_ERR;
+                                        int count = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCOUNT, 0, 0));
+                                        for (int i = 0; i < count; ++i) {
+                                            LPARAM data = SendMessageW(g_h_combo_process, CB_GETITEMDATA, i, 0);
+                                            if (data >= 0 && data < static_cast<LPARAM>(g_cached_processes.size())) {
+                                                if (_wcsicmp(g_cached_processes[data].name.c_str(), browsed_w.c_str()) == 0) {
+                                                    match_idx = i;
+                                                    break;
+                                                }
+                                            } else if (data == -2) {
+                                                // Existing synthetic entry
+                                                SendMessageW(g_h_combo_process, CB_DELETESTRING, i, 0);
+                                                --count;
+                                                --i;
                                             }
-                                        } else if (data == -2) {
-                                            // Existing synthetic entry
-                                            SendMessageW(g_h_combo_process, CB_DELETESTRING, i, 0);
-                                            --count;
-                                            --i;
                                         }
+                                        if (match_idx != CB_ERR) {
+                                            SendMessageW(g_h_combo_process, CB_SETCURSEL, match_idx, 0);
+                                        } else {
+                                            // Insert synthetic entry right after "All Processes" (index 1)
+                                            int ins_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_INSERTSTRING, 1,
+                                                reinterpret_cast<LPARAM>(browsed_w.c_str())));
+                                            SendMessageW(g_h_combo_process, CB_SETITEMDATA, ins_idx, static_cast<LPARAM>(-2));
+                                            SendMessageW(g_h_combo_process, CB_SETCURSEL, ins_idx, 0);
+                                        }
+                                        InvalidateRect(g_h_combo_process, NULL, TRUE);
                                     }
-                                    if (match_idx != CB_ERR) {
-                                        SendMessageW(g_h_combo_process, CB_SETCURSEL, match_idx, 0);
-                                    } else {
-                                        // Insert synthetic entry right after "All Processes" (index 1)
-                                        int ins_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_INSERTSTRING, 1,
-                                            reinterpret_cast<LPARAM>(browsed_w.c_str())));
-                                        SendMessageW(g_h_combo_process, CB_SETITEMDATA, ins_idx, static_cast<LPARAM>(-2));
-                                        SendMessageW(g_h_combo_process, CB_SETCURSEL, ins_idx, 0);
-                                    }
-                                    InvalidateRect(g_h_combo_process, NULL, TRUE);
 
                                     auto cfg = read_gui_config();
                                     if (g_controller) {
@@ -1619,7 +1637,14 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                         // If already waiting, don't restart watcher unnecessarily.
                         if (data != -2) {
                             // User picked a real process or All Processes: clear browsed target
+                            // and synchronously remove any orphaned synthetic (-2) combo entry
                             clear_browsed_target();
+                            int count = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCOUNT, 0, 0));
+                            for (int i = count - 1; i >= 0; --i) {
+                                if (SendMessageW(g_h_combo_process, CB_GETITEMDATA, i, 0) == -2) {
+                                    SendMessageW(g_h_combo_process, CB_DELETESTRING, i, 0);
+                                }
+                            }
                             if (g_controller && !g_controller->is_capturing()) {
                                 g_controller->enumerate_graphical_processes_async();
                             }
@@ -1808,6 +1833,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_HOTKEY: {
+            if (g_browse_dialog_open) {
+                return 0; // Ignore hotkey while Browse file dialog is open
+            }
             if (g_h_settings_dlg != nullptr && IsWindow(g_h_settings_dlg)) {
                 return 0; // Ignore hotkey while modal settings dialog is active (intentionally kept active during live Benchmark view)
             }
@@ -1826,7 +1854,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         // Custom Stuttometer Notifications
         case WM_STUTTO_STATE_CHANGE: {
-            auto state = static_cast<GuiSessionState>(wParam);
+            const auto state = g_controller
+                ? g_controller->current_state()
+                : static_cast<GuiSessionState>(wParam);
             update_session_ui_state(state);
             return 0;
         }
@@ -2023,6 +2053,28 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_NCDESTROY: {
+            // Clear global window handles after all child windows are destroyed
+            g_hwnd_main = nullptr;
+            g_h_settings_dlg = nullptr;
+            g_h_sev_tooltip = nullptr;
+            g_h_lbl_target = nullptr;
+            g_h_combo_process = nullptr;
+            g_h_btn_browse_target = nullptr;
+            g_h_lbl_sev_filter = nullptr;
+            g_h_combo_sev_filter = nullptr;
+            g_h_btn_start = nullptr;
+            g_h_btn_stop = nullptr;
+            g_h_btn_settings = nullptr;
+            g_h_btn_session_summary = nullptr;
+            g_h_btn_clear = nullptr;
+            g_h_btn_export = nullptr;
+            g_h_btn_copy = nullptr;
+            g_h_btn_export_card = nullptr;
+            g_h_btn_copy_card = nullptr;
+            g_h_list_stutters = nullptr;
+            g_h_edit_inspector = nullptr;
+            g_h_list_header = nullptr;
+
             // Destroy cached GDI objects & fonts after all child windows are destroyed
             g_theme.destroy();
             destroy_theme_fonts();

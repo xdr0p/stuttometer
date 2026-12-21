@@ -239,30 +239,41 @@ void update_metrics_text() {
 GuiConfig read_gui_config() {
     GuiConfig cfg = g_settings_config;
 
+    auto is_pid_alive = [](uint32_t pid) noexcept -> bool {
+        if (pid == 0) return false;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) return false;
+        DWORD exit_code = 0;
+        const bool alive = GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE;
+        CloseHandle(hProc);
+        return alive;
+    };
+
     // Browsed target takes precedence when set (CBN_SELCHANGE clears it on
     // any deliberate non-synthetic combo selection). Prefer this over combo
     // itemData to remain race-free while an async combo refresh is in flight.
     if (!g_browsed_target_process_name.empty()) {
         for (const auto& p : g_cached_processes) {
             if (matches_process_name(wstring_to_utf8(p.name), g_browsed_target_process_name)) {
-                cfg.target_pid = p.pid;
+                cfg.target_pid = is_pid_alive(p.pid) ? p.pid : 0;
                 cfg.target_process_name = wstring_to_utf8(p.name);
                 return cfg;
             }
         }
-        // Target not currently running — armed waiting mode.
+        // Target not currently running - armed waiting mode.
         cfg.target_pid = 0;
         cfg.target_process_name = g_browsed_target_process_name;
         return cfg;
     }
 
-    // No browsed target — use combo selection.
+    // No browsed target - use combo selection.
     if (g_h_combo_process && IsWindow(g_h_combo_process)) {
         int cur_sel = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCURSEL, 0, 0));
         if (cur_sel > 0) {
             LRESULT data = SendMessageW(g_h_combo_process, CB_GETITEMDATA, cur_sel, 0);
             if (data >= 0 && data < static_cast<LRESULT>(g_cached_processes.size())) {
-                cfg.target_pid = g_cached_processes[data].pid;
+                const uint32_t cached_pid = g_cached_processes[data].pid;
+                cfg.target_pid = is_pid_alive(cached_pid) ? cached_pid : 0;
                 cfg.target_process_name = wstring_to_utf8(g_cached_processes[data].name);
             }
         } else if (cur_sel == 0) {

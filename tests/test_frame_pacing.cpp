@@ -2,6 +2,8 @@
 #include "test_alloc_guard.hpp"
 #include "stuttometer/frame_pacing_tracker.hpp"
 #include "stuttometer/fixed_table.hpp"
+#include "stuttometer/flight_recorder.hpp"
+#include "stuttometer/session_benchmark.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <iostream>
@@ -120,6 +122,10 @@ static void test_evaluate_frame_pacing_zero_allocations() {
         stuttometer::PacingProfile::AUTO_ADAPTIVE, 5);
 
     STUTTO_ASSERT(!guard.detected());
+    // Assert final stats outputs so MSVC /O2 cannot dead-code-eliminate hot-path calls.
+    STUTTO_ASSERT(stats.sample_count == 1);
+    STUTTO_ASSERT(stats.last_frame_timestamp_qpc == qpc);
+    STUTTO_ASSERT(stats.sum_dur_us > 0);
     std::cout << "  -> evaluate_frame_pacing zero-allocation check PASSED.\n";
 }
 
@@ -164,7 +170,9 @@ static void test_table_update_upsert_concurrency() {
     stuttometer::RollingFrameStats result_stats{};
     bool found = table.lookup(STREAM_KEY, result_stats);
     STUTTO_ASSERT(found);
-    STUTTO_ASSERT(result_stats.sample_count > 0);
+    // 2 of 8 threads contend on STREAM_KEY (t % 4 == 0), 2000 frames each + initial sum_dur_us=1
+    STUTTO_ASSERT(result_stats.sample_count == 4000);
+    STUTTO_ASSERT(result_stats.sum_dur_us == 40001);
     std::cout << "  -> Concurrent atomic RMW updates completed without data races or corruption.\n";
 }
 
@@ -2780,8 +2788,87 @@ int main() {
             std::cout << "  -> Periodic 144 FPS hitch non-promotion PASSED (stutters=" << stutter_count << ").\n";
         }
 
+        // Phase 2 Step B (M-2): Reflex 138 FPS @ 144 Hz lifts cleanly without breaking 60 FPS @ 60 Hz
+        {
+            std::cout << "[TEST] Verifying Reflex 138 FPS @ 144 Hz HYBRID ceiling lift (M-2)...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+            stuttometer::RollingFrameStats stats{};
+            stuttometer::reset_frame_stats(stats, 1000);
+            uint64_t qpc = 1000000ULL;
+            const double vblank_144_ms = 1000.0 / 144.0; // ~6.944 ms
+            const double eff_144 = stuttometer::calculate_effective_static_threshold(vblank_144_ms); // ~7.444 ms
+            const double reflex_frame_ms = 1000.0 / 138.0; // ~7.246 ms
+
+            for (int i = 0; i < 64; ++i) {
+                qpc += stuttometer::ms_to_qpc_delta(reflex_frame_ms, qpc_freq);
+                auto r = stuttometer::evaluate_frame_pacing(
+                    stats, reflex_frame_ms, qpc, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    stuttometer::DEFAULT_SPIKE_MULTIPLIER, stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+                    true, stuttometer::pacing_tuning::DEFAULT_JUDDER_SWING_RATIO, eff_144,
+                    stuttometer::PacingProfile::AUTO_ADAPTIVE
+                );
+                STUTTO_ASSERT(!r.is_stutter);
+            }
+            // Normal jitter frame (7.6 ms > eff_144 7.444 ms) must NOT false-trigger STATIC_THRESHOLD
+            qpc += stuttometer::ms_to_qpc_delta(7.6, qpc_freq);
+            auto r_jitter = stuttometer::evaluate_frame_pacing(
+                stats, 7.6, qpc, qpc_freq,
+                stuttometer::FrameTriggerMode::HYBRID,
+                stuttometer::DEFAULT_SPIKE_MULTIPLIER, stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+                true, stuttometer::pacing_tuning::DEFAULT_JUDDER_SWING_RATIO, eff_144,
+                stuttometer::PacingProfile::AUTO_ADAPTIVE
+            );
+            STUTTO_ASSERT(!r_jitter.is_stutter);
+            std::cout << "  -> Reflex 138 FPS @ 144 Hz zero false STATIC_THRESHOLD PASSED.\n";
+        }
+
+        // Phase 2 Step B (L-2): Non-positive / non-finite durations rejected by on_dxgi_present
+        {
+            std::cout << "[TEST] Verifying on_dxgi_present rejects NaN, 0.0, and -1.0 (L-2)...\n";
+            stuttometer::TriggerConfig cfg{};
+            cfg.target_pid = 1234;
+            stuttometer::TriggerEngine engine(cfg, 10000000ULL);
+            const uint64_t t0 = 50000000ULL;
+            STUTTO_ASSERT(!engine.on_dxgi_present(1234, 1, std::numeric_limits<double>::quiet_NaN(), t0, 1, 0));
+            STUTTO_ASSERT(!engine.on_dxgi_present(1234, 1, std::numeric_limits<double>::infinity(), t0 + 1000, 1, 0));
+            STUTTO_ASSERT(!engine.on_dxgi_present(1234, 1, 0.0, t0 + 2000, 1, 0));
+            STUTTO_ASSERT(!engine.on_dxgi_present(1234, 1, -1.0, t0 + 3000, 1, 0));
+            STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+            STUTTO_ASSERT(!engine.has_pacing_entry_for_test(1));
+            std::cout << "  -> on_dxgi_present non-positive/non-finite rejection PASSED.\n";
+        }
+
         std::cout << "\n>>> ALL 47 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
         test_evaluate_frame_pacing_zero_allocations();
+        {
+            std::cout << "[TEST] Verifying FlightRecorder::push, FixedInFlightTable, and SessionBenchmark::ingest_frame perform zero heap allocations...\n";
+            stuttometer::FlightRecorder recorder(64);
+            stuttometer::FixedInFlightTable<uint64_t, 64> table;
+            stuttometer::SessionBenchmark benchmark(10000000ULL);
+
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = 123456ULL;
+            rec.pid = 1234;
+            rec.duration_us = 16667;
+            uint64_t out_val = 0;
+
+            {
+                stuttometer::test::ScopedNoAllocGuard guard;
+                recorder.push(rec);
+                table.insert(42ULL, 999ULL);
+                const bool ok_lookup = table.lookup(42ULL, out_val);
+                table.upsert(42ULL, 0ULL, [](uint64_t& v) { ++v; });
+                const bool ok_erase = table.find_and_erase(42ULL, out_val);
+                benchmark.ingest_frame(1234, 16.667, 123456ULL);
+                STUTTO_ASSERT(!guard.detected());
+                STUTTO_ASSERT(ok_lookup);
+                STUTTO_ASSERT(ok_erase);
+                STUTTO_ASSERT(out_val == 1000ULL);
+            }
+            STUTTO_ASSERT(recorder.current_head() == 1);
+            std::cout << "  -> Hot-path zero-allocation check (FlightRecorder, FixedInFlightTable, SessionBenchmark) PASSED.\n";
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "\n[TEST FAILED] Exception: " << e.what() << "\n";

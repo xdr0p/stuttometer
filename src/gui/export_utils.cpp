@@ -156,6 +156,9 @@ void export_session_bundle(HWND hwnd) {
     wchar_t filename_buf[MAX_PATH]{};
     wcsncpy_s(filename_buf, default_name.c_str(), _TRUNCATE);
     if (prompt_save_file(hwnd, L"JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0", L"json", filename_buf)) {
+        if (!IsWindow(hwnd)) {
+            return;
+        }
         const std::filesystem::path out_path(filename_buf);
         const bool effective_redact = redact ||
             std::any_of(reports.begin(), reports.end(),
@@ -202,6 +205,9 @@ void export_selected_report_card(HWND hwnd) {
     const DiagnosticReport report_copy = *item.report;
     wchar_t filename_buf[MAX_PATH] = L"stutto_card.png";
     if (prompt_save_file(hwnd, L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0", L"png", filename_buf)) {
+        if (!IsWindow(hwnd)) {
+            return;
+        }
         CardRenderOptions opts;
         opts.redact = g_settings_config.redact;
         bool ok = CardRenderer::save_card_to_png(report_copy, std::filesystem::path(filename_buf), opts);

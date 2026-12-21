@@ -372,10 +372,12 @@ static void test_ndjson_rotation_failure_dropped_records() {
     rec.qpc_timestamp = 1;
     writer->push(rec);
 
-    // Wait until 1st record is written
-    while (writer->written_records() == 0) {
+    // Wait until 1st record is written (bounded deadline to prevent infinite spin)
+    const auto first_rec_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (writer->written_records() == 0 && std::chrono::steady_clock::now() < first_rec_deadline) {
         std::this_thread::yield();
     }
+    STUTTO_ASSERT(writer->written_records() >= 1);
 
     // Mark file as read-only so that when rotation closes and reopens with "wb", _wfopen will fail with access denied
 #ifdef _WIN32
@@ -793,6 +795,58 @@ static void test_ndjson_rotation_rename_failure_and_io_errors() {
     std::cout << "  -> NdjsonWriter rotation rename failure, 2x cap & io_errors (C3-9) PASSED.\n";
 }
 
+static void test_phase6_meta_exception_and_concurrent_stop() {
+    std::cout << "[TEST] Verifying Phase 6 NdjsonWriter meta exception safety (M-13) & concurrent stop join (L-11)...\n";
+    const std::filesystem::path test_dir = std::filesystem::temp_directory_path() / "stuttometer_test_phase6_ndjson";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+
+    // 1. Throwing meta_source_ must not terminate the process; io_errors() increments cleanly
+    {
+        const auto p = test_dir / "throw_meta.ndjson";
+        auto writer = stuttometer::NdjsonWriter::create_for_file(p, 1024 * 1024, 2);
+        STUTTO_ASSERT(writer != nullptr);
+        writer->set_meta_source([]() -> stuttometer::NdjsonMetaSnapshot {
+            throw std::runtime_error("intentional meta_source failure");
+        });
+        writer->stop();
+        STUTTO_ASSERT(writer->io_errors() >= 1);
+    }
+
+    // 2. Concurrent stop() callers must all wait until worker join & flush complete
+    {
+        const auto p = test_dir / "concurrent_stop.ndjson";
+        auto writer = stuttometer::NdjsonWriter::create_for_file(p, 1024 * 1024, 2);
+        STUTTO_ASSERT(writer != nullptr);
+        std::atomic<bool> meta_finished{false};
+        writer->set_meta_source([&meta_finished]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            meta_finished.store(true, std::memory_order_release);
+            return stuttometer::NdjsonMetaSnapshot{10000000ULL, 133000000000000000ULL, 12345ULL};
+        });
+
+        std::atomic<bool> go{false};
+        std::atomic<bool> all_saw_finished{true};
+        std::vector<std::thread> stoppers;
+        for (int i = 0; i < 4; ++i) {
+            stoppers.emplace_back([&]() {
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                writer->stop();
+                if (!meta_finished.load(std::memory_order_acquire)) {
+                    all_saw_finished.store(false, std::memory_order_release);
+                }
+            });
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& t : stoppers) t.join();
+        STUTTO_ASSERT(all_saw_finished.load(std::memory_order_acquire));
+    }
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> Phase 6 NdjsonWriter meta exception safety & concurrent stop PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer NDJSON Writer Unit Tests ===\n";
     try {
@@ -809,6 +863,7 @@ int main() {
         test_ndjson_pause_resume_stop_no_deadlock();
         test_meta_resync_emitted_before_stop();
         test_ndjson_rotation_rename_failure_and_io_errors();
+        test_phase6_meta_exception_and_concurrent_stop();
         std::cout << ">>> All NDJSON Writer tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

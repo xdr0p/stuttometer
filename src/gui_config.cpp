@@ -4,9 +4,34 @@
 
 #include <cmath>
 #include <algorithm>
+#include <limits>
 #include <string_view>
 
 namespace stuttometer {
+
+namespace {
+
+bool read_u32_bounded(const nlohmann::json& j, const char* key, uint32_t& out,
+                      uint32_t min_v = 0, uint32_t max_v = (std::numeric_limits<uint32_t>::max)()) {
+    if (!j.contains(key)) return false;
+    const auto& node = j[key];
+    if (!node.is_number_integer()) return false;
+    uint64_t val = 0;
+    if (node.is_number_unsigned()) {
+        val = node.get<uint64_t>();
+    } else {
+        const int64_t sval = node.get<int64_t>();
+        if (sval < 0) return false;
+        val = static_cast<uint64_t>(sval);
+    }
+    if (val > static_cast<uint64_t>(max_v) || val < static_cast<uint64_t>(min_v)) {
+        return false;
+    }
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+} // namespace
 
 static std::wstring utf8_to_wstring_helper(std::string_view str) {
     return utf8_to_utf16(str);
@@ -115,12 +140,8 @@ void deserialize_gui_settings_from_json(
     std::string& out_browsed_target_process_name
 ) {
     try {
-        if (j.contains("hotkey_vk") && j["hotkey_vk"].is_number_unsigned()) {
-            out_hotkey_vk = j["hotkey_vk"].get<uint32_t>();
-        }
-        if (j.contains("hotkey_modifiers") && j["hotkey_modifiers"].is_number_unsigned()) {
-            out_hotkey_mods = j["hotkey_modifiers"].get<uint32_t>();
-        }
+        read_u32_bounded(j, "hotkey_vk", out_hotkey_vk);
+        read_u32_bounded(j, "hotkey_modifiers", out_hotkey_mods);
         if (j.contains("sound_cues_enabled") && j["sound_cues_enabled"].is_boolean()) {
             out_sound_cues = j["sound_cues_enabled"].get<bool>();
         }
@@ -197,55 +218,16 @@ void deserialize_gui_settings_from_json(
             if (v >= 100.0 && v <= 10000.0) out_config.cooldown_ms = v;
         }
 
-        if (j.contains("buffer_slots") && j["buffer_slots"].is_number_unsigned()) {
-            uint32_t v = j["buffer_slots"].get<uint32_t>();
-            if (v >= MIN_BUFFER_SLOTS && v <= MAX_BUFFER_SLOTS) out_config.buffer_slots = v;
-        }
-
-        if (j.contains("dpc_threshold_us") && j["dpc_threshold_us"].is_number_unsigned()) {
-            uint32_t v = j["dpc_threshold_us"].get<uint32_t>();
-            if (v >= 100 && v <= 50000) out_config.dpc_threshold_us = v;
-        }
-
-        if (j.contains("isr_threshold_us") && j["isr_threshold_us"].is_number_unsigned()) {
-            uint32_t v = j["isr_threshold_us"].get<uint32_t>();
-            if (v >= 50 && v <= 50000) out_config.isr_threshold_us = v;
-        }
-
-        if (j.contains("disk_threshold_ms") && j["disk_threshold_ms"].is_number_unsigned()) {
-            uint32_t v = j["disk_threshold_ms"].get<uint32_t>();
-            if (v >= 1 && v <= 1000) out_config.disk_threshold_ms = v;
-        }
-
-        if (j.contains("cswitch_preempt_ms") && j["cswitch_preempt_ms"].is_number_unsigned()) {
-            uint32_t v = j["cswitch_preempt_ms"].get<uint32_t>();
-            if (v >= 1 && v <= 500) out_config.cswitch_preempt_ms = v;
-        }
-
-        if (j.contains("d3d12_pso_threshold_ms") && j["d3d12_pso_threshold_ms"].is_number_unsigned()) {
-            uint32_t v = j["d3d12_pso_threshold_ms"].get<uint32_t>();
-            if (v >= 1 && v <= 500) out_config.d3d12_pso_threshold_ms = v;
-        }
-
-        if (j.contains("vram_demoted_threshold_mb") && j["vram_demoted_threshold_mb"].is_number_unsigned()) {
-            uint32_t v = j["vram_demoted_threshold_mb"].get<uint32_t>();
-            if (v >= 1 && v <= 1024) out_config.vram_demoted_threshold_mb = v;
-        }
-
-        if (j.contains("mem_alloc_threshold_mb") && j["mem_alloc_threshold_mb"].is_number_unsigned()) {
-            uint32_t v = j["mem_alloc_threshold_mb"].get<uint32_t>();
-            if (v >= 1 && v <= 1024) out_config.mem_alloc_threshold_mb = v;
-        }
-
-        if (j.contains("mem_trim_threshold_mb") && j["mem_trim_threshold_mb"].is_number_unsigned()) {
-            uint32_t v = j["mem_trim_threshold_mb"].get<uint32_t>();
-            if (v >= 1 && v <= 1024) out_config.mem_trim_threshold_mb = v;
-        }
-
-        if (j.contains("mem_physical_latency_us") && j["mem_physical_latency_us"].is_number_unsigned()) {
-            uint32_t v = j["mem_physical_latency_us"].get<uint32_t>();
-            if (v >= 50 && v <= 50000) out_config.mem_physical_latency_us = v;
-        }
+        read_u32_bounded(j, "buffer_slots", out_config.buffer_slots, MIN_BUFFER_SLOTS, MAX_BUFFER_SLOTS);
+        read_u32_bounded(j, "dpc_threshold_us", out_config.dpc_threshold_us, 100, 50000);
+        read_u32_bounded(j, "isr_threshold_us", out_config.isr_threshold_us, 50, 50000);
+        read_u32_bounded(j, "disk_threshold_ms", out_config.disk_threshold_ms, 1, 1000);
+        read_u32_bounded(j, "cswitch_preempt_ms", out_config.cswitch_preempt_ms, 1, 500);
+        read_u32_bounded(j, "d3d12_pso_threshold_ms", out_config.d3d12_pso_threshold_ms, 1, 500);
+        read_u32_bounded(j, "vram_demoted_threshold_mb", out_config.vram_demoted_threshold_mb, 1, 1024);
+        read_u32_bounded(j, "mem_alloc_threshold_mb", out_config.mem_alloc_threshold_mb, 1, 1024);
+        read_u32_bounded(j, "mem_trim_threshold_mb", out_config.mem_trim_threshold_mb, 1, 1024);
+        read_u32_bounded(j, "mem_physical_latency_us", out_config.mem_physical_latency_us, 50, 50000);
 
         if (j.contains("frame_trigger_mode") && j["frame_trigger_mode"].is_string()) {
             std::string m = j["frame_trigger_mode"].get<std::string>();
@@ -301,19 +283,23 @@ void deserialize_gui_settings_from_json(
         }
 
         // Read user-tunable pacing and judder fields from JSON
-        if (j.contains("spike_multiplier") && j["spike_multiplier"].is_number()) {
+        const bool has_spike_mult = j.contains("spike_multiplier") && j["spike_multiplier"].is_number();
+        if (has_spike_mult) {
             double v = j["spike_multiplier"].get<double>();
             if (v >= 1.2 && v <= 10.0) out_config.spike_multiplier = v;
         }
-        if (j.contains("min_spike_delta_ms") && j["min_spike_delta_ms"].is_number()) {
+        const bool has_min_delta = j.contains("min_spike_delta_ms") && j["min_spike_delta_ms"].is_number();
+        if (has_min_delta) {
             double v = j["min_spike_delta_ms"].get<double>();
             if (v >= 1.0 && v <= 50.0) out_config.min_spike_delta_ms = v;
         }
-        if (j.contains("pacing_profile") && j["pacing_profile"].is_string()) {
+        const bool has_pacing_profile = j.contains("pacing_profile") && j["pacing_profile"].is_string();
+        if (has_pacing_profile) {
             std::string p_str = j["pacing_profile"].get<std::string>();
             out_config.pacing_profile = pacing_profile_from_string(p_str);
         }
-        if (j.contains("judder_swing_ratio") && j["judder_swing_ratio"].is_number()) {
+        const bool has_judder_swing_ratio = j.contains("judder_swing_ratio") && j["judder_swing_ratio"].is_number();
+        if (has_judder_swing_ratio) {
             double v = j["judder_swing_ratio"].get<double>();
             if (v >= 0.1 && v <= 1.0) out_config.judder_swing_ratio = v;
         }
@@ -351,9 +337,16 @@ void deserialize_gui_settings_from_json(
             GuiConfig expected_gc{};
             apply_detection_preset(out_config.detection_preset, expected_tc, expected_gc);
 
+            const bool spike_mult_diverges =
+                has_spike_mult && (std::abs(out_config.spike_multiplier - expected_gc.spike_multiplier) >= 1e-9);
+            const bool min_delta_diverges =
+                has_min_delta && (std::abs(out_config.min_spike_delta_ms - expected_gc.min_spike_delta_ms) >= 1e-9);
+
             const bool preset_intact =
-                (out_config.pacing_profile == expected_gc.pacing_profile) &&
-                (std::abs(out_config.judder_swing_ratio - expected_gc.judder_swing_ratio) < 1e-9) &&
+                (!has_pacing_profile || out_config.pacing_profile == expected_gc.pacing_profile) &&
+                !spike_mult_diverges &&
+                !min_delta_diverges &&
+                (!has_judder_swing_ratio || std::abs(out_config.judder_swing_ratio - expected_gc.judder_swing_ratio) < 1e-9) &&
                 (!has_judder_alt || out_config.judder_min_alternations == expected_gc.judder_min_alternations) &&
                 (!has_min_report_sev || out_config.min_report_severity == expected_gc.min_report_severity) &&
                 (!has_dwm_vblanks || out_config.dwm_min_missed_vblanks == expected_gc.dwm_min_missed_vblanks) &&
@@ -363,6 +356,26 @@ void deserialize_gui_settings_from_json(
                 apply_detection_preset(out_config.detection_preset, expected_tc, out_config);
             } else {
                 out_config.detection_preset = DetectionPreset::CUSTOM;
+                if (!has_pacing_profile) {
+                    if (spike_mult_diverges || min_delta_diverges) {
+                        out_config.pacing_profile = PacingProfile::CUSTOM;
+                    }
+                } else if (out_config.pacing_profile != PacingProfile::CUSTOM && (has_spike_mult || has_min_delta)) {
+                    double prof_mult = DEFAULT_SPIKE_MULTIPLIER;
+                    double prof_delta = DEFAULT_MIN_SPIKE_DELTA_MS;
+                    if (out_config.pacing_profile == PacingProfile::HIGH_REFRESH) {
+                        prof_mult = HIGH_REFRESH_SPIKE_MULTIPLIER;
+                        prof_delta = HIGH_REFRESH_MIN_DELTA_MS;
+                    } else if (out_config.pacing_profile == PacingProfile::CONSERVATIVE) {
+                        prof_mult = CONSERVATIVE_SPIKE_MULTIPLIER;
+                        prof_delta = CONSERVATIVE_MIN_DELTA_MS;
+                    }
+                    const bool prof_mult_diverges = has_spike_mult && (std::abs(out_config.spike_multiplier - prof_mult) >= 1e-9);
+                    const bool prof_delta_diverges = has_min_delta && (std::abs(out_config.min_spike_delta_ms - prof_delta) >= 1e-9);
+                    if (prof_mult_diverges || prof_delta_diverges) {
+                        out_config.pacing_profile = PacingProfile::CUSTOM;
+                    }
+                }
             }
         } else if (version < 2 && out_config.detection_preset != DetectionPreset::CUSTOM) {
             // v1 migration already classified the preset authoritatively.
@@ -401,10 +414,7 @@ void deserialize_gui_settings_from_json(
             out_config.enable_osd = j["enable_osd"].get<bool>();
         }
 
-        if (j.contains("osd_duration_ms") && j["osd_duration_ms"].is_number_unsigned()) {
-            uint32_t v = j["osd_duration_ms"].get<uint32_t>();
-            if (v >= 500 && v <= 10000) out_config.osd_duration_ms = v;
-        }
+        read_u32_bounded(j, "osd_duration_ms", out_config.osd_duration_ms, 500, 10000);
 
         if (j.contains("osd_position") && j["osd_position"].is_string()) {
             std::string pos = j["osd_position"].get<std::string>();

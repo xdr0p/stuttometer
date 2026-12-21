@@ -243,13 +243,18 @@ std::optional<int> run_modal_message_loop(HWND hDlg, HWND hParent) noexcept {
         if (!IsWindow(hDlg)) break;
     }
 
-    if (hParent && IsWindow(hParent)) {
+    if (IsWindow(hDlg)) {
+        DestroyWindow(hDlg);
+    }
+
+    const bool got_quit = (msg.message == WM_QUIT);
+    if (!got_quit && hParent && IsWindow(hParent)) {
         EnableWindow(hParent, TRUE);
         SetForegroundWindow(hParent);
         SetFocus(hParent);
     }
 
-    if (msg.message == WM_QUIT) {
+    if (got_quit) {
         return static_cast<int>(msg.wParam);
     }
     return std::nullopt;
@@ -295,7 +300,7 @@ bool prompt_save_file(HWND hwnd, const wchar_t* filter, const wchar_t* def_ext, 
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = def_ext;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     return GetSaveFileNameW(&ofn) != FALSE;
 }
 

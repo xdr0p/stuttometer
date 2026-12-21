@@ -272,20 +272,34 @@ static void test_clipboard_roundtrip() {
     if ((env_cb && env_cb[0] != '\0') || (env_ci && env_ci[0] != '\0')) {
         std::cout << "  -> Running opt-in live OS clipboard test...\n";
 
+        struct ClipboardGuard {
+            bool open{false};
+            HGLOBAL locked_handle{nullptr};
+            explicit ClipboardGuard(HWND hwnd = nullptr) : open(OpenClipboard(hwnd) != FALSE) {}
+            ~ClipboardGuard() {
+                if (locked_handle) GlobalUnlock(locked_handle);
+                if (open) CloseClipboard();
+            }
+        };
+
         // Backup existing text on clipboard if present
         std::wstring saved_text;
         bool had_text = false;
-        if (OpenClipboard(nullptr)) {
-            HANDLE hText = GetClipboardData(CF_UNICODETEXT);
-            if (hText) {
-                const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(hText));
-                if (p) {
-                    saved_text = p;
-                    had_text = true;
-                    GlobalUnlock(hText);
+        {
+            ClipboardGuard cb_guard;
+            if (cb_guard.open) {
+                HANDLE hText = GetClipboardData(CF_UNICODETEXT);
+                if (hText) {
+                    const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(hText));
+                    if (p) {
+                        cb_guard.locked_handle = hText;
+                        saved_text = p;
+                        had_text = true;
+                        GlobalUnlock(hText);
+                        cb_guard.locked_handle = nullptr;
+                    }
                 }
             }
-            CloseClipboard();
         }
 
         bool cb_ok = CardRenderer::copy_card_to_clipboard(nullptr, report);
@@ -294,37 +308,41 @@ static void test_clipboard_roundtrip() {
             return;
         }
 
-        if (OpenClipboard(nullptr)) {
-            HANDLE hData = GetClipboardData(CF_DIB);
-            STUTTO_ASSERT(hData != nullptr && "CF_DIB handle expected in clipboard");
-            auto* live_bih = reinterpret_cast<BITMAPINFOHEADER*>(GlobalLock(hData));
-            STUTTO_ASSERT(live_bih != nullptr);
+        {
+            ClipboardGuard cb_guard;
+            if (cb_guard.open) {
+                HANDLE hData = GetClipboardData(CF_DIB);
+                STUTTO_ASSERT(hData != nullptr && "CF_DIB handle expected in clipboard");
+                auto* live_bih = reinterpret_cast<BITMAPINFOHEADER*>(GlobalLock(hData));
+                STUTTO_ASSERT(live_bih != nullptr);
+                cb_guard.locked_handle = hData;
 
-            STUTTO_ASSERT(live_bih->biSize == sizeof(BITMAPINFOHEADER));
-            STUTTO_ASSERT(live_bih->biWidth == 1200);
-            STUTTO_ASSERT(live_bih->biHeight == 675);
-            STUTTO_ASSERT(live_bih->biBitCount == 24);
-            STUTTO_ASSERT(live_bih->biCompression == BI_RGB);
+                STUTTO_ASSERT(live_bih->biSize == sizeof(BITMAPINFOHEADER));
+                STUTTO_ASSERT(live_bih->biWidth == 1200);
+                STUTTO_ASSERT(live_bih->biHeight == 675);
+                STUTTO_ASSERT(live_bih->biBitCount == 24);
+                STUTTO_ASSERT(live_bih->biCompression == BI_RGB);
 
-            GlobalUnlock(hData);
+                GlobalUnlock(hData);
+                cb_guard.locked_handle = nullptr;
 
-            // Clean up: Restore previous clipboard state so we never leave dummy card behind
-            EmptyClipboard();
-            if (had_text) {
-                size_t bytes = (saved_text.size() + 1) * sizeof(wchar_t);
-                HGLOBAL hRestore = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if (hRestore) {
-                    void* p = GlobalLock(hRestore);
-                    if (p) {
-                        std::memcpy(p, saved_text.c_str(), bytes);
-                        GlobalUnlock(hRestore);
-                        SetClipboardData(CF_UNICODETEXT, hRestore);
-                    } else {
-                        GlobalFree(hRestore);
+                // Clean up: Restore previous clipboard state so we never leave dummy card behind
+                EmptyClipboard();
+                if (had_text) {
+                    size_t bytes = (saved_text.size() + 1) * sizeof(wchar_t);
+                    HGLOBAL hRestore = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                    if (hRestore) {
+                        void* p = GlobalLock(hRestore);
+                        if (p) {
+                            std::memcpy(p, saved_text.c_str(), bytes);
+                            GlobalUnlock(hRestore);
+                            SetClipboardData(CF_UNICODETEXT, hRestore);
+                        } else {
+                            GlobalFree(hRestore);
+                        }
                     }
                 }
             }
-            CloseClipboard();
         }
         std::cout << "  -> Live OS clipboard test PASSED and clipboard restored.\n";
     } else {
@@ -357,6 +375,7 @@ static void test_redaction_permutations() {
     std::cout << "[TEST 5] Testing 4-way redaction matrix...\n";
     bool flags[2] = { false, true };
 
+    std::vector<uint8_t> unredacted_png;
     for (bool red : flags) {
         for (bool attr_red : flags) {
             auto report = create_dummy_report();
@@ -367,15 +386,7 @@ static void test_redaction_permutations() {
             report.trigger.target_pid = 4321;
             report.trigger.target_tid = 8765;
 
-            // 1. Process name sanitization parity
-            std::string proc = report.redacted ? "Process_REDACTED" : report.target_process;
-            if (red) {
-                STUTTO_ASSERT(proc == "Process_REDACTED");
-            } else {
-                STUTTO_ASSERT(proc == "SensitiveApp.exe");
-            }
-
-            // 2. Attribution culprit module sanitization
+            // 1. Attribution culprit module sanitization via production helper
             std::string culprit = get_redacted_module_name(report.attribution_process, red || attr_red);
             if (red || attr_red) {
                 STUTTO_ASSERT(culprit == "driver_REDACTED.sys");
@@ -383,7 +394,7 @@ static void test_redaction_permutations() {
                 STUTTO_ASSERT(culprit == "sensitive_driver.sys");
             }
 
-            // 3. Evidence and summary ID scrubbing
+            // 2. Evidence and summary ID scrubbing via production helper
             std::string text = "Stall in PID 4321 TID 8765 on Core 4";
             auto ids = collect_report_ids(report);
             std::string sanitized = redact_text_with_ids(text, ids);
@@ -391,8 +402,14 @@ static void test_redaction_permutations() {
             STUTTO_ASSERT(sanitized.find("8765") == std::string::npos);
             STUTTO_ASSERT(sanitized.find("REDACTED") != std::string::npos);
 
-            // 4. Render card PNG for permutation
+            // 3. Render card PNG for permutation and confirm redaction changes rendered output
             auto bytes = CardRenderer::render_card_to_png_bytes(report);
+            STUTTO_ASSERT(!bytes.empty());
+            if (!red && !attr_red) {
+                unredacted_png = bytes;
+            } else if (!unredacted_png.empty()) {
+                STUTTO_ASSERT(bytes != unredacted_png);
+            }
             STUTTO_ASSERT(!bytes.empty());
         }
     }
@@ -1489,6 +1506,47 @@ static void test_card_renderer_redacts_non_sys_summary() {
     std::cout << "  -> CardRenderer non-.sys summary redaction PASSED.\n";
 }
 
+static void test_card_renderer_phase8_extreme_inputs() {
+    std::cout << "[TEST] Verifying CardRenderer rejects NaN/Inf dpi_scale and handles extreme durations (H-15/M-28)...\n";
+    auto rep = create_dummy_report();
+
+    // 1. NaN / +Inf / -Inf dpi_scale must cleanly return empty bytes
+    for (double bad_scale : {
+             std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity(),
+             -std::numeric_limits<double>::infinity(),
+             0.0,
+             -1.5
+         }) {
+        CardRenderOptions opts{};
+        opts.dpi_scale = bad_scale;
+        STUTTO_ASSERT(CardRenderer::render_card_to_png_bytes(rep, opts).empty());
+        STUTTO_ASSERT(CardRenderer::render_card_to_dib_bytes(rep, opts).empty());
+    }
+
+    // 2. Huge base_width + tiny dpi_scale must not crash or trigger invalid num_cols
+    {
+        CardRenderOptions opts{};
+        opts.base_width = 1000000;
+        opts.base_height = 675;
+        opts.dpi_scale = 0.0012; // ~1200 x 1
+        auto bytes = CardRenderer::render_card_to_png_bytes(rep, opts);
+        (void)bytes; // Either empty or valid PNG, must not fastfail/crash
+    }
+
+    // 3. Extreme trigger.duration_ms (1e-40, 1e20) must not crash or fastfail wfmt/DrawString
+    for (double extreme_ms : { 1e-40, 1e20 }) {
+        auto ext_rep = create_dummy_report();
+        ext_rep.trigger.duration_ms = extreme_ms;
+        ext_rep.trigger.baseline_avg_ms = 16.67;
+        ext_rep.trigger.baseline_fps = 60.0;
+        auto bytes = CardRenderer::render_card_to_png_bytes(ext_rep);
+        STUTTO_ASSERT(!bytes.empty());
+    }
+
+    std::cout << "  -> CardRenderer Phase 8 extreme inputs PASSED.\n";
+}
+
 int main() {
     _wsetlocale(LC_ALL, L"C");  // Pin C locale to match std::wstringstream behavior
     try {
@@ -1508,6 +1566,7 @@ int main() {
         test_tier0_adaptive_bars_and_edge_cases();
         test_truthful_anchor_on_found_prec();
         test_card_renderer_redacts_non_sys_summary();
+        test_card_renderer_phase8_extreme_inputs();
 
         CardRenderer::shutdown();
 

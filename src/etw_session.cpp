@@ -112,15 +112,30 @@ EtwSessionManager::EtwSessionManager(
 
 EtwSessionManager::~EtwSessionManager() {
     stop();
+    // Defensively stop any non-zero session handles even if running_ was already false.
+    stop_user_session();
+    stop_kernel_session();
     try {
         set_ndjson_writer(nullptr);
     } catch (...) {}
+}
+
+void EtwSessionManager::prime_sync_time() noexcept {
+    FILETIME ft{};
+    GetSystemTimePreciseAsFileTime(&ft);
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    update_sync_time(uli.QuadPart, get_current_qpc());
 }
 
 SessionStartResult EtwSessionManager::start() {
     if (running_.load(std::memory_order_acquire)) {
         return SessionStartResult::SUCCESS;
     }
+
+    user_consumer_failed_.store(false, std::memory_order_release);
+    kernel_consumer_failed_.store(false, std::memory_order_release);
 
     if (!is_supported_windows_build()) {
         std::cerr << "[ETW] Warning: Windows build is older than 19041 or unrecognized. Kernel MOF parsing may be degraded.\n";
@@ -134,12 +149,7 @@ SessionStartResult EtwSessionManager::start() {
     }
     recent_dwm_glitch_idx_ = 0;
 
-    FILETIME ft{};
-    GetSystemTimePreciseAsFileTime(&ft);
-    ULARGE_INTEGER uli{};
-    uli.LowPart = ft.dwLowDateTime;
-    uli.HighPart = ft.dwHighDateTime;
-    update_sync_time(uli.QuadPart, get_current_qpc());
+    prime_sync_time();
     if (NdjsonWriter* w = ndjson_writer_.load(std::memory_order_acquire)) {
         w->notify_resync();
     }
@@ -150,6 +160,38 @@ SessionStartResult EtwSessionManager::start() {
     bool kernel_started = false;
     ProviderStatus local_status{};
     const std::wstring user_session_name = get_user_session_name();
+
+    struct StartRollbackGuard {
+        EtwSessionManager* self;
+        bool active{true};
+
+        explicit StartRollbackGuard(EtwSessionManager* mgr) noexcept : self(mgr) {}
+        void commit() noexcept { active = false; }
+        ~StartRollbackGuard() noexcept {
+            if (!active || !self) return;
+            self->running_.store(false, std::memory_order_release);
+            try {
+                if (self->flush_worker_thread_.joinable()) {
+                    self->flush_worker_thread_.join();
+                }
+            } catch (...) {}
+            self->stop_trace_session_handle(self->user_session_handle_);
+            self->stop_trace_session_handle(self->kernel_session_handle_);
+            try {
+                if (self->user_consumer_thread_.joinable()) {
+                    self->user_consumer_thread_.join();
+                }
+            } catch (...) {}
+            try {
+                if (self->kernel_consumer_thread_.joinable()) {
+                    self->kernel_consumer_thread_.join();
+                }
+            } catch (...) {}
+            self->close_trace_consumer_handle(self->user_trace_handle_);
+            self->close_trace_consumer_handle(self->kernel_trace_handle_);
+            self->provider_status_mask_.store(0, std::memory_order_release);
+        }
+    } rollback(this);
 
     // 1. Configure User-Mode Trace Session (DXGI, Audio, DxgKrnl, DWM-Core, Power, Antimalware, D3D12, Kernel-Memory, Kernel-Process)
     const bool user_requested = config_.enable_dxgi || config_.enable_audio ||
@@ -190,6 +232,7 @@ SessionStartResult EtwSessionManager::start() {
             std::cerr << "[ETW] Warning: Failed to start User Trace Session (Error " << status << ")\n";
             user_session_handle_.store(0, std::memory_order_release);
         } else {
+            user_session_handle_.store(local_user_handle, std::memory_order_release);
             bool any_user_provider_enabled = false;
             if (config_.enable_dxgi) {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &DXGI_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -347,12 +390,10 @@ SessionStartResult EtwSessionManager::start() {
             }
 
             if (any_user_provider_enabled) {
-                user_session_handle_.store(local_user_handle, std::memory_order_release);
                 user_started = true;
             } else {
                 std::cerr << "[ETW] Warning: User session started but no requested providers could be enabled.\n";
-                ControlTraceW(local_user_handle, nullptr, p_user_props, EVENT_TRACE_CONTROL_STOP);
-                user_session_handle_.store(0, std::memory_order_release);
+                stop_trace_session_handle(user_session_handle_);
                 user_started = false;
             }
         }
@@ -384,7 +425,10 @@ SessionStartResult EtwSessionManager::start() {
             flags |= (EVENT_TRACE_FLAG_DISK_IO | EVENT_TRACE_FLAG_DISK_IO_INIT);
         }
         if (config_.enable_kernel_cswitch) {
-            flags |= (EVENT_TRACE_FLAG_CSWITCH | EVENT_TRACE_FLAG_THREAD);
+            flags |= EVENT_TRACE_FLAG_CSWITCH;
+        }
+        if (config_.enable_kernel_cswitch || config_.enable_kernel_disk || config_.enable_kernel_pagefault) {
+            flags |= EVENT_TRACE_FLAG_THREAD;
         }
         if (config_.enable_kernel_profile) {
             flags |= EVENT_TRACE_FLAG_PROFILE;
@@ -423,15 +467,11 @@ SessionStartResult EtwSessionManager::start() {
         }
     }
 
-    // Publish provider status under seqlock
-    {
-        const uint64_t s = provider_status_seq_.load(std::memory_order_relaxed);
-        provider_status_seq_.store(s + 1, std::memory_order_release);
-        provider_status_ = local_status;
-        provider_status_seq_.store(s + 2, std::memory_order_release);
-    }
+    // Publish provider status atomically
+    provider_status_mask_.store(pack_provider_status(local_status), std::memory_order_release);
 
     if (!user_started && !kernel_started) {
+        rollback.commit();
         return SessionStartResult::FAILED;
     }
 
@@ -450,6 +490,8 @@ SessionStartResult EtwSessionManager::start() {
         SetThreadPriority(kernel_consumer_thread_.native_handle(), kernel_prio);
     }
 
+    rollback.commit();
+
     if (user_requested && !user_started) {
         return SessionStartResult::DEGRADED_KERNEL_ONLY;
     }
@@ -460,38 +502,33 @@ SessionStartResult EtwSessionManager::start() {
     return SessionStartResult::SUCCESS;
 }
 
-void EtwSessionManager::stop_user_session() noexcept {
-    TRACEHANDLE u_trace = user_trace_handle_.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
-    if (u_trace != 0 && u_trace != INVALID_PROCESSTRACE_HANDLE) {
-        CloseTrace(u_trace);
-    }
-
-    TRACEHANDLE user_sess = user_session_handle_.exchange(0, std::memory_order_acq_rel);
-    if (user_sess != 0 && user_sess != INVALID_PROCESSTRACE_HANDLE) {
+void EtwSessionManager::stop_trace_session_handle(std::atomic<TRACEHANDLE>& sess_atomic) noexcept {
+    TRACEHANDLE sess = sess_atomic.exchange(0, std::memory_order_acq_rel);
+    if (sess != 0 && sess != INVALID_PROCESSTRACE_HANDLE) {
         constexpr size_t PROP_SIZE = sizeof(EVENT_TRACE_PROPERTIES) + (2 * 512 * sizeof(wchar_t));
         alignas(EVENT_TRACE_PROPERTIES) uint8_t props_buf[PROP_SIZE]{};
         auto p_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(props_buf);
         p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
         p_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        ControlTraceW(user_sess, nullptr, p_props, EVENT_TRACE_CONTROL_STOP);
+        ControlTraceW(sess, nullptr, p_props, EVENT_TRACE_CONTROL_STOP);
     }
 }
 
-void EtwSessionManager::stop_kernel_session() noexcept {
-    TRACEHANDLE k_trace = kernel_trace_handle_.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
-    if (k_trace != 0 && k_trace != INVALID_PROCESSTRACE_HANDLE) {
-        CloseTrace(k_trace);
+void EtwSessionManager::close_trace_consumer_handle(std::atomic<TRACEHANDLE>& trace_atomic) noexcept {
+    TRACEHANDLE trace = trace_atomic.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
+    if (trace != 0 && trace != INVALID_PROCESSTRACE_HANDLE) {
+        CloseTrace(trace);
     }
+}
 
-    TRACEHANDLE kernel_sess = kernel_session_handle_.exchange(0, std::memory_order_acq_rel);
-    if (kernel_sess != 0 && kernel_sess != INVALID_PROCESSTRACE_HANDLE) {
-        constexpr size_t PROP_SIZE = sizeof(EVENT_TRACE_PROPERTIES) + (2 * 512 * sizeof(wchar_t));
-        alignas(EVENT_TRACE_PROPERTIES) uint8_t props_buf[PROP_SIZE]{};
-        auto p_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(props_buf);
-        p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
-        p_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-        ControlTraceW(kernel_sess, nullptr, p_props, EVENT_TRACE_CONTROL_STOP);
-    }
+void EtwSessionManager::stop_user_session() noexcept {
+    close_trace_consumer_handle(user_trace_handle_);
+    stop_trace_session_handle(user_session_handle_);
+}
+
+void EtwSessionManager::stop_kernel_session() noexcept {
+    close_trace_consumer_handle(kernel_trace_handle_);
+    stop_trace_session_handle(kernel_session_handle_);
 }
 
 void EtwSessionManager::stop() {
@@ -508,19 +545,8 @@ void EtwSessionManager::stop() {
     } catch (...) {}
 
     // 2. Stop ETW trace sessions first so ProcessTrace drains and exits cleanly
-    auto stop_session_handle = [](std::atomic<TRACEHANDLE>& sess_atomic) noexcept {
-        TRACEHANDLE sess = sess_atomic.exchange(0, std::memory_order_acq_rel);
-        if (sess != 0 && sess != INVALID_PROCESSTRACE_HANDLE) {
-            constexpr size_t PROP_SIZE = sizeof(EVENT_TRACE_PROPERTIES) + (2 * 512 * sizeof(wchar_t));
-            alignas(EVENT_TRACE_PROPERTIES) uint8_t props_buf[PROP_SIZE]{};
-            auto p_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(props_buf);
-            p_props->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
-            p_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-            ControlTraceW(sess, nullptr, p_props, EVENT_TRACE_CONTROL_STOP);
-        }
-    };
-    stop_session_handle(user_session_handle_);
-    stop_session_handle(kernel_session_handle_);
+    stop_trace_session_handle(user_session_handle_);
+    stop_trace_session_handle(kernel_session_handle_);
 
     // 3. Join consumer worker threads (ProcessTrace returns after stop-drain latency)
     try {
@@ -535,14 +561,8 @@ void EtwSessionManager::stop() {
     } catch (...) {}
 
     // 4. Close trace consumer handles strictly after ProcessTrace has returned
-    TRACEHANDLE u_trace = user_trace_handle_.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
-    if (u_trace != 0 && u_trace != INVALID_PROCESSTRACE_HANDLE) {
-        CloseTrace(u_trace);
-    }
-    TRACEHANDLE k_trace = kernel_trace_handle_.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
-    if (k_trace != 0 && k_trace != INVALID_PROCESSTRACE_HANDLE) {
-        CloseTrace(k_trace);
-    }
+    close_trace_consumer_handle(user_trace_handle_);
+    close_trace_consumer_handle(kernel_trace_handle_);
 
     // 5. Final drain of hot-path warning latches after both consumer threads have joined
     drain_hotpath_warnings();
@@ -932,8 +952,10 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
     auto* mgr = reinterpret_cast<EtwSessionManager*>(p_event->UserContext);
     if (!mgr || !mgr->running_.load(std::memory_order_acquire)) return;
 
-    uint64_t timestamp = static_cast<uint64_t>(p_event->EventHeader.TimeStamp.QuadPart);
-    if (timestamp >= MIN_VALID_FILETIME) {
+    const int64_t raw_ts = p_event->EventHeader.TimeStamp.QuadPart;
+    bool advance_watermark = (raw_ts >= 0);
+    uint64_t timestamp = static_cast<uint64_t>(raw_ts);
+    if (raw_ts >= 0 && timestamp >= MIN_VALID_FILETIME) {
         // Defensive guard: RAW_TIMESTAMP was requested, but a FILETIME header arrived
         // (e.g. foreign session clock config or OS fallback). Normalize once into QPC
         // so all downstream tables, FlightRecorder, and TriggerEngine share one domain.
@@ -942,6 +964,8 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
         const uint64_t norm = filetime_to_qpc(timestamp, sync_utc, sync_qpc, mgr->qpc_freq_);
         if (norm > 0) {
             timestamp = norm;
+        } else {
+            advance_watermark = false;
         }
         if (!mgr->filetime_fallback_latched_.exchange(true, std::memory_order_relaxed)) {
             mgr->filetime_fallback_pending_.store(true, std::memory_order_release);
@@ -1020,6 +1044,7 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
                             opcode == KERNEL_OPCODE_TIMER || event_id == KERNEL_OPCODE_TIMER || 
                             (p_event->EventHeader.EventDescriptor.Task == 1 && opcode == 2) ||
                             opcode == KERNEL_OPCODE_ISR_CLASSIC || event_id == KERNEL_OPCODE_ISR_CLASSIC || 
+                            opcode == KERNEL_OPCODE_ISR_MSI || event_id == KERNEL_OPCODE_ISR_MSI || 
                             (p_event->EventHeader.EventDescriptor.Task == 2 && opcode == 2) ||
                             opcode == 46 || (p_event->EventHeader.EventDescriptor.Task == 7 && opcode == 2))) {
             mgr->handle_nt_dpc_isr_event(p_event, rec, ctx);
@@ -1036,17 +1061,19 @@ void WINAPI EtwSessionManager::on_event_record(PEVENT_RECORD p_event) {
 
     // Monotonically advance per-consumer processed QPC watermark for deterministic post-trigger draining.
     // Published at the very end of on_event_record to guarantee all delivered events with timestamp <= to_qpc are published.
-    if (tl_consumer_mgr == mgr && tl_consumer_watermark != nullptr) {
-        // Live consumer threads are single-writer for their own watermark; avoid LOCK CMPXCHG per event.
-        const uint64_t cur_qpc = tl_consumer_watermark->load(std::memory_order_relaxed);
-        if (timestamp > cur_qpc) {
-            tl_consumer_watermark->store(timestamp, std::memory_order_release);
+    if (advance_watermark) {
+        if (tl_consumer_mgr == mgr && tl_consumer_watermark != nullptr) {
+            // Live consumer threads are single-writer for their own watermark; avoid LOCK CMPXCHG per event.
+            const uint64_t cur_qpc = tl_consumer_watermark->load(std::memory_order_relaxed);
+            if (timestamp > cur_qpc) {
+                tl_consumer_watermark->store(timestamp, std::memory_order_release);
+            }
+        } else {
+            uint64_t cur_qpc = mgr->test_last_processed_qpc_.load(std::memory_order_relaxed);
+            while (timestamp > cur_qpc &&
+                   !mgr->test_last_processed_qpc_.compare_exchange_weak(
+                       cur_qpc, timestamp, std::memory_order_release, std::memory_order_relaxed)) {}
         }
-    } else {
-        uint64_t cur_qpc = mgr->test_last_processed_qpc_.load(std::memory_order_relaxed);
-        while (timestamp > cur_qpc &&
-               !mgr->test_last_processed_qpc_.compare_exchange_weak(
-                   cur_qpc, timestamp, std::memory_order_release, std::memory_order_relaxed)) {}
     }
 }
 

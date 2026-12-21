@@ -710,7 +710,8 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
     // 4. If explicit pacing overrides are supplied on CLI and preset is not CUSTOM, flip to CUSTOM
     const bool has_pacing_override_cli = (has_pacing_profile || has_high_refresh ||
                                           has_spike_mult || has_min_delta ||
-                                          has_swing_ratio || has_judder_alt);
+                                          has_swing_ratio || has_judder_alt ||
+                                          has_min_report_sev);
     if (has_pacing_override_cli) {
         if (has_preset && resolved_preset != DetectionPreset::CUSTOM) {
             resolved_preset = DetectionPreset::CUSTOM;
@@ -793,6 +794,18 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         err << "[STUTTOMETER] Error: --output does not support stdout ('-'); must specify a file path "
             << "(use --dump-events - for stdout streaming).\n";
         return CliParseResult::ERROR_USAGE;
+    }
+    if (session_file == "-") {
+        err << "[STUTTOMETER] Error: --session-file does not support stdout ('-'); must specify a file path.\n";
+        return CliParseResult::ERROR_USAGE;
+    }
+    if (!session_file.empty() && !output_dir.empty() && auto_save_mode == "session_bundle") {
+        err << "[STUTTOMETER] Warning: Both --session-file and --output-dir --auto-save-mode session_bundle are set; "
+            << "--session-file takes precedence and no bundle will be created in --output-dir.\n";
+    }
+    if (!dump_events_path.empty() && (redact || redact_addresses)) {
+        err << "[STUTTOMETER] Warning: --dump-events writes raw unredacted ETW event records; "
+            << "--redact and --redact-addresses do not apply to NDJSON event dumps.\n";
     }
 
     // Data-loss-safety notices routed to err (NOT out) so they survive --quiet.
@@ -902,18 +915,24 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         eff["window_post_ms"] = out_config.window_post_ms;
         eff["cooldown_ms"] = out_config.cooldown_ms;
         eff["buffer_slots"] = out_config.buffer_slots;
-        eff["target_pid"] = out_config.target_pid;
+        eff["target_pid"] = out_config.redact ? 0u : out_config.target_pid;
         eff["target_pid_manual"] = out_config.target_pid_manual;
-        eff["target_process_name"] = out_config.target_process_name;
-        eff["output_file"] = out_config.output_file;
-        eff["output_dir"] = out_config.output_dir;
-        eff["session_file"] = out_config.session_file;
+        eff["target_process_name"] = (out_config.redact && !out_config.target_process_name.empty())
+            ? std::string("Process_REDACTED") : out_config.target_process_name;
+        eff["output_file"] = (out_config.redact && !out_config.output_file.empty())
+            ? std::string("[PATH_REDACTED]") : out_config.output_file;
+        eff["output_dir"] = (out_config.redact && !out_config.output_dir.empty())
+            ? std::string("[PATH_REDACTED]") : out_config.output_dir;
+        eff["session_file"] = (out_config.redact && !out_config.session_file.empty())
+            ? std::string("[PATH_REDACTED]") : out_config.session_file;
         eff["auto_save_mode"] = out_config.auto_save_mode;
         eff["max_reports"] = out_config.max_reports;
         eff["provider_tier"] = out_config.provider_tier;
         eff["redact_addresses"] = out_config.redact_addresses;
         eff["min_report_severity"] = report_severity_to_string(out_config.min_report_severity);
         eff["min_report_severity_manual"] = out_config.min_report_severity_manual;
+        eff["dwm_min_missed_vblanks"] = out_config.dwm_min_missed_vblanks;
+        eff["kernel_frame_stall_min_missed_vblanks"] = out_config.kernel_frame_stall_min_missed_vblanks;
         eff["osd_min_severity"] = report_severity_to_string(out_config.osd_min_severity);
         eff["osd_min_severity_manual"] = out_config.osd_min_severity_manual;
         eff["dpc_threshold_us"] = out_config.dpc_threshold_us;

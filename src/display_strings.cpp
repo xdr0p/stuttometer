@@ -41,6 +41,7 @@ std::string_view hypothesis_display(std::string_view raw) noexcept {
     if (raw == "frame_pacing_judder")                return "Presentation Frame Pacing Judder";
     if (raw == "unprofiled_hardware_or_smi_stall")   return "Unprofiled Hardware or Firmware SMI Stall";
     if (raw == "insufficient_evidence")              return "Insufficient Diagnostic Evidence";
+    if (raw == "unattributed")                       return "Unattributed Anomaly";
     if (raw == "none" || raw == "None" || raw.empty()) return "None";
     if (raw == "Other")                              return "Other";
     return raw;

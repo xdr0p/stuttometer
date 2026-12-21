@@ -95,6 +95,8 @@ public:
     );
 
 private:
+    void refresh_locked(bool force) const;
+
     mutable std::mutex refresh_mutex_;
     mutable std::atomic<std::shared_ptr<const std::vector<DriverEntry>>> drivers_{nullptr};
     mutable std::atomic<uint64_t> last_refresh_qpc_{0};

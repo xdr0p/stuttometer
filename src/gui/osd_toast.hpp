@@ -58,6 +58,9 @@ private:
     State state_{State::HIDDEN};
     UINT current_dpi_{96};
     double font_scale_{1.0};
+    bool updating_position_{false};
+    OsdPosition last_position_{OsdPosition::TOP_RIGHT};
+    uint32_t last_target_pid_{0};
     std::chrono::steady_clock::time_point display_deadline_;
     uint32_t display_duration_ms_{3500};
     OsdToastData current_data_;

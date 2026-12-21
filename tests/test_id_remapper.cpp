@@ -108,12 +108,39 @@ static void test_audio_origin_pid_remapping() {
     STUTTO_ASSERT(std::find(ids.begin(), ids.end(), 14716U) != ids.end());
 }
 
+static void test_underscore_pid_seeding_and_extract_boundaries() {
+    std::cout << "[TEST] IdRemapper PID_underscore seeding/remapping (H-10) & extract boundary check (L-12)...\n";
+    stuttometer::DiagnosticReport report{};
+    report.target_process = "Worker PID_18420";
+    report.attribution_process = "Helper PID_22334";
+    stuttometer::Diagnosis diag{};
+    stuttometer::EvidenceItem ev{};
+    ev.driver_module = "mod PID_33445";
+    diag.evidence.push_back(ev);
+    report.diagnoses.push_back(diag);
+
+    stuttometer::IdRemapper remapper;
+    remapper.seed_from_report(report);
+    STUTTO_ASSERT(remapper.map_id(18420) == 1);
+    STUTTO_ASSERT(remapper.map_id(22334) == 2);
+    STUTTO_ASSERT(remapper.map_id(33445) == 3);
+
+    const std::string remapped = remapper.remap_text("PID_18420 vs my_pid_123 and PID_22334");
+    STUTTO_ASSERT(remapped == "PID_1 vs my_pid_123 and PID_2");
+
+    std::vector<uint32_t> extracted;
+    stuttometer::extract_ids_from_text_impl("PID 12.5 PID -99 PID 0x1234 PID_456 my_pid_789", extracted);
+    STUTTO_ASSERT(extracted.size() == 1);
+    STUTTO_ASSERT(extracted[0] == 456U);
+}
+
 int main() {
     test_basic_mapping_and_constants();
     test_report_seeding_and_text_remap();
     test_cross_digit_collision_safety();
     test_hex_adjacent_id_boundary_matching();
     test_audio_origin_pid_remapping();
+    test_underscore_pid_seeding_and_extract_boundaries();
     std::cout << "All IdRemapper tests PASSED.\n";
     return 0;
 }

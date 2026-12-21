@@ -34,6 +34,7 @@ void init_process_dark_mode() {
         if (flush_menu) {
             flush_menu();
         }
+        FreeLibrary(hUxtheme);
     }
 }
 
@@ -69,6 +70,7 @@ void apply_window_dark_titlebar(HWND hwnd) {
 
 double apply_effective_ui_scale(double desired_scale, UINT dpi, const RECT& work_area, DWORD main_style) noexcept {
     if (dpi == 0) dpi = 96;
+    if (!std::isfinite(desired_scale)) desired_scale = 1.0;
     const double clamped_desired = std::clamp(desired_scale, 1.0, 1.5);
     const int work_w = static_cast<int>(work_area.right - work_area.left);
     const int work_h = static_cast<int>(work_area.bottom - work_area.top);
@@ -98,6 +100,7 @@ double apply_effective_ui_scale(double desired_scale, UINT dpi, const RECT& work
 }
 
 void create_theme_fonts(UINT dpi) {
+    if (dpi == 0) dpi = 96;
     if (g_current_dpi == dpi && g_font_ui_scale == g_ui_scale && g_font_ui != nullptr) {
         return;
     }
@@ -181,6 +184,7 @@ void for_each_theme_pen(GdiThemeCache& t, Fn&& fn) {
 } // namespace
 
 void GdiThemeCache::init() {
+    destroy();
     br_bg = CreateSolidBrush(COLOR_BG);
     br_header = CreateSolidBrush(COLOR_HEADER_BG);
     br_card = CreateSolidBrush(COLOR_CARD_BG);

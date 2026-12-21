@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace stuttometer::gui {
 
@@ -496,12 +497,23 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
             SelectObject(hdc, old_br);
             SelectObject(hdc, old_pen);
 
-            wchar_t text[256] = {0};
-            int cur_sel = static_cast<int>(SendMessageW(hwnd, CB_GETCURSEL, 0, 0));
+            std::wstring text;
+            LRESULT cur_sel = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
             if (cur_sel != CB_ERR) {
-                SendMessageW(hwnd, CB_GETLBTEXT, cur_sel, reinterpret_cast<LPARAM>(text));
+                LRESULT len = SendMessageW(hwnd, CB_GETLBTEXTLEN, static_cast<WPARAM>(cur_sel), 0);
+                if (len != CB_ERR && len > 0) {
+                    std::vector<wchar_t> buf(static_cast<size_t>(len) + 1, L'\0');
+                    if (SendMessageW(hwnd, CB_GETLBTEXT, static_cast<WPARAM>(cur_sel), reinterpret_cast<LPARAM>(buf.data())) != CB_ERR) {
+                        text.assign(buf.data());
+                    }
+                }
             } else {
-                GetWindowTextW(hwnd, text, 256);
+                int len = GetWindowTextLengthW(hwnd);
+                if (len > 0) {
+                    std::vector<wchar_t> buf(static_cast<size_t>(len) + 1, L'\0');
+                    GetWindowTextW(hwnd, buf.data(), len + 1);
+                    text.assign(buf.data());
+                }
             }
 
             SetBkMode(hdc, TRANSPARENT);
@@ -513,7 +525,7 @@ LRESULT CALLBACK DarkComboSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
             RECT text_rc = rc;
             text_rc.left += scale_hwnd_px(hwnd, 8);
             text_rc.right -= scale_hwnd_px(hwnd, 24);
-            DrawTextW(hdc, text, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(hdc, text.c_str(), -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             COLORREF arrow_col = IsWindowEnabled(hwnd) ? COLOR_TEXT_MUTED : COLOR_TEXT_DIM;
             const int cx = rc.right - scale_hwnd_px(hwnd, 14);

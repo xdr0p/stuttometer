@@ -22,16 +22,18 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
-#include <condition_variable>
+#include <type_traits>
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
 #endif
 
 static std::atomic<bool> g_stop_requested{false};
-static std::atomic<bool> g_shutdown_done{false};
-static std::mutex g_shutdown_mutex;
-static std::condition_variable g_shutdown_cv;
+#if defined(_WIN32)
+static std::atomic<uint32_t> g_shutdown_done{0};
+static_assert(std::is_trivially_destructible_v<std::atomic<uint32_t>>,
+              "Shutdown flag must be trivially destructible to avoid CRT teardown races");
+#endif
 
 static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
@@ -39,11 +41,20 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
         return TRUE;
     } else if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
         g_stop_requested.store(true, std::memory_order_release);
-        // Block until main() stops trace sessions or until 4s timeout expires to prevent orphaned kernel logger
-        std::unique_lock<std::mutex> lock(g_shutdown_mutex);
-        g_shutdown_cv.wait_for(lock, std::chrono::milliseconds(4000), []() {
-            return g_shutdown_done.load(std::memory_order_acquire);
-        });
+        // Block until main() stops trace sessions or until 4s timeout expires to prevent orphaned kernel logger.
+        // Uses WaitOnAddress on a trivially-destructible atomic to avoid handle-close and CRT teardown races.
+#if defined(_WIN32)
+        uint32_t undesired = 0;
+        const ULONGLONG deadline = GetTickCount64() + 4000ULL;
+        while (g_shutdown_done.load(std::memory_order_acquire) == 0) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                break;
+            }
+            const DWORD remaining = static_cast<DWORD>(deadline - now);
+            WaitOnAddress(&g_shutdown_done, &undesired, sizeof(undesired), remaining);
+        }
+#endif
         return TRUE;
     }
     return FALSE;
@@ -69,15 +80,16 @@ struct ConsoleCtrlHandlerGuard {
     bool installed{false};
     ConsoleCtrlHandlerGuard() {
         g_stop_requested.store(false, std::memory_order_release);
-        g_shutdown_done.store(false, std::memory_order_release);
+#if defined(_WIN32)
+        g_shutdown_done.store(0, std::memory_order_release);
+#endif
         installed = (SetConsoleCtrlHandler(console_ctrl_handler, TRUE) != FALSE);
     }
     ~ConsoleCtrlHandlerGuard() {
-        {
-            std::lock_guard<std::mutex> lock(g_shutdown_mutex);
-            g_shutdown_done.store(true, std::memory_order_release);
-        }
-        g_shutdown_cv.notify_all();
+#if defined(_WIN32)
+        g_shutdown_done.store(1, std::memory_order_release);
+        WakeByAddressAll(&g_shutdown_done);
+#endif
         if (installed) {
             SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
         }
@@ -234,9 +246,15 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
     if (!target_pid_manual && !target_process_name.empty()) {
         target_pid = stuttometer::resolve_process_name_to_pid(target_process_name);
         if (target_pid != 0) {
-            info << "info: [STUTTOMETER] Target process '" << target_process_name << "' matched PID " << target_pid << "\n";
+            if (redact) {
+                info << "info: [STUTTOMETER] Target process 'Process_REDACTED' matched.\n";
+            } else {
+                info << "info: [STUTTOMETER] Target process '" << target_process_name << "' matched PID " << target_pid << "\n";
+            }
         } else {
-            info << "info: [STUTTOMETER] Target process '" << target_process_name << "' not currently running. Waiting for process to launch...\n";
+            info << "info: [STUTTOMETER] Target process '"
+                 << (redact ? std::string_view("Process_REDACTED") : std::string_view(target_process_name))
+                 << "' not currently running. Waiting for process to launch...\n";
         }
     }
 
@@ -307,9 +325,51 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
              << "Stutters under " << std::setprecision(1) << present_threshold_ms << " ms will not be reported.\n";
     }
 
+    // Open session bundle after query_display_refresh_info() and before session_mgr.start() (M-20).
+    stuttometer::SessionBundleWriter bundle_writer;
+    if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
+        const nlohmann::json cfg_snap = {
+            {"provider_tier", provider_tier},
+            {"window_pre_ms", window_pre_ms},
+            {"window_post_ms", window_post_ms},
+            {"cooldown_ms", cooldown_ms},
+            {"present_threshold_ms", present_threshold_ms},
+            {"hardware_vblank_ms", trig_config.vblank_interval_ms},
+            {"target_process", target_process_name},
+            {"output_dir", output_dir},
+            {"session_file", config.session_file}
+        };
+        const bool bundle_ok = !config.session_file.empty()
+            ? bundle_writer.open(
+                  std::filesystem::path(stuttometer::utf8_to_utf16(config.session_file)),
+                  cfg_snap,
+                  redact,
+                  stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
+                  false,
+                  config.redact_addresses)
+            : bundle_writer.open_in_dir(
+                  std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)),
+                  cfg_snap,
+                  redact,
+                  stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
+                  config.redact_addresses);
+        if (!bundle_ok) {
+            if (!config.session_file.empty()) {
+                std::cerr << "error: [STUTTOMETER] Failed to open session file '" << config.session_file << "'\n";
+            } else {
+                std::cerr << "error: [STUTTOMETER] Failed to open session bundle in '" << output_dir << "'\n";
+            }
+            if (ndjson_writer) {
+                ndjson_writer->stop();
+            }
+            return 1;
+        }
+    }
+
     stuttometer::TriggerEngine trigger_engine(trig_config, qpc_freq);
     stuttometer::EtwSessionManager session_mgr(flight_recorder, trigger_engine, etw_config);
     session_mgr.set_target_pid(trig_config.target_pid);
+    session_mgr.prime_sync_time();
     if (ndjson_writer) {
         session_mgr.set_ndjson_writer(ndjson_writer.get());
     }
@@ -358,43 +418,9 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
 
         stuttometer::CorrelationEngine correlator(driver_resolver, thresholds, &session_mgr);
         stuttometer::JsonReporter reporter(config.redact_addresses);
-        // Declared strictly before async_writer so they outlive async_writer.stop();
+        // Declared strictly before async_writer so it outlives async_writer.stop();
         // per_trigger_remapper and bundle_writer are mutated on async_writer's single worker thread.
         stuttometer::IdRemapper per_trigger_remapper;
-        stuttometer::SessionBundleWriter bundle_writer;
-        if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
-            const nlohmann::json cfg_snap = {
-                {"provider_tier", provider_tier},
-                {"window_pre_ms", window_pre_ms},
-                {"window_post_ms", window_post_ms},
-                {"cooldown_ms", cooldown_ms},
-                {"present_threshold_ms", present_threshold_ms},
-                {"hardware_vblank_ms", trig_config.vblank_interval_ms},
-                {"target_process", target_process_name},
-                {"output_dir", output_dir},
-                {"session_file", config.session_file}
-            };
-            if (!config.session_file.empty()) {
-                if (!bundle_writer.open(
-                        std::filesystem::path(stuttometer::utf8_to_utf16(config.session_file)),
-                        cfg_snap,
-                        redact,
-                        stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
-                        false,
-                        config.redact_addresses)) {
-                    std::cerr << "error: [STUTTOMETER] Failed to open session file '" << config.session_file << "'\n";
-                }
-            } else {
-                if (!bundle_writer.open_in_dir(
-                        std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)),
-                        cfg_snap,
-                        redact,
-                        stuttometer::SessionBundleWriter::DEFAULT_MAX_RETAINED_FILES,
-                        config.redact_addresses)) {
-                    std::cerr << "error: [STUTTOMETER] Failed to open session bundle in '" << output_dir << "'\n";
-                }
-            }
-        }
         stuttometer::session_helpers::AsyncReportWriter async_writer;
         // Stack-local watcher declared after trigger_engine & session_mgr so it stops before them on unwind.
         stuttometer::ProcessWatcher watcher;
@@ -421,10 +447,17 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                 return static_cast<stuttometer::TriggerEngine*>(ud)->active_target_pid();
             };
             static std::atomic<bool> s_cli_present_manual{false};
+            static std::atomic<bool> s_cli_redact{false};
             s_cli_present_manual.store(config.present_threshold_manual, std::memory_order_release);
+            s_cli_redact.store(redact, std::memory_order_release);
             callbacks.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
+                const bool red = s_cli_redact.load(std::memory_order_acquire);
                 with_info_stream([&](std::ostream& os) {
-                    os << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
+                    if (red) {
+                        os << "info: [STUTTOMETER] Target process 'Process_REDACTED' active\n";
+                    } else {
+                        os << "info: [STUTTOMETER] Target process '" << name << "' active (PID " << pid << ")\n";
+                    }
                 });
                 stuttometer::DisplayRefreshInfo disp = stuttometer::query_display_refresh_info(pid);
                 if (disp.query_succeeded && disp.vblank_interval_ms > 0.0 && ud) {
@@ -435,8 +468,11 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                 }
             };
             callbacks.on_detach_success = [](uint32_t, std::string_view name, void*) {
+                const bool red = s_cli_redact.load(std::memory_order_acquire);
                 with_info_stream([&](std::ostream& os) {
-                    os << "info: [STUTTOMETER] Target process '" << name << "' closed. Waiting for restart...\n";
+                    os << "info: [STUTTOMETER] Target process '"
+                       << (red ? std::string_view("Process_REDACTED") : name)
+                       << "' closed. Waiting for restart...\n";
                 });
             };
             watcher.start(target_process_name, callbacks);

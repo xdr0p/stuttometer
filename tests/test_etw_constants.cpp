@@ -43,11 +43,13 @@ static void test_kernel_opcodes_and_payloads() {
     static_assert(stuttometer::KERNEL_OPCODE_THREAD_END == 2, "KERNEL_OPCODE_THREAD_END must be 2");
     static_assert(stuttometer::KERNEL_OPCODE_THREAD_DCSTART == 3, "KERNEL_OPCODE_THREAD_DCSTART must be 3");
     static_assert(stuttometer::KERNEL_OPCODE_THREAD_DCEND == 4, "KERNEL_OPCODE_THREAD_DCEND must be 4");
+    static_assert(stuttometer::KERNEL_OPCODE_ISR_MSI == 50, "KERNEL_OPCODE_ISR_MSI must be 50");
     static_assert(stuttometer::KERNEL_OPCODE_ISR_CLASSIC == 67, "KERNEL_OPCODE_ISR_CLASSIC must be 67");
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_START == 1);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_END == 2);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_DCSTART == 3);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_THREAD_DCEND == 4);
+    STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_ISR_MSI == 50);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_DPC_CLASSIC == 66);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_ISR_CLASSIC == 67);
     STUTTO_ASSERT(stuttometer::KERNEL_OPCODE_DPC == 68);
@@ -152,8 +154,8 @@ static void test_provider_guids_and_events() {
     STUTTO_ASSERT(stuttometer::DISK_IO_GUID.Data4[6] == 0xBA);
     STUTTO_ASSERT(stuttometer::DISK_IO_GUID.Data4[7] == 0x7C);
 
-    // Page Fault Provider {3D6FA8D2-FE05-11D0-9DDA-00C04FD7BA7C}
-    STUTTO_ASSERT(stuttometer::PAGE_FAULT_GUID.Data1 == 0x3D6FA8D2);
+    // Page Fault Provider {3D6FA8D3-FE05-11D0-9DDA-00C04FD7BA7C} (PageFaultGuid / PageFault_V2)
+    STUTTO_ASSERT(stuttometer::PAGE_FAULT_GUID.Data1 == 0x3D6FA8D3);
     STUTTO_ASSERT(stuttometer::PAGE_FAULT_GUID.Data2 == 0xFE05);
     STUTTO_ASSERT(stuttometer::PAGE_FAULT_GUID.Data3 == 0x11D0);
     STUTTO_ASSERT(stuttometer::PAGE_FAULT_GUID.Data4[0] == 0x9D);

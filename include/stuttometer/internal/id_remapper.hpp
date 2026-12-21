@@ -69,12 +69,15 @@ inline bool is_id_boundary_match(std::string_view text, size_t match_pos, size_t
 }
 
 inline constexpr bool is_id_marker_sep(char c) noexcept {
-    return c == ' ' || c == ':' || c == '=' || c == '#' || c == '-';
+    return c == ' ' || c == ':' || c == '=' || c == '#' || c == '-' || c == '_';
 }
 
 inline size_t match_id_marker_at(std::string_view text, size_t pos) noexcept {
-    if (pos > 0 && std::isalnum(static_cast<unsigned char>(text[pos - 1]))) {
-        return 0;
+    if (pos > 0) {
+        const unsigned char prev = static_cast<unsigned char>(text[pos - 1]);
+        if (std::isalnum(prev) || prev == '_') {
+            return 0;
+        }
     }
     constexpr std::string_view kMarkers[] = { "thread", "tid", "pid" };
     for (std::string_view marker : kMarkers) {
@@ -143,21 +146,28 @@ inline void extract_ids_from_text_impl(std::string_view text, std::vector<uint32
     while (i < text.size()) {
         const size_t marker_len = match_id_marker_at(text, i);
         if (marker_len > 0) {
-            size_t pos = i + marker_len;
-            while (pos < text.size() && is_id_marker_sep(text[pos])) {
-                ++pos;
+            size_t num_start = i + marker_len;
+            while (num_start < text.size() && is_id_marker_sep(text[num_start])) {
+                ++num_start;
             }
-            if (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
+            if (num_start < text.size() && std::isdigit(static_cast<unsigned char>(text[num_start]))) {
+                size_t num_end = num_start;
                 uint64_t val = 0;
-                while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
-                    val = val * 10 + static_cast<uint64_t>(text[pos] - '0');
-                    if (val > 0xFFFFFFFFULL) break;
-                    ++pos;
+                bool overflow = false;
+                while (num_end < text.size() && std::isdigit(static_cast<unsigned char>(text[num_end]))) {
+                    if (!overflow) {
+                        val = val * 10 + static_cast<uint64_t>(text[num_end] - '0');
+                        if (val > 0xFFFFFFFFULL) {
+                            overflow = true;
+                        }
+                    }
+                    ++num_end;
                 }
-                if (val > 0 && val <= 0xFFFFFFFFULL) {
+                const size_t num_len = num_end - num_start;
+                if (!overflow && val > 0 && is_id_boundary_match(text, num_start, num_len)) {
                     out_ids.push_back(static_cast<uint32_t>(val));
                 }
-                i = pos;
+                i = num_end;
                 continue;
             }
         }
@@ -198,18 +208,20 @@ public:
         }
 
         std::vector<uint32_t> text_ids;
-        for (const auto& diag : report.diagnoses) {
+        auto seed_text = [&](std::string_view sv) {
             text_ids.clear();
-            extract_ids_from_text_impl(diag.summary, text_ids);
+            extract_ids_from_text_impl(sv, text_ids);
             for (uint32_t id : text_ids) {
                 (void)map_id(id);
             }
+        };
+        seed_text(report.target_process);
+        seed_text(report.attribution_process);
+        for (const auto& diag : report.diagnoses) {
+            seed_text(diag.summary);
             for (const auto& ev : diag.evidence) {
-                text_ids.clear();
-                extract_ids_from_text_impl(ev.extra_info, text_ids);
-                for (uint32_t id : text_ids) {
-                    (void)map_id(id);
-                }
+                seed_text(ev.driver_module);
+                seed_text(ev.extra_info);
             }
         }
     }

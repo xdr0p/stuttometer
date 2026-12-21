@@ -87,6 +87,7 @@ public:
         }
         insertion_failures_.store(0, std::memory_order_relaxed);
         unpaired_evictions_.store(0, std::memory_order_relaxed);
+        last_sweep_evictions_.store(0, std::memory_order_relaxed);
         active_count_.store(0, std::memory_order_relaxed);
         tombstone_count_.store(0, std::memory_order_relaxed);
     }
@@ -101,7 +102,6 @@ public:
         maybe_sweep_tombstones();
 
         const size_t start_idx = hash_key(key) & MASK;
-        constexpr size_t MAX_PROBES = 128;
         constexpr size_t MAX_SLOT_SPINS = 64;
         constexpr size_t MAX_INSERT_RETRIES = 8;
 
@@ -278,7 +278,6 @@ public:
         if (key == 0) return false;
 
         const size_t start_idx = hash_key(key) & MASK;
-        constexpr size_t MAX_PROBES = 128;
         constexpr size_t MAX_SLOT_SPINS = 64;
         constexpr size_t MAX_RETRIES = 4;
 
@@ -366,7 +365,6 @@ public:
         maybe_sweep_tombstones();
 
         const size_t start_idx = hash_key(key) & MASK;
-        constexpr size_t MAX_PROBES = 128;
         constexpr size_t MAX_SLOT_SPINS = 64;
         constexpr size_t MAX_INSERT_RETRIES = 8;
 
@@ -536,7 +534,6 @@ public:
         if (key == 0) return false;
 
         const size_t start_idx = hash_key(key) & MASK;
-        constexpr size_t MAX_PROBES = 128;
         constexpr size_t MAX_SLOT_SPINS = 64;
         constexpr size_t MAX_RETRIES = 4;
 
@@ -638,7 +635,6 @@ public:
         if (key == 0) return false;
 
         const size_t start_idx = hash_key(key) & MASK;
-        constexpr size_t MAX_PROBES = 128;
         constexpr size_t MAX_SLOT_SPINS = 64;
         constexpr size_t MAX_RETRIES = 4;
 
@@ -785,6 +781,7 @@ public:
 
 private:
     static constexpr size_t MASK = Capacity - 1;
+    static constexpr size_t MAX_PROBES = 128;
 
     // Fast 64-bit splitmix hash
     static constexpr size_t hash_key(uint64_t x) noexcept {
@@ -800,24 +797,97 @@ private:
         if (tombstone_count_.load(std::memory_order_relaxed) < (Capacity / 4)) {
             return;
         }
-        if (active_count_.load(std::memory_order_acquire) != 0) {
+        const uint64_t evicts = unpaired_evictions_.load(std::memory_order_relaxed);
+        if (active_count_.load(std::memory_order_acquire) == 0) {
+            for (size_t i = 0; i < Capacity; ++i) {
+                if (active_count_.load(std::memory_order_acquire) != 0) {
+                    return;
+                }
+                uint8_t expected = STATE_TOMBSTONE;
+                if (slots_[i].state.compare_exchange_strong(
+                        expected, STATE_EMPTY, std::memory_order_acq_rel)) {
+                    tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+            last_sweep_evictions_.store(evicts, std::memory_order_relaxed);
             return;
         }
+
+        // Active-entries path (single-inserter thread): monotonic gate avoids stale high-watermarks
+        // and keeps eviction-free insert/erase churn off the sweep path.
+        if ((evicts - last_sweep_evictions_.load(std::memory_order_relaxed)) < (Capacity / 8)) {
+            return;
+        }
+
+        // Pass 1: single-pass backward cluster collapse from every STATE_EMPTY slot.
+        bool saw_empty = false;
         for (size_t i = 0; i < Capacity; ++i) {
-            if (active_count_.load(std::memory_order_acquire) != 0) {
-                return;
-            }
-            uint8_t expected = STATE_TOMBSTONE;
-            if (slots_[i].state.compare_exchange_strong(
-                    expected, STATE_EMPTY, std::memory_order_acq_rel)) {
-                tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+            if (slots_[i].state.load(std::memory_order_acquire) == STATE_EMPTY) {
+                saw_empty = true;
+                for (size_t step = 1; step <= MAX_PROBES; ++step) {
+                    const size_t prev_idx = (i - step) & MASK;
+                    uint8_t expected = STATE_TOMBSTONE;
+                    if (!slots_[prev_idx].state.compare_exchange_strong(
+                            expected, STATE_EMPTY, std::memory_order_acq_rel)) {
+                        break;
+                    }
+                    tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                }
             }
         }
+
+        // Pass 2: Zero-STATE_EMPTY fallback using a zero-alloc stack bitset.
+        // Marks every slot on [home..v] for every currently STATE_VALID entry; aborts cleanly
+        // without updating last_sweep_evictions_ if any concurrent mutation is observed.
+        if (!saw_empty && active_count_.load(std::memory_order_acquire) < Capacity) {
+            constexpr size_t BITSET_WORDS = (Capacity + 63) / 64;
+            uint64_t needed[BITSET_WORDS]{};
+
+            for (size_t v = 0; v < Capacity; ++v) {
+                const uint8_t st = slots_[v].state.load(std::memory_order_acquire);
+                if (st == STATE_WRITING) {
+                    return;
+                }
+                if (st == STATE_EMPTY) {
+                    saw_empty = true;
+                    continue;
+                }
+                if (st == STATE_VALID) {
+                    const uint64_t k = slots_[v].key.load(std::memory_order_acquire);
+                    if (k == 0 || slots_[v].state.load(std::memory_order_acquire) != STATE_VALID) {
+                        return;
+                    }
+                    const size_t home = hash_key(k) & MASK;
+                    const size_t dist = (v - home) & MASK;
+                    if (dist >= MAX_PROBES) {
+                        return;
+                    }
+                    for (size_t p = 0; p <= dist; ++p) {
+                        const size_t idx = (home + p) & MASK;
+                        needed[idx >> 6] |= (uint64_t{1} << (idx & 63));
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < Capacity; ++i) {
+                if ((needed[i >> 6] & (uint64_t{1} << (i & 63))) != 0) {
+                    continue;
+                }
+                uint8_t expected = STATE_TOMBSTONE;
+                if (slots_[i].state.compare_exchange_strong(
+                        expected, STATE_EMPTY, std::memory_order_acq_rel)) {
+                    tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+        }
+
+        last_sweep_evictions_.store(evicts, std::memory_order_relaxed);
     }
 
     std::unique_ptr<Slot[]> slots_;
     alignas(64) std::atomic<uint64_t> insertion_failures_{0};
     alignas(64) std::atomic<uint64_t> unpaired_evictions_{0};
+    std::atomic<uint64_t> last_sweep_evictions_{0};
     alignas(64) std::atomic<size_t> active_count_{0};
     std::atomic<size_t> tombstone_count_{0};
 };

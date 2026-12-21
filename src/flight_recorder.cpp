@@ -161,6 +161,11 @@ void FlightRecorder::scan_into(
 
         while (true) {
             uint64_t seq1 = slot.sequence.load(std::memory_order_acquire);
+            if (seq1 > expected_seq) {
+                // Slot was lapped by a newer generation before we could read it
+                ++local_dropped;
+                break;
+            }
 
             // 1. In-flight writer spin wait
             while ((seq1 % 2) != 0 && slot_spins < MAX_SLOT_SPINS && global_retries < GLOBAL_SNAPSHOT_RETRY_BUDGET) {
@@ -168,6 +173,12 @@ void FlightRecorder::scan_into(
                 ++slot_spins;
                 ++global_retries;
                 seq1 = slot.sequence.load(std::memory_order_acquire);
+            }
+
+            if (seq1 > expected_seq) {
+                // Slot was lapped while spinning for an in-flight writer
+                ++local_dropped;
+                break;
             }
 
             if ((seq1 % 2) != 0) {

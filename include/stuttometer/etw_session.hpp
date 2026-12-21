@@ -65,7 +65,7 @@ inline constexpr GUID DISK_IO_GUID = {
 };
 
 inline constexpr GUID PAGE_FAULT_GUID = {
-    0x3D6FA8D2, 0xFE05, 0x11D0, { 0x9D, 0xDA, 0x00, 0xC0, 0x4F, 0xD7, 0xBA, 0x7C }
+    0x3D6FA8D3, 0xFE05, 0x11D0, { 0x9D, 0xDA, 0x00, 0xC0, 0x4F, 0xD7, 0xBA, 0x7C }
 };
 
 inline constexpr GUID KERNEL_PROCESSOR_POWER_GUID = {
@@ -444,23 +444,14 @@ public:
     }
 
     [[nodiscard]] ProviderStatus provider_status() const noexcept {
-        ProviderStatus out{};
-        uint64_t s1 = 0, s2 = 0;
-        do {
-            s1 = provider_status_seq_.load(std::memory_order_acquire);
-            while (s1 % 2 != 0) {
-                cpu_pause();
-                s1 = provider_status_seq_.load(std::memory_order_acquire);
-            }
-            out = provider_status_;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            s2 = provider_status_seq_.load(std::memory_order_acquire);
-        } while (s1 != s2);
-        return out;
+        return unpack_provider_status(provider_status_mask_.load(std::memory_order_acquire));
     }
 
     // Must be called prior to start(). Pointer must remain valid for the session lifetime.
     void set_ndjson_writer(NdjsonWriter* writer);
+
+    // Captures initial FILETIME/QPC sync pair so early NDJSON meta lines are never zeroed.
+    void prime_sync_time() noexcept;
 
     // Test hook for testing on_event_record in unit tests without starting live ETW sessions
     void set_running_for_test(bool r) noexcept {
@@ -626,6 +617,9 @@ private:
         sync_time_seq_.store(s + 2, std::memory_order_release); // even = published
     }
 
+    static void stop_trace_session_handle(std::atomic<TRACEHANDLE>& sess_atomic) noexcept;
+    static void close_trace_consumer_handle(std::atomic<TRACEHANDLE>& trace_atomic) noexcept;
+
     void active_flush_worker_loop();
     void drain_hotpath_warnings();
     bool validate_dwm_glitch_schema(DwmGlitchSchema& out_schema) noexcept;
@@ -653,11 +647,46 @@ private:
     uint32_t recent_dwm_glitch_idx_{0};
     DwmGlitchSchema dwm_glitch_schema_{};
     AudioGlitchSchema audio_glitch_schema_{};
+    static constexpr uint32_t pack_provider_status(const ProviderStatus& s) noexcept {
+        uint32_t mask = 0;
+        if (s.dxgi_enabled)             mask |= (1U << 0);
+        if (s.audio_enabled)            mask |= (1U << 1);
+        if (s.dxgkrnl_enabled)          mask |= (1U << 2);
+        if (s.dwm_core_enabled)         mask |= (1U << 3);
+        if (s.kernel_dpc_enabled)       mask |= (1U << 4);
+        if (s.kernel_disk_enabled)      mask |= (1U << 5);
+        if (s.kernel_cswitch_enabled)   mask |= (1U << 6);
+        if (s.kernel_pagefault_enabled) mask |= (1U << 7);
+        if (s.processor_power_enabled)  mask |= (1U << 8);
+        if (s.antimalware_enabled)      mask |= (1U << 9);
+        if (s.d3d12_enabled)            mask |= (1U << 10);
+        if (s.kernel_memory_enabled)    mask |= (1U << 11);
+        if (s.kernel_process_enabled)   mask |= (1U << 12);
+        return mask;
+    }
+
+    static constexpr ProviderStatus unpack_provider_status(uint32_t mask) noexcept {
+        ProviderStatus s{};
+        s.dxgi_enabled             = (mask & (1U << 0)) != 0;
+        s.audio_enabled            = (mask & (1U << 1)) != 0;
+        s.dxgkrnl_enabled          = (mask & (1U << 2)) != 0;
+        s.dwm_core_enabled         = (mask & (1U << 3)) != 0;
+        s.kernel_dpc_enabled       = (mask & (1U << 4)) != 0;
+        s.kernel_disk_enabled      = (mask & (1U << 5)) != 0;
+        s.kernel_cswitch_enabled   = (mask & (1U << 6)) != 0;
+        s.kernel_pagefault_enabled = (mask & (1U << 7)) != 0;
+        s.processor_power_enabled  = (mask & (1U << 8)) != 0;
+        s.antimalware_enabled      = (mask & (1U << 9)) != 0;
+        s.d3d12_enabled            = (mask & (1U << 10)) != 0;
+        s.kernel_memory_enabled    = (mask & (1U << 11)) != 0;
+        s.kernel_process_enabled   = (mask & (1U << 12)) != 0;
+        return s;
+    }
+
     std::atomic<uint64_t> sync_time_utc_{0};
     std::atomic<uint64_t> sync_time_qpc_{0};
     std::atomic<uint64_t> sync_time_seq_{0};
-    ProviderStatus provider_status_{};
-    std::atomic<uint64_t> provider_status_seq_{0};
+    std::atomic<uint32_t> provider_status_mask_{0};
     std::atomic<uint32_t> user_events_lost_{0};
     std::atomic<uint32_t> kernel_events_lost_{0};
     std::atomic<uint32_t> user_buffers_lost_{0};

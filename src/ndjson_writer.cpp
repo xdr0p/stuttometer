@@ -70,6 +70,7 @@ NdjsonWriter::~NdjsonWriter() {
 }
 
 void NdjsonWriter::stop() noexcept {
+    std::lock_guard<std::mutex> stop_lock(stop_mutex_);
     bool expected_stopped = false;
     if (stopped_.compare_exchange_strong(expected_stopped, true, std::memory_order_release)) {
         {
@@ -114,6 +115,14 @@ void NdjsonWriter::record_io_error(const char* op) noexcept {
     if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
         std::cerr << "[NDJSON] Error: " << op << " failed (errno=" << errno << "): "
                   << std::strerror(errno) << "\n";
+    }
+}
+
+void NdjsonWriter::record_io_error(const char* op, const std::error_code& ec) noexcept {
+    io_errors_.fetch_add(1, std::memory_order_relaxed);
+    if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+        std::cerr << "[NDJSON] Error: " << op << " failed (code=" << ec.value() << "): "
+                  << ec.message() << "\n";
     }
 }
 
@@ -232,24 +241,47 @@ void NdjsonWriter::rotate_files() {
             // Truncate active file - will be reopened below
         } else if (max_files_ > 1) {
             // Delete oldest rotated file if it exists: base.(max_files - 1)
-            std::filesystem::remove(make_rotated_path(max_files_ - 1), ec);
+            const std::filesystem::path oldest = make_rotated_path(max_files_ - 1);
+            if (std::filesystem::exists(oldest, ec) && !ec) {
+                std::filesystem::remove(oldest, ec);
+                if (ec) {
+                    base_rename_failed = true;
+                    record_io_error("remove", ec);
+                }
+            } else if (ec) {
+                base_rename_failed = true;
+                record_io_error("exists", ec);
+            }
 
             // Rename base.i -> base.(i+1) for i = max_files - 2 down to 1
-            for (size_t i = max_files_ - 2; i >= 1; --i) {
+            for (size_t i = max_files_ - 2; !base_rename_failed && i >= 1; --i) {
                 std::filesystem::path src = make_rotated_path(i);
                 std::filesystem::path dst = make_rotated_path(i + 1);
-                if (std::filesystem::exists(src, ec)) {
+                ec.clear();
+                if (std::filesystem::exists(src, ec) && !ec) {
                     std::filesystem::rename(src, dst, ec);
+                    if (ec) {
+                        base_rename_failed = true;
+                        record_io_error("rename", ec);
+                    }
+                } else if (ec) {
+                    base_rename_failed = true;
+                    record_io_error("exists", ec);
                 }
             }
 
             // Rename base -> base.1
-            ec.clear();
-            if (std::filesystem::exists(base_path_, ec) && !ec) {
-                std::filesystem::rename(base_path_, make_rotated_path(1), ec);
-                if (ec) {
+            if (!base_rename_failed) {
+                ec.clear();
+                if (std::filesystem::exists(base_path_, ec) && !ec) {
+                    std::filesystem::rename(base_path_, make_rotated_path(1), ec);
+                    if (ec) {
+                        base_rename_failed = true;
+                        record_io_error("rename", ec);
+                    }
+                } else if (ec) {
                     base_rename_failed = true;
-                    record_io_error("rename");
+                    record_io_error("exists", ec);
                 }
             }
         }
@@ -348,7 +380,19 @@ void NdjsonWriter::worker_loop() {
         }
 
         if (meta_resync_pending_.exchange(false, std::memory_order_acquire)) {
-            emit_meta_line();
+            try {
+                emit_meta_line();
+            } catch (const std::exception& ex) {
+                io_errors_.fetch_add(1, std::memory_order_relaxed);
+                if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                    std::cerr << "[NDJSON] Error: Exception in emit_meta_line: " << ex.what() << "\n";
+                }
+            } catch (...) {
+                io_errors_.fetch_add(1, std::memory_order_relaxed);
+                if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                    std::cerr << "[NDJSON] Error: Unknown exception in emit_meta_line.\n";
+                }
+            }
         }
 
         size_t pos = dequeue_pos_.load(std::memory_order_relaxed);

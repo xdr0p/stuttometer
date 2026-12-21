@@ -705,6 +705,49 @@ static void test_redact_diagnosis_summary_contract() {
     std::cout << "  -> redact_diagnosis_summary contract PASSED.\n";
 }
 
+static void test_phase5_extended_paths_and_driver_module_sanitization() {
+    std::cout << "[TEST] Verifying Phase 5 extended path redaction & ev.driver_module sanitization (H-10)...\n";
+
+    auto redact = [](std::string_view s) {
+        return stuttometer::redact_paths_and_usernames_in_text_with_user(s, "Alice");
+    };
+
+    // Volume GUID (braces), bracketed directory, plural possessive
+    STUTTO_ASSERT(redact(R"(Opened \\?\Volume{12345678-1234-1234-1234-1234567890AB}\Users\Alice\save.dat; ok)") ==
+                  "Opened [PATH_REDACTED]; ok");
+    STUTTO_ASSERT(redact(R"(Loaded C:\Games\Mod [v2.0]\pak.bin; ok)") ==
+                  "Loaded [PATH_REDACTED]; ok");
+    STUTTO_ASSERT(redact(R"(Loaded C:\Users\Games' saves\slot1.dat; ok)") ==
+                  "Loaded [PATH_REDACTED]; ok");
+
+    // Forward-slash UNC vs non-UNC URLs
+    STUTTO_ASSERT(redact("Share //nas/share/data.bin; ok") == "Share [PATH_REDACTED]; ok");
+    STUTTO_ASSERT(redact("URL https://example.com/path") == "URL https://example.com/path");
+    STUTTO_ASSERT(redact("Triple ///notunc/path") == "Triple ///notunc/path");
+
+    // NT prefixes (\DosDevices\ and \Global??\)
+    STUTTO_ASSERT(redact(R"(Path \DosDevices\C:\Users\Alice\file.dat; ok)") == "Path [PATH_REDACTED]; ok");
+    STUTTO_ASSERT(redact(R"(Path \Global??\C:\Users\Alice\file.dat; ok)") == "Path [PATH_REDACTED]; ok");
+
+    // ev.driver_module sanitization in JsonReporter::to_json
+    stuttometer::DiagnosticReport report{};
+    report.trigger.target_pid = 4242;
+    stuttometer::Diagnosis diag{};
+    stuttometer::EvidenceItem ev{};
+    ev.driver_module = R"(C:\Users\Alice\custom.sys PID_18420)";
+    diag.evidence.push_back(ev);
+    report.diagnoses.push_back(diag);
+
+    stuttometer::JsonReporter reporter;
+    const auto j = reporter.to_json(report, true);
+    const std::string dm = j["diagnoses"][0]["evidence"][0]["driver_module"].get<std::string>();
+    STUTTO_ASSERT(dm.find("C:\\Users\\Alice") == std::string::npos);
+    STUTTO_ASSERT(dm.find("[PATH_REDACTED]") != std::string::npos);
+    STUTTO_ASSERT(dm.find("18420") == std::string::npos);
+
+    std::cout << "  -> Phase 5 extended paths & ev.driver_module sanitization PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer JSON Schema & Redaction Tests ===\n";
     try {
@@ -723,6 +766,7 @@ int main() {
         test_invalid_utf8_does_not_throw();
         test_redact_addresses_scrubs_base_hex_in_extra_info();
         test_redact_diagnosis_summary_contract();
+        test_phase5_extended_paths_and_driver_module_sanitization();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

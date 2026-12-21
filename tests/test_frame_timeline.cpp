@@ -384,6 +384,71 @@ static void test_anchor_lost_and_preceding_fallback_no_fabricated_trigger() {
     std::cout << "  -> Truthful anchor_lost & found_prec timeline flagging PASSED.\n";
 }
 
+static void test_kernel_frame_stall_dxgi_anchor_vs_mmioflip_fallback() {
+    std::cout << "[TEST] Testing KERNEL_FRAME_STALL DXGI anchor preservation vs MMIOFlip fallback (M-12)...\n";
+
+    stuttometer::DriverSymbolResolver resolver;
+    stuttometer::CorrelatorThresholds thresholds;
+    stuttometer::CorrelationEngine correlator(resolver, thresholds);
+
+    const uint64_t qpc_freq = 10'000'000ULL;
+    const uint64_t trig_qpc = 1'000'000'000ULL;
+    const uint32_t pid = 4242;
+
+    stuttometer::TriggerInfo trigger{};
+    trigger.source = stuttometer::TriggerSource::KERNEL_FRAME_STALL;
+    trigger.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+    trigger.trigger_timestamp_qpc = trig_qpc;
+    trigger.duration_ms = 50.0;
+    trigger.target_pid = pid;
+
+    stuttometer::CorrelateOptions opts{};
+    opts.window_pre_ms = 250.0;
+    opts.window_post_ms = 30.0;
+
+    // Case 1: Upgraded DXGI trigger with DXGI sample within 1ms keeps DXGI anchor (t = 0)
+    {
+        stuttometer::EtwEventRecord dxgi{};
+        dxgi.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+        dxgi.qpc_timestamp = trig_qpc;
+        dxgi.pid = pid;
+        dxgi.duration_us = 16667;
+
+        stuttometer::EtwEventRecord mmio{};
+        mmio.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGKRNL_MMIOFLIP);
+        mmio.qpc_timestamp = trig_qpc + 2000ULL; // +0.2ms
+        mmio.pid = pid;
+        mmio.duration_us = 50000;
+
+        auto rep = correlator.correlate({dxgi, mmio}, trigger, qpc_freq, opts);
+        STUTTO_ASSERT(rep.frame_timeline.size() == 1);
+        STUTTO_ASSERT(rep.frame_timeline[0].is_trigger_frame);
+        STUTTO_ASSERT(std::abs(rep.frame_timeline[0].duration_ms - 16.667) < 0.01);
+    }
+
+    // Case 2: Stale DXGI (no anchor within 1ms) falls back to MMIOFlip when MMIOFlip has anchor
+    {
+        stuttometer::EtwEventRecord stale_dxgi{};
+        stale_dxgi.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+        stale_dxgi.qpc_timestamp = trig_qpc - 150ULL * 10000ULL; // -150ms
+        stale_dxgi.pid = pid;
+        stale_dxgi.duration_us = 8000;
+
+        stuttometer::EtwEventRecord mmio{};
+        mmio.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGKRNL_MMIOFLIP);
+        mmio.qpc_timestamp = trig_qpc;
+        mmio.pid = pid;
+        mmio.duration_us = 50000;
+
+        auto rep = correlator.correlate({stale_dxgi, mmio}, trigger, qpc_freq, opts);
+        STUTTO_ASSERT(rep.frame_timeline.size() == 1);
+        STUTTO_ASSERT(rep.frame_timeline[0].is_trigger_frame);
+        STUTTO_ASSERT(std::abs(rep.frame_timeline[0].duration_ms - 50.0) < 0.01);
+    }
+
+    std::cout << "  -> KERNEL_FRAME_STALL DXGI anchor vs MMIOFlip fallback (M-12) PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Frame Timeline Unit Tests ===\n";
     try {
@@ -394,6 +459,7 @@ int main() {
         test_non_frame_trigger();
         test_high_refresh_timeline_tagging();
         test_anchor_lost_and_preceding_fallback_no_fabricated_trigger();
+        test_kernel_frame_stall_dxgi_anchor_vs_mmioflip_fallback();
         std::cout << ">>> All Frame Timeline tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

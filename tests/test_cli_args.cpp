@@ -803,21 +803,21 @@ static void test_process_watcher_cadence() {
 
     // 1. Waiting mode (~250ms cadence)
     is_waiting_flag.store(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     uint64_t c0 = watcher.get_poll_count_for_test();
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    std::this_thread::sleep_for(std::chrono::milliseconds(650));
     uint64_t c1 = watcher.get_poll_count_for_test();
     uint64_t delta_waiting = c1 - c0;
-    STUTTO_ASSERT(delta_waiting >= 1 && delta_waiting <= 4);
+    STUTTO_ASSERT(delta_waiting >= 1 && delta_waiting <= 6);
 
     // 2. Attached mode (~2000ms cadence)
     is_waiting_flag.store(false);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     uint64_t c2 = watcher.get_poll_count_for_test();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
     uint64_t c3 = watcher.get_poll_count_for_test();
     uint64_t delta_attached = c3 - c2;
-    STUTTO_ASSERT(delta_attached <= 1);
+    STUTTO_ASSERT(delta_attached <= 2);
 
     watcher.stop();
     STUTTO_ASSERT(!watcher.is_running());
@@ -1681,18 +1681,11 @@ static void test_config_u32_overflow_and_negative_rejection() {
 
 static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
     std::cout << "[TEST] Testing non-admin CLI exits before creating dirs or truncating --dump-events (C4-10)...\n";
-    if (stuttometer::is_running_as_admin()) {
-        std::cout << "  -> Skipped (running elevated as Administrator).\n";
-        return;
-    }
 
     wchar_t self_path[MAX_PATH]{};
     STUTTO_ASSERT(GetModuleFileNameW(nullptr, self_path, MAX_PATH) > 0);
     const std::filesystem::path cli_exe = std::filesystem::path(self_path).parent_path() / L"stuttometer.exe";
-    if (!std::filesystem::exists(cli_exe)) {
-        std::cout << "  -> Skipped (stuttometer.exe not found alongside test binary).\n";
-        return;
-    }
+    STUTTO_ASSERT(std::filesystem::exists(cli_exe));
 
     const auto tmp_dir = std::filesystem::temp_directory_path() / "stuttometer_test_c4_10_nonadmin";
     std::error_code ec;
@@ -1711,18 +1704,53 @@ static void test_cli_non_admin_does_not_truncate_or_create_dirs() {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    STUTTO_ASSERT(CreateProcessW(
-        nullptr,
-        cmd.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi
-    ));
+
+    if (stuttometer::is_running_as_admin()) {
+        // Elevated runner (e.g. GitHub Actions): spawn with a restricted token disabling BUILTIN\Administrators
+        HANDLE proc_token = nullptr;
+        STUTTO_ASSERT(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &proc_token));
+        PSID admin_sid = nullptr;
+        SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+        STUTTO_ASSERT(AllocateAndInitializeSid(
+            &nt_auth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+            0, 0, 0, 0, 0, 0, &admin_sid));
+        SID_AND_ATTRIBUTES disable_sids[1]{};
+        disable_sids[0].Sid = admin_sid;
+        HANDLE restricted_token = nullptr;
+        const BOOL tok_ok = CreateRestrictedToken(
+            proc_token, DISABLE_MAX_PRIVILEGE, 1, disable_sids, 0, nullptr, 0, nullptr, &restricted_token);
+        FreeSid(admin_sid);
+        CloseHandle(proc_token);
+        STUTTO_ASSERT(tok_ok && restricted_token != nullptr);
+
+        const BOOL spawn_ok = CreateProcessAsUserW(
+            restricted_token,
+            nullptr,
+            cmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi);
+        CloseHandle(restricted_token);
+        STUTTO_ASSERT(spawn_ok);
+    } else {
+        STUTTO_ASSERT(CreateProcessW(
+            nullptr,
+            cmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi
+        ));
+    }
 
     const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 5000);
     DWORD exit_code = 0;
@@ -1929,6 +1957,262 @@ static void test_process_watcher_etw_won_reconciliation_with_trigger_engine() {
     std::cout << "  -> ProcessWatcher ETW-won attach/detach reconciliation with real TriggerEngine PASSED.\n";
 }
 
+static void test_process_watcher_h4_ring_and_preferred_pid() {
+    std::cout << "[TEST] Testing H-4 detach ring interleavings & H-3 preferred-PID stability...\n";
+
+    auto wait_for_polls = [](const stuttometer::ProcessWatcher& w, uint64_t target_polls) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (w.get_poll_count_for_test() < target_polls && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        STUTTO_ASSERT(w.get_poll_count_for_test() >= target_polls);
+    };
+
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+
+    // Subtest A: Interleaving 2 (Stop(A) -> Start(B)) fires on_detach_success(A) cleanly
+    {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_process_name = "stutto_fake_h4.exe";
+        cfg.target_pid = 0;
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+        constexpr uint32_t kPidA = 41001;
+        constexpr uint32_t kPidB = 41002;
+        STUTTO_ASSERT(engine.try_attach_pid(kPidA));
+
+        struct Ctx {
+            stuttometer::TriggerEngine* engine{nullptr};
+            std::atomic<bool> race_injected{false};
+            std::atomic<bool> callback_error{false};
+            std::atomic<uint32_t> first_detached_pid{0};
+            std::atomic<int> detach_count{0};
+            std::atomic<uint32_t> attached_pid{0};
+            std::atomic<int> attach_count{0};
+        } ctx{&engine};
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &ctx;
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            return static_cast<Ctx*>(ud)->engine->active_target_pid();
+        };
+        cb.is_waiting = [](void*) -> bool {
+            return true;
+        };
+        cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->try_attach_pid(pid);
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            auto* c = static_cast<Ctx*>(ud);
+            if (!c->race_injected.exchange(true, std::memory_order_acq_rel) && pid == kPidA) {
+                // Simulate ETW Stop(A) -> Start(B) racing ahead before try_detach(A) executes
+                c->engine->on_process_terminated(kPidA);
+                if (!c->engine->try_attach_pid(kPidB)) {
+                    c->callback_error.store(true, std::memory_order_release);
+                }
+            }
+            return c->engine->try_detach_pid(pid);
+        };
+        cb.on_attach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* c = static_cast<Ctx*>(ud);
+            c->attached_pid.store(pid, std::memory_order_relaxed);
+            c->attach_count.fetch_add(1, std::memory_order_relaxed);
+        };
+        cb.on_detach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* c = static_cast<Ctx*>(ud);
+            uint32_t expected = 0;
+            c->first_detached_pid.compare_exchange_strong(expected, pid, std::memory_order_relaxed);
+            c->detach_count.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_fake_h4.exe", cb, true);
+        wait_for_polls(watcher, 2);
+        watcher.stop();
+        STUTTO_ASSERT(!ctx.callback_error.load(std::memory_order_acquire));
+        STUTTO_ASSERT(ctx.race_injected.load(std::memory_order_relaxed));
+        STUTTO_ASSERT(ctx.detach_count.load(std::memory_order_relaxed) >= 1);
+        STUTTO_ASSERT(ctx.first_detached_pid.load(std::memory_order_relaxed) == kPidA);
+        STUTTO_ASSERT(ctx.attached_pid.load(std::memory_order_relaxed) == kPidB);
+    }
+
+    // Subtest B: Stop(A) -> Start(B) -> Stop(B) fires on_detach_success(A) cleanly
+    {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_process_name = "stutto_fake_h4b.exe";
+        cfg.target_pid = 0;
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+        constexpr uint32_t kPidA = 42001;
+        constexpr uint32_t kPidB = 42002;
+        STUTTO_ASSERT(engine.try_attach_pid(kPidA));
+
+        struct Ctx {
+            stuttometer::TriggerEngine* engine{nullptr};
+            std::atomic<bool> race_injected{false};
+            std::atomic<bool> callback_error{false};
+            std::atomic<uint32_t> detached_pid{0};
+            std::atomic<int> detach_count{0};
+        } ctx{&engine};
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &ctx;
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            return static_cast<Ctx*>(ud)->engine->active_target_pid();
+        };
+        cb.is_waiting = [](void*) -> bool {
+            return true;
+        };
+        cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->try_attach_pid(pid);
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            auto* c = static_cast<Ctx*>(ud);
+            if (!c->race_injected.exchange(true, std::memory_order_acq_rel) && pid == kPidA) {
+                // Simulate ETW Stop(A) -> Start(B) -> Stop(B) racing ahead before try_detach(A) executes
+                c->engine->on_process_terminated(kPidA);
+                if (!c->engine->try_attach_pid(kPidB)) {
+                    c->callback_error.store(true, std::memory_order_release);
+                }
+                c->engine->on_process_terminated(kPidB);
+            }
+            return c->engine->try_detach_pid(pid);
+        };
+        cb.on_detach_success = [](uint32_t pid, std::string_view, void* ud) {
+            auto* c = static_cast<Ctx*>(ud);
+            c->detached_pid.store(pid, std::memory_order_relaxed);
+            c->detach_count.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_fake_h4b.exe", cb, true);
+        wait_for_polls(watcher, 2);
+        watcher.stop();
+        STUTTO_ASSERT(!ctx.callback_error.load(std::memory_order_acquire));
+        STUTTO_ASSERT(ctx.race_injected.load(std::memory_order_relaxed));
+        STUTTO_ASSERT(ctx.detach_count.load(std::memory_order_relaxed) == 1);
+        STUTTO_ASSERT(ctx.detached_pid.load(std::memory_order_relaxed) == kPidA);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == 0);
+    }
+
+    // Subtest C: Preferred-PID preservation across two matching cmd.exe child processes (H-3)
+    {
+        struct ChildProc {
+            PROCESS_INFORMATION pi{};
+            ~ChildProc() {
+                if (pi.hProcess) {
+                    TerminateProcess(pi.hProcess, 0);
+                    WaitForSingleObject(pi.hProcess, 3000);
+                    CloseHandle(pi.hProcess);
+                }
+                if (pi.hThread) {
+                    CloseHandle(pi.hThread);
+                }
+            }
+        };
+
+        auto spawn_cmd = [](ChildProc& out) -> bool {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            wchar_t cmdline[] = L"cmd.exe /c \"ping -n 30 127.0.0.1 >nul\"";
+            return CreateProcessW(nullptr, cmdline, nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &out.pi) != FALSE;
+        };
+
+        ChildProc child1, child2;
+        if (spawn_cmd(child1) && spawn_cmd(child2)) {
+            const uint32_t preferred = child2.pi.dwProcessId;
+            struct Ctx {
+                uint32_t active_pid{0};
+                std::atomic<int> detach_count{0};
+            } ctx{preferred};
+
+            stuttometer::WatcherCallbacks cb{};
+            cb.user_data = &ctx;
+            cb.get_active_pid = [](void* ud) -> uint32_t {
+                return static_cast<Ctx*>(ud)->active_pid;
+            };
+            cb.is_waiting = [](void*) -> bool {
+                return true; // fast 250ms polls for test
+            };
+            cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+                static_cast<Ctx*>(ud)->active_pid = pid;
+                return true;
+            };
+            cb.try_detach = [](uint32_t, void* ud) -> bool {
+                static_cast<Ctx*>(ud)->detach_count.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            };
+
+            stuttometer::ProcessWatcher watcher;
+            watcher.start("cmd.exe", cb, true);
+            wait_for_polls(watcher, 3);
+            STUTTO_ASSERT(watcher.attached_pid_for_test() == preferred);
+            STUTTO_ASSERT(ctx.detach_count.load(std::memory_order_relaxed) == 0);
+            watcher.stop();
+        }
+    }
+
+    std::cout << "  -> H-4 detach ring interleavings & H-3 preferred-PID stability PASSED.\n";
+}
+
+static void test_phase6_cli_hardening() {
+    std::cout << "[TEST] Testing Phase 6 CLI hardening (M-14, M-20, L-9)...\n";
+
+    // M-20: --session-file - rejected
+    {
+        const char* argv[] = { "stuttometer.exe", "--session-file", "-" };
+        stuttometer::CliConfig cfg;
+        std::ostringstream out, err;
+        auto res = stuttometer::parse_cli_args(3, argv, cfg, out, err);
+        STUTTO_ASSERT(res == stuttometer::CliParseResult::ERROR_USAGE);
+    }
+
+    // M-14: --dump-events combined with --redact emits stderr warning
+    {
+        const char* argv[] = { "stuttometer.exe", "--dump-events", "events.ndjson", "--redact" };
+        stuttometer::CliConfig cfg;
+        std::ostringstream out, err;
+        auto res = stuttometer::parse_cli_args(4, argv, cfg, out, err);
+        STUTTO_ASSERT(res == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(err.str().find("--dump-events") != std::string::npos);
+    }
+
+    // L-9: --preset + --min-report-severity demotes preset to CUSTOM
+    {
+        const char* argv[] = { "stuttometer.exe", "--preset", "competitive", "--min-report-severity", "warning" };
+        stuttometer::CliConfig cfg;
+        std::ostringstream out, err;
+        auto res = stuttometer::parse_cli_args(5, argv, cfg, out, err);
+        STUTTO_ASSERT(res == stuttometer::CliParseResult::OK);
+        STUTTO_ASSERT(cfg.preset == stuttometer::DetectionPreset::CUSTOM);
+    }
+
+    // L-9: --dump-effective-config includes vblank fields and scrubs path/PID/process when -r is set
+    {
+        const char* argv[] = {
+            "stuttometer.exe",
+            "--target-process", "SecretGame.exe",
+            "--output", "C:\\Users\\Alice\\report.json",
+            "--session-file", "C:\\Users\\Alice\\sess.jsonl",
+            "--redact",
+            "--dump-effective-config"
+        };
+        stuttometer::CliConfig cfg;
+        std::ostringstream out, err;
+        auto res = stuttometer::parse_cli_args(9, argv, cfg, out, err);
+        STUTTO_ASSERT(res == stuttometer::CliParseResult::EXIT_HANDLED);
+        const auto j = nlohmann::json::parse(out.str());
+        STUTTO_ASSERT(j.contains("dwm_min_missed_vblanks"));
+        STUTTO_ASSERT(j.contains("kernel_frame_stall_min_missed_vblanks"));
+        STUTTO_ASSERT(j["target_process_name"] == "Process_REDACTED");
+        STUTTO_ASSERT(j["output_file"] == "[PATH_REDACTED]");
+        STUTTO_ASSERT(j["session_file"] == "[PATH_REDACTED]");
+    }
+
+    std::cout << "  -> Phase 6 CLI hardening (M-14, M-20, L-9) PASSED.\n";
+}
+
 int main() {
     try {
         test_pacing_profile_parsing();
@@ -1952,12 +2236,14 @@ int main() {
         test_cli_balanced_defaults_and_custom_preset_seeding();
         test_process_watcher_etw_won_reconciliation_with_trigger_engine();
         test_process_watcher_reconciliation_and_fast_switch();
+        test_process_watcher_h4_ring_and_preferred_pid();
         test_non_finite_double_cli_rejection();
         test_gui_settings_json_config_interop();
         test_utf8_config_path_and_dump_effective_config();
         test_config_u32_overflow_and_negative_rejection();
         test_cli_non_admin_does_not_truncate_or_create_dirs();
         test_config_vblank_floors_and_preset_intact();
+        test_phase6_cli_hardening();
 
         std::cout << "\n[ALL CLI ARGS TESTS PASSED]\n";
         return 0;

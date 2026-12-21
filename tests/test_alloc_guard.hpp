@@ -16,7 +16,8 @@ inline void* test_alloc_guard_malloc(size_t size) {
     if (g_disallow_allocations) {
         g_allocation_detected = true;
     }
-    return std::malloc(size);
+    const size_t alloc_size = (size == 0) ? 1 : size;
+    return std::malloc(alloc_size);
 }
 
 #if defined(__cpp_aligned_new)
@@ -24,10 +25,11 @@ inline void* test_alloc_guard_aligned_malloc(size_t size, size_t alignment) noex
     if (g_disallow_allocations) {
         g_allocation_detected = true;
     }
+    const size_t alloc_size = (size == 0) ? 1 : size;
 #if defined(_WIN32)
-    return _aligned_malloc(size, alignment);
+    return _aligned_malloc(alloc_size, alignment);
 #else
-    return std::aligned_alloc(alignment, size);
+    return std::aligned_alloc(alignment, alloc_size);
 #endif
 }
 

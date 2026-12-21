@@ -15,11 +15,17 @@ namespace stuttometer::gui {
 // Returns character count written (excluding NUL), or 0 on failure.
 template <std::size_t N>
 inline int wfmt(wchar_t (&buf)[N], const wchar_t* fmt, ...) noexcept {
+    if constexpr (N == 0) {
+        return 0;
+    }
     va_list args;
     va_start(args, fmt);
-    const int n = vswprintf_s(buf, N, fmt, args);
+    const int n = _vsnwprintf_s(buf, N, _TRUNCATE, fmt, args);
     va_end(args);
-    return (n > 0) ? n : 0;
+    if (n >= 0) {
+        return n;
+    }
+    return static_cast<int>(wcsnlen(buf, N - 1));
 }
 
 // Centralized UTF-8 to UTF-16 wide string conversion.

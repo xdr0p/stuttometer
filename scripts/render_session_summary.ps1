@@ -5,6 +5,8 @@ param(
     [switch]$Populated
 )
 
+$ErrorActionPreference = "Stop"
+
 Add-Type -AssemblyName System.Drawing
 
 if (-not $OutputPath) {
@@ -17,9 +19,13 @@ if (-not $OutputPath) {
     }
 }
 
+$outParent = Split-Path -Parent ([System.IO.Path]::GetFullPath($OutputPath))
+if ($outParent -and -not (Test-Path $outParent)) {
+    New-Item -ItemType Directory -Path $outParent -Force | Out-Null
+}
+
 function S([int]$v) { return [int]($v * $Scale) }
 
-$emdash = [char]0x2014
 $gte = [char]0x2265
 
 $baseW = 840
@@ -96,7 +102,7 @@ if ($Populated) {
     $procSub = "Duration: 14:32  |  Total Frames: 124,850  |  Stutters Detected: 18"
 } else {
     $procTitle = "No Active Capture Session"
-    $procSub = "Session idle $emdash click Start to begin monitoring"
+    $procSub = "Session idle - click Start to begin monitoring"
 }
 
 $g.DrawString($procTitle, $fontTitle, $brPri, (New-Object System.Drawing.RectangleF(($margin + (S 16)), ($bannerY + (S 12)), ($w - (S 200)), (S 24))), $sfLeft)
@@ -113,20 +119,20 @@ $cardW = [int]($totalCardW / $numCards)
 $cards = if ($Populated) {
     @(
         @{ Label = "Avg FPS"; Val = "142 FPS"; Brush = $brLabel },
-        @{ Label = "1% Low FPS"; Val = "98 FPS"; Brush = $brLabel },
-        @{ Label = "0.1% Low FPS"; Val = "62 FPS"; Brush = $brLabel },
-        @{ Label = "Net Stall"; Val = "142.5 ms"; Brush = $brDanger },
+        @{ Label = "1% Low"; Val = "98 FPS"; Brush = $brLabel },
+        @{ Label = "0.1% Low"; Val = "62 FPS"; Brush = $brLabel },
+        @{ Label = "Total Stall"; Val = "142.5 ms"; Brush = $brDanger },
         @{ Label = "Worst Stutter"; Val = "68.4 ms"; Brush = $brDanger },
         @{ Label = "Minor (Filtered)"; Val = "4"; Brush = $brMuted }
     )
 } else {
     @(
-        @{ Label = "Avg FPS"; Val = "$emdash"; Brush = $brMuted },
-        @{ Label = "1% Low FPS"; Val = "$emdash"; Brush = $brMuted },
-        @{ Label = "0.1% Low FPS"; Val = "$emdash"; Brush = $brMuted },
-        @{ Label = "Net Stall"; Val = "$emdash"; Brush = $brMuted },
-        @{ Label = "Worst Stutter"; Val = "$emdash"; Brush = $brMuted },
-        @{ Label = "Minor (Filtered)"; Val = "$emdash"; Brush = $brMuted }
+        @{ Label = "Avg FPS"; Val = "--"; Brush = $brMuted },
+        @{ Label = "1% Low"; Val = "--"; Brush = $brMuted },
+        @{ Label = "0.1% Low"; Val = "--"; Brush = $brMuted },
+        @{ Label = "Total Stall"; Val = "--"; Brush = $brMuted },
+        @{ Label = "Worst Stutter"; Val = "--"; Brush = $brMuted },
+        @{ Label = "Minor (Filtered)"; Val = "--"; Brush = $brMuted }
     )
 }
 
@@ -289,6 +295,9 @@ $brMuted.Dispose()
 $brDim.Dispose()
 $brDanger.Dispose()
 $brSoft.Dispose()
+$sfLeft.Dispose()
+$sfCenter.Dispose()
+$sfRight.Dispose()
 $g.Dispose()
 $bmp.Dispose()
 

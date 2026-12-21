@@ -51,6 +51,7 @@ public:
 
     // Signals the worker to stop after draining all currently queued tasks, and joins it.
     void stop() {
+        std::lock_guard<std::mutex> stop_lock(stop_mutex_);
         std::thread worker_to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -97,6 +98,7 @@ private:
     }
 
     size_t max_queue_size_;
+    std::mutex stop_mutex_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<std::function<void()>> queue_;

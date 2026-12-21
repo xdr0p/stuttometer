@@ -129,9 +129,15 @@ private:
     void session_worker_loop(GuiConfig config);
     void finish_session_idle(bool stop_watcher = false) noexcept;
     void refresh_display_timing_for_pid(uint32_t pid) noexcept;
+    void post_state_change_locked(GuiSessionState s) noexcept {
+        if (hwnd_ && IsWindow(hwnd_)) {
+            PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(s), 0);
+        }
+    }
 
     HWND hwnd_{nullptr};
     std::atomic<GuiSessionState> state_{GuiSessionState::IDLE};
+    std::mutex state_notify_mutex_; // Strictly leaf lock serializing (state_ update + PostMessage)
     std::atomic<bool> stop_worker_requested_{false};
     std::atomic<bool> is_enumerating_{false};
     std::atomic<bool> cancel_enumeration_{false};
@@ -142,6 +148,8 @@ private:
 
     std::unique_ptr<GuiLogRedirector> log_redirector_;
     ProcessWatcher watcher_;
+    std::mutex watcher_lifecycle_mutex_;
+    bool watcher_stopping_{false};
     WatcherCallbacks make_watcher_callbacks();
     // Declared before active_trigger_engine_ to guarantee session_benchmark_ outlives the engine (Resolves M-10-5)
     std::shared_ptr<SessionBenchmark> session_benchmark_;
@@ -149,6 +157,7 @@ private:
     std::mutex trigger_engine_mutex_;
     std::atomic<bool> present_threshold_manual_{false};
     PacingProfile active_pacing_profile_{PacingProfile::AUTO_ADAPTIVE};
+    FrameTriggerMode active_frame_trigger_mode_{FrameTriggerMode::HYBRID};
     double active_spike_multiplier_{2.0};
     double active_min_spike_delta_ms_{4.0};
 };

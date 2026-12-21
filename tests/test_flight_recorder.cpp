@@ -8,6 +8,10 @@
 #include <thread>
 #include <vector>
 #include <chrono>
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 static void test_struct_size() {
     std::cout << "[TEST] Validating EtwEventRecord & Slot memory layout...\n";
@@ -34,9 +38,10 @@ static void test_fixed_in_flight_table_and_eviction() {
 
     std::vector<std::thread> workers;
     workers.reserve(NUM_THREADS);
+    std::atomic<bool> worker_error{false};
 
     for (int t = 0; t < NUM_THREADS; ++t) {
-        workers.emplace_back([&table, t]() {
+        workers.emplace_back([&table, &worker_error, t]() {
             for (int i = 0; i < OPS_PER_THREAD; ++i) {
                 const uint64_t key = (static_cast<uint64_t>(t + 1) << 32) | (i + 1);
                 DummyVal val{ 1000ULL + i, static_cast<uint32_t>(t), static_cast<uint32_t>(i) };
@@ -45,8 +50,10 @@ static void test_fixed_in_flight_table_and_eviction() {
 
                 DummyVal out{};
                 if (table.find_and_erase(key, out)) {
-                    STUTTO_ASSERT(out.pid == static_cast<uint32_t>(t));
-                    STUTTO_ASSERT(out.tid == static_cast<uint32_t>(i));
+                    if (out.pid != static_cast<uint32_t>(t) ||
+                        out.tid != static_cast<uint32_t>(i)) {
+                        worker_error.store(true, std::memory_order_relaxed);
+                    }
                 }
             }
         });
@@ -55,6 +62,7 @@ static void test_fixed_in_flight_table_and_eviction() {
     for (auto& w : workers) {
         w.join();
     }
+    STUTTO_ASSERT(!worker_error.load(std::memory_order_relaxed));
 
     // Insert 50 stale items
     for (int i = 1; i <= 50; ++i) {
@@ -331,9 +339,12 @@ static void test_multithreaded_flight_recorder() {
     uint64_t dropped = 0;
     auto snapshot = recorder.snapshot(from_qpc, to_qpc, &dropped);
     std::cout << "  -> Extracted snapshot size: " << snapshot.size() << " records (drops: " << dropped << ")\n";
+    STUTTO_ASSERT(!snapshot.empty());
 
-    for (size_t i = 1; i < snapshot.size(); ++i) {
-        STUTTO_ASSERT(snapshot[i].qpc_timestamp >= snapshot[i - 1].qpc_timestamp);
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        if (i > 0) {
+            STUTTO_ASSERT(snapshot[i].qpc_timestamp >= snapshot[i - 1].qpc_timestamp);
+        }
         // Verify valid payload fields
         STUTTO_ASSERT(snapshot[i].category == static_cast<uint16_t>(stuttometer::EventCategory::DPC));
         STUTTO_ASSERT(snapshot[i].pid >= 1000 && snapshot[i].pid < 1008);
@@ -346,21 +357,79 @@ static void test_driver_symbol_resolver_thread_safety() {
     std::cout << "[TEST] Testing DriverSymbolResolver C++20 atomic copy-on-write resolution...\n";
 
     stuttometer::DriverSymbolResolver resolver;
-    std::string name = resolver.resolve_driver_name(0xFFFFF80000000000ULL);
-    STUTTO_ASSERT(!name.empty());
+    resolver.refresh(true);
+    const std::string invalid_name = resolver.resolve_driver_name(0x1ULL);
+    STUTTO_ASSERT(invalid_name == "unknown_kernel_address");
+
+    uint64_t real_addr = 0;
+    std::string expected_name;
+#if defined(_WIN32)
+    LPVOID drivers[1024]{};
+    DWORD cb_needed = 0;
+    if (EnumDeviceDrivers(drivers, sizeof(drivers), &cb_needed) && cb_needed >= sizeof(LPVOID)) {
+        const size_t count = std::min<size_t>(cb_needed / sizeof(LPVOID), 1024);
+        for (size_t i = 0; i < count; ++i) {
+            if (!drivers[i]) {
+                continue;
+            }
+            wchar_t base_name[260]{};
+            if (GetDeviceDriverBaseNameW(drivers[i], base_name, 260) > 0) {
+                std::string name_utf8 = stuttometer::utf16_to_utf8(base_name);
+                if (!name_utf8.empty()) {
+                    real_addr = reinterpret_cast<uint64_t>(drivers[i]) + 0x10ULL;
+                    expected_name = name_utf8;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    const bool have_real_driver = (real_addr != 0 && !expected_name.empty());
+    if (have_real_driver) {
+        const std::string initial_resolved = resolver.resolve_driver_name(real_addr);
+        STUTTO_ASSERT(initial_resolved == expected_name);
+    } else {
+        std::cout << "  -> Note: EnumDeviceDrivers base addresses hidden (non-elevated); skipping live-driver assertion.\n";
+    }
+
+    const uint64_t query_addr = have_real_driver ? real_addr : 0xFFFFF80012340000ULL;
+    std::atomic<bool> stop_refresher{false};
+    std::atomic<bool> reader_error{false};
+    std::thread refresher([&resolver, &stop_refresher]() {
+        while (!stop_refresher.load(std::memory_order_relaxed)) {
+            resolver.refresh(true);
+            std::this_thread::yield();
+        }
+    });
 
     std::vector<std::thread> threads;
     for (int i = 0; i < 4; ++i) {
-        threads.emplace_back([&resolver]() {
-            for (int j = 0; j < 1000; ++j) {
-                resolver.resolve_driver_name(0xFFFFF80012340000ULL);
+        threads.emplace_back([&resolver, &reader_error, query_addr, have_real_driver, &expected_name]() {
+            for (int j = 0; j < 500; ++j) {
+                const std::string resolved = resolver.resolve_driver_name(query_addr);
+                if (resolved.empty()) {
+                    reader_error.store(true, std::memory_order_relaxed);
+                } else if (have_real_driver &&
+                           (resolved == "unknown_kernel_address" ||
+                            resolved == "unknown_module" ||
+                            resolved != expected_name)) {
+                    reader_error.store(true, std::memory_order_relaxed);
+                }
             }
         });
     }
     for (auto& th : threads) {
         th.join();
     }
-    std::cout << "  -> DriverSymbolResolver lock-free resolution PASSED.\n";
+    stop_refresher.store(true, std::memory_order_release);
+    refresher.join();
+    STUTTO_ASSERT(!reader_error.load(std::memory_order_relaxed));
+    if (have_real_driver) {
+        std::cout << "  -> DriverSymbolResolver resolved real driver '" << expected_name
+                  << "' under concurrent refresh. PASSED.\n";
+    } else {
+        std::cout << "  -> DriverSymbolResolver concurrent refresh + invalid-address check PASSED.\n";
+    }
 }
 
 static void test_fixed_table_aba_turnover_safety() {
@@ -701,9 +770,10 @@ static void test_flight_recorder_lapped_slot_drop_count() {
 
     std::atomic<bool> stop_writer{false};
     std::atomic<bool> reader_ready{false};
+    std::atomic<uint64_t> writer_pushed{0};
     uint64_t total_drops_observed = 0;
 
-    std::thread writer([&recorder, &stop_writer, &reader_ready]() {
+    std::thread writer([&recorder, &stop_writer, &reader_ready, &writer_pushed]() {
         while (!reader_ready.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
@@ -712,19 +782,24 @@ static void test_flight_recorder_lapped_slot_drop_count() {
             stuttometer::EtwEventRecord rec{};
             rec.qpc_timestamp = counter++;
             recorder.push(rec);
+            writer_pushed.fetch_add(1, std::memory_order_relaxed);
         }
     });
 
     std::vector<stuttometer::EtwEventRecord> buffer;
     reader_ready.store(true, std::memory_order_release);
 
-    for (int iter = 0; iter < 5000; ++iter) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
         uint64_t drops = 0;
         recorder.snapshot(1000, 1000000, buffer, &drops);
         if (drops > 0) {
             total_drops_observed += drops;
             STUTTO_ASSERT(recorder.last_snapshot_dropped_for_test() == drops);
             break;
+        }
+        if (writer_pushed.load(std::memory_order_relaxed) < CAPACITY) {
+            std::this_thread::yield();
         }
     }
     stop_writer.store(true, std::memory_order_relaxed);
@@ -944,6 +1019,50 @@ static void test_fixed_table_tombstone_reclamation_and_bounded_lookup() {
     std::cout << "  -> FixedInFlightTable tombstone reclamation & bounded lookup PASSED.\n";
 }
 
+static void test_fixed_table_active_pin_and_zero_empty_recovery() {
+    std::cout << "[TEST] Running FixedInFlightTable pinned-active tombstone sweep & concurrent lookup (M-3)...\n";
+    stuttometer::FixedInFlightTable<uint64_t, 64> table;
+
+    // Pin 4 active fresh keys (timestamp = 10000) so active_count_ never drops to 0
+    for (uint64_t pk = 1; pk <= 4; ++pk) {
+        STUTTO_ASSERT(table.insert(900000 + pk, 10000));
+    }
+
+    // Fill remaining 60 slots with stale keys, evict them to tombstones (zero STATE_EMPTY left),
+    // and repeat across multiple rounds while a reader concurrently looks up the pinned keys.
+    std::atomic<bool> stop{false};
+    std::atomic<bool> lost_pin{false};
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            for (uint64_t pk = 1; pk <= 4; ++pk) {
+                uint64_t val = 0;
+                if (!table.lookup(900000 + pk, val) || val != 10000) {
+                    lost_pin.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        }
+    });
+
+    for (uint64_t round = 0; round < 5; ++round) {
+        for (uint64_t k = 1; k <= 60; ++k) {
+            STUTTO_ASSERT(table.insert(1000 + round * 1000 + k, 100));
+        }
+        const size_t evicted = table.evict_stale(5000, 100, [](const uint64_t& ts) { return ts; });
+        STUTTO_ASSERT(evicted == 60);
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+
+    STUTTO_ASSERT(!lost_pin.load(std::memory_order_acquire));
+    STUTTO_ASSERT(table.insertion_failures() == 0);
+    for (uint64_t pk = 1; pk <= 4; ++pk) {
+        uint64_t val = 0;
+        STUTTO_ASSERT(table.lookup(900000 + pk, val) && val == 10000);
+    }
+    std::cout << "  -> Pinned-active tombstone sweep & zero-empty ring recovery PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Flight Recorder & Concurrency Tests ===\n";
     try {
@@ -969,6 +1088,7 @@ int main() {
         test_flight_recorder_dual_lane_cross_session_flush();
         test_flight_recorder_exact_capacity_and_zero_guard();
         test_fixed_table_tombstone_reclamation_and_bounded_lookup();
+        test_fixed_table_active_pin_and_zero_empty_recovery();
         std::cout << ">>> All Flight Recorder tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
