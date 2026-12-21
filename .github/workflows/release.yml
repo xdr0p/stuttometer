@@ -46,21 +46,14 @@ jobs:
       - name: Run CTest (Release)
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Package unsigned release zip
-        shell: pwsh
-        run: |
-          $zipName = "stuttometer-v${{ steps.version.outputs.version }}-windows-x64.zip"
-          $zipPath = "build/Release/$zipName"
-          Compress-Archive -Path "build/Release/stuttometer.exe", "build/Release/stuttometer_gui.exe" -DestinationPath $zipPath -Force
-          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Upload unsigned artifact for SignPath
+      - name: Upload unsigned executables for SignPath
         id: upload-unsigned-artifact
         uses: actions/upload-artifact@v4
         with:
           name: unsigned-release-zip
-          path: ${{ env.ZIP_PATH }}
+          path: |
+            build/Release/stuttometer.exe
+            build/Release/stuttometer_gui.exe
           retention-days: 1
 
       - name: Determine SignPath policy
@@ -89,16 +82,17 @@ jobs:
       - name: Rename signed zip and compute SHA-256
         shell: pwsh
         run: |
+          $zipName = "stuttometer-v${{ steps.version.outputs.version }}-windows-x64.zip"
           $signedFiles = Get-ChildItem -Path "${{ runner.temp }}/signed-artifact" -Filter "*.zip" -File
           if ($signedFiles.Count -ne 1) {
             throw "Expected 1 signed zip in output directory, found $($signedFiles.Count)"
           }
           $outDir = "${{ runner.temp }}/release-assets"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $dest = Join-Path $outDir $env:ZIP_NAME
+          $dest = Join-Path $outDir $zipName
           Move-Item -Path $signedFiles[0].FullName -Destination $dest -Force
           $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLower()
-          "$hash  $env:ZIP_NAME" | Out-File -FilePath (Join-Path $outDir "$env:ZIP_NAME.sha256") -Encoding ascii -NoNewline
+          "$hash  $zipName" | Out-File -FilePath (Join-Path $outDir "$zipName.sha256") -Encoding ascii -NoNewline
 
           $verifyDir = "${{ runner.temp }}/verify-signed"
           Expand-Archive -Path $dest -DestinationPath $verifyDir -Force
