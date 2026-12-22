@@ -437,6 +437,11 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                 const bool is_capturing = state->is_capturing_fn ? state->is_capturing_fn() : false;
                 if (is_capturing) {
                     state->benchmark->reset();
+                    if (g_controller) {
+                        g_controller->notify_gui_activated();
+                    } else {
+                        state->benchmark->set_target_foreground(false, false);
+                    }
                 } else {
                     state->benchmark->retarget(0);
                 }
@@ -829,6 +834,10 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
 
                 draw_kv(right_x, r1_y, lbl_w_right, col_w_cad, L"Active Profile",   profile_name);
                 draw_kv(right_x, r2_y, lbl_w_right, col_w_cad, L"Binding Floor",    bind_floor_str);
+                if (summary.unfocused_frames_excluded > 0) {
+                    std::wstring unf_str = std::to_wstring(summary.unfocused_frames_excluded) + L" frames";
+                    draw_kv(right_x, r3_y, lbl_w_right, col_w_cad, L"Unfocused Skip", unf_str);
+                }
             }
 
             // 4. Culprit Attribution Card (Top 5 + Other)

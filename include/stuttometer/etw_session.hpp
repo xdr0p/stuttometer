@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <memory>
 #include <thread>
 #include <atomic>
@@ -45,6 +46,11 @@ inline constexpr GUID DWM_CORE_PROVIDER_GUID = {
 
 inline constexpr GUID SYSTEM_TRACE_CONTROL_GUID = {
     0x9E814AAD, 0x3204, 0x11D2, { 0x9A, 0x82, 0x00, 0x60, 0x08, 0xA8, 0x69, 0x39 }
+};
+
+// Circular Kernel Context Logger (CKCL) system logger GUID
+inline constexpr GUID CKCL_GUID = {
+    0x54DEA73A, 0xED1F, 0x42A4, { 0xAF, 0x71, 0x3E, 0x63, 0xD0, 0x56, 0xF1, 0x74 }
 };
 
 inline constexpr GUID PERFINFO_GUID = {
@@ -505,6 +511,13 @@ public:
     bool kernel_consumer_failed() const noexcept { return kernel_consumer_failed_.load(std::memory_order_acquire); }
     bool consumer_failed() const noexcept { return user_consumer_failed() || kernel_consumer_failed(); }
 
+    [[nodiscard]] uint32_t kernel_start_error() const noexcept {
+        return kernel_start_error_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t user_start_error() const noexcept {
+        return user_start_error_.load(std::memory_order_acquire);
+    }
+
     uint32_t events_lost() const noexcept { 
         return user_events_lost_.load(std::memory_order_relaxed) + 
                kernel_events_lost_.load(std::memory_order_relaxed); 
@@ -726,6 +739,10 @@ private:
 
     std::atomic<bool> user_consumer_failed_{false};
     std::atomic<bool> kernel_consumer_failed_{false};
+    std::atomic<uint32_t> user_start_error_{0};
+    std::atomic<uint32_t> kernel_start_error_{0};
+
+    std::wstring kernel_session_name_;
 
     std::atomic<TRACEHANDLE> user_session_handle_{0};
     std::atomic<TRACEHANDLE> kernel_session_handle_{0};
@@ -754,6 +771,15 @@ private:
     internal::SetAssociativeCache<LastPresentEntry, 2048, 8> last_present_table_;
     internal::SetAssociativeCache<LastFlipEntry, 2048, 8> last_flip_table_;
 };
+
+// Formats a Win32 ETW StartTraceW error code into a concise user-facing description.
+std::string format_etw_start_error(uint32_t win32_err);
+
+namespace detail {
+// Parses a Stuttometer-owned ETW session name ("StuttometerKernelSession_<pid>" or
+// "StuttometerUserSession_<pid>") into a validated non-zero 32-bit PID.
+bool parse_stuttometer_session_pid(std::wstring_view session_name, uint32_t& out_pid) noexcept;
+} // namespace detail
 
 // Runs non-destructive environment and ETW provider diagnostics to the specified output stream.
 // Returns true if all critical requirements pass (exit code 0), or false if any critical component fails (exit code 3).

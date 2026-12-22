@@ -316,6 +316,13 @@ void JsonReporter::print_console_summary(const DiagnosticReport& report, std::os
     }
     out << " Captured Events: " << report.total_events << " events (Drops: " << report.dropped_events 
         << ", Upstream ETW Loss: " << report.etw_events_lost << ")\n";
+    if (is_kernel_etw_degraded(report)) {
+        if (is_full_provider_tier(report.provider_tier)) {
+            out << " Warning        : DEGRADED (Kernel ETW session inactive - DPC/ISR, Disk, CSwitch, Page Fault unavailable)\n";
+        } else {
+            out << " Warning        : DEGRADED (Kernel ETW session inactive - DPC/ISR, Disk, Page Fault unavailable)\n";
+        }
+    }
     out << " Attribution    : " << attribution_to_string(report.attribution);
     if (redact || report.attribution_redacted) {
         out << " (REDACTED)\n";

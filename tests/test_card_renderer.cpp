@@ -1333,11 +1333,27 @@ static void test_palette_and_theme() {
     STUTTO_ASSERT(get_severity_brush(MetricSeverity::WARNING) == g_theme.br_sev_warning);
     STUTTO_ASSERT(get_severity_brush(MetricSeverity::DANGER)  == g_theme.br_sev_danger);
 
+    // Warning banner GDI resource cache validation (Issue #5 / Finding #22)
+    STUTTO_ASSERT(g_theme.br_warn_banner != nullptr);
+    STUTTO_ASSERT(g_theme.br_warn_accent != nullptr);
+    STUTTO_ASSERT(g_theme.pen_warn_banner != nullptr);
+    LOGBRUSH lb_banner{}, lb_accent{};
+    STUTTO_ASSERT(GetObjectW(g_theme.br_warn_banner, sizeof(lb_banner), &lb_banner) == sizeof(lb_banner));
+    STUTTO_ASSERT(lb_banner.lbColor == RGB(45, 33, 14));
+    STUTTO_ASSERT(GetObjectW(g_theme.br_warn_accent, sizeof(lb_accent), &lb_accent) == sizeof(lb_accent));
+    STUTTO_ASSERT(lb_accent.lbColor == COLOR_ACCENT_AMB);
+    LOGPEN lp_banner{};
+    STUTTO_ASSERT(GetObjectW(g_theme.pen_warn_banner, sizeof(lp_banner), &lp_banner) == sizeof(lp_banner));
+    STUTTO_ASSERT(lp_banner.lopnColor == RGB(120, 82, 18));
+
     // Monotonic ordering
     STUTTO_ASSERT(static_cast<uint8_t>(MetricSeverity::NORMAL) < static_cast<uint8_t>(MetricSeverity::WARNING));
     STUTTO_ASSERT(static_cast<uint8_t>(MetricSeverity::WARNING) < static_cast<uint8_t>(MetricSeverity::DANGER));
 
     g_theme.destroy();
+    STUTTO_ASSERT(g_theme.br_warn_banner == nullptr);
+    STUTTO_ASSERT(g_theme.br_warn_accent == nullptr);
+    STUTTO_ASSERT(g_theme.pen_warn_banner == nullptr);
 
     std::cout << "  -> Centralized Palette & Theme (v1.0) PASSED.\n";
 }
@@ -1547,6 +1563,112 @@ static void test_card_renderer_phase8_extreme_inputs() {
     std::cout << "  -> CardRenderer Phase 8 extreme inputs PASSED.\n";
 }
 
+static void test_card_renderer_degraded_kernel_banner() {
+    std::cout << "[TEST] Verifying CardRenderer Row 3 degraded kernel ETW warning (Issue #5)...\n";
+    CardRenderOptions opts{};
+    opts.base_width = 1200;
+    opts.base_height = 675;
+    opts.dpi_scale = 1.0;
+
+    auto is_amber = [](const Gdiplus::Color& px) -> bool {
+        return (px.GetR() > 180 &&
+                px.GetG() > 100 &&
+                px.GetR() > px.GetG() &&
+                px.GetR() > px.GetB() + 30);
+    };
+
+    auto count_row3_amber = [&](const DiagnosticReport& rep, double dpi_scale, int x_min, int x_max) -> int {
+        CardRenderOptions local_opts = opts;
+        local_opts.dpi_scale = dpi_scale;
+        auto bytes = CardRenderer::render_card_to_png_bytes(rep, local_opts);
+        STUTTO_ASSERT(!bytes.empty());
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+        STUTTO_ASSERT(hMem != nullptr);
+        void* pMem = GlobalLock(hMem);
+        std::memcpy(pMem, bytes.data(), bytes.size());
+        GlobalUnlock(hMem);
+
+        IStream* pStream = nullptr;
+        HRESULT hr = CreateStreamOnHGlobal(hMem, TRUE, &pStream);
+        STUTTO_ASSERT(SUCCEEDED(hr) && pStream != nullptr);
+
+        int count = 0;
+        {
+            Gdiplus::Bitmap bmp(pStream);
+            STUTTO_ASSERT(bmp.GetLastStatus() == Gdiplus::Ok);
+            const int y_min = static_cast<int>(std::lround(116.0 * dpi_scale));
+            const int y_max = std::min(static_cast<int>(bmp.GetHeight()) - 1, static_cast<int>(std::lround(132.0 * dpi_scale)));
+            const int cx_min = std::max(0, x_min);
+            const int cx_max = std::min(static_cast<int>(bmp.GetWidth()) - 1, x_max);
+            for (int y = y_min; y <= y_max; ++y) {
+                for (int x = cx_min; x <= cx_max; ++x) {
+                    Gdiplus::Color px;
+                    bmp.GetPixel(x, y, &px);
+                    if (is_amber(px)) ++count;
+                }
+            }
+        }
+        pStream->Release();
+        return count;
+    };
+
+    // 1. Healthy full-tier report with zero loss -> 0 amber pixels across full Row 3 width
+    auto healthy = create_dummy_report();
+    healthy.provider_tier = "full";
+    healthy.dropped_events = 0;
+    healthy.producer_dropped_events = 0;
+    healthy.etw_events_lost = 0;
+    STUTTO_ASSERT(count_row3_amber(healthy, 1.0, 40, 1150) == 0);
+
+    // 2. Degraded full-tier report (all 4 kernel providers inactive) -> amber warning in Row 3
+    auto degraded = healthy;
+    degraded.provider_context.kernel_dpc_active = false;
+    degraded.provider_context.kernel_disk_active = false;
+    degraded.provider_context.kernel_cswitch_active = false;
+    degraded.provider_context.kernel_pagefault_active = false;
+    STUTTO_ASSERT(count_row3_amber(degraded, 1.0, 40, 1150) >= 20);
+
+    // 3. Degraded standard-tier report -> amber warning in Row 3
+    auto std_degraded = degraded;
+    std_degraded.provider_tier = "standard";
+    STUTTO_ASSERT(count_row3_amber(std_degraded, 1.0, 40, 1150) >= 20);
+
+    // 4. Healthy standard-tier partial-active (T, T, F, T) -> 0 amber pixels in Row 3
+    auto std_healthy = healthy;
+    std_healthy.provider_tier = "standard";
+    std_healthy.provider_context.kernel_cswitch_active = false;
+    STUTTO_ASSERT(count_row3_amber(std_healthy, 1.0, 40, 1150) == 0);
+
+    // 5. Minimal / MINIMAL-tier reports (kernel providers intentionally disabled) -> 0 amber pixels
+    auto minimal = degraded;
+    minimal.provider_tier = "minimal";
+    STUTTO_ASSERT(count_row3_amber(minimal, 1.0, 40, 1150) == 0);
+    minimal.provider_tier = "MINIMAL";
+    STUTTO_ASSERT(count_row3_amber(minimal, 1.0, 40, 1150) == 0);
+
+    // 6. Minimal-tier with upstream telemetry loss -> still renders amber loss warning
+    auto min_loss = minimal;
+    min_loss.provider_tier = "minimal";
+    min_loss.etw_events_lost = 7;
+    STUTTO_ASSERT(count_row3_amber(min_loss, 1.0, 40, 1150) >= 20);
+
+    // 7. Combined total_loss > 0 && kernel_degraded -> amber across full width AND past degraded-only prefix
+    auto combined = degraded;
+    combined.dropped_events = 3;
+    combined.etw_events_lost = 5;
+    const int combined_full = count_row3_amber(combined, 1.0, 40, 1150);
+    const int loss_only_full = count_row3_amber(min_loss, 1.0, 40, 1150);
+    STUTTO_ASSERT(combined_full >= 40);
+    STUTTO_ASSERT(combined_full > loss_only_full);
+    STUTTO_ASSERT(count_row3_amber(combined, 1.0, 280, 1150) >= 10);
+
+    // 8. HiDPI dpi_scale = 1.5 (scaled Row 3 scan bounds: y = 174..198, x = 60..1725)
+    STUTTO_ASSERT(count_row3_amber(combined, 1.5, 60, 1725) >= 40);
+    STUTTO_ASSERT(count_row3_amber(healthy, 1.5, 60, 1725) == 0);
+
+    std::cout << "  -> CardRenderer Row 3 degraded kernel ETW warning PASSED.\n";
+}
+
 int main() {
     _wsetlocale(LC_ALL, L"C");  // Pin C locale to match std::wstringstream behavior
     try {
@@ -1567,6 +1689,7 @@ int main() {
         test_truthful_anchor_on_found_prec();
         test_card_renderer_redacts_non_sys_summary();
         test_card_renderer_phase8_extreme_inputs();
+        test_card_renderer_degraded_kernel_banner();
 
         CardRenderer::shutdown();
 

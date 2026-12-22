@@ -3752,6 +3752,170 @@ int main() {
             std::cout << "  -> Phase 4 Correlator regression tests PASSED.\n";
         }
 
+        // Issue #5: Provider-aware insufficient_evidence summary branches
+        {
+            std::cout << "[TEST] Validating provider-aware insufficient_evidence summary branches (Issue #5)...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelatorThresholds thresh{};
+            stuttometer::CorrelationEngine correlator(resolver, thresh);
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::NONE;
+            trig.trigger_timestamp_qpc = 500ULL * 10'000ULL;
+            trig.duration_ms = 20.0; // Below 60Hz SMI threshold (33.34 ms) so fallback is insufficient_evidence
+            trig.baseline_avg_ms = 0.0;
+            trig.spike_ratio = 0.0;
+            trig.target_pid = 1000;
+            trig.target_tid = 2000;
+
+            std::vector<stuttometer::EtwEventRecord> empty_snap;
+
+            // 1. All 4 kernel providers active -> exact legacy wording
+            {
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "full";
+                stuttometer::ProviderContext p_all{};
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_all);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "insufficient_evidence");
+                STUTTO_ASSERT(std::abs(rep.diagnoses[0].confidence - 0.15) < 1e-6);
+                STUTTO_ASSERT(rep.diagnoses[0].summary ==
+                    "No decisive kernel-level driver DPC, disk stall, or thread preemption anomalies were detected in this window.");
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+            }
+
+            // 2. All 4 kernel providers inactive under full tier -> degraded warning
+            {
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "full";
+                stuttometer::ProviderContext p_none{};
+                p_none.kernel_dpc_active = false;
+                p_none.kernel_disk_active = false;
+                p_none.kernel_cswitch_active = false;
+                p_none.kernel_pagefault_active = false;
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_none);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "insufficient_evidence");
+                STUTTO_ASSERT(std::abs(rep.diagnoses[0].confidence - 0.15) < 1e-6);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Kernel ETW session inactive") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("could not be performed") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+            }
+
+            // 3. All 4 kernel providers inactive under minimal tier -> minimal tier wording
+            {
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "minimal";
+                stuttometer::ProviderContext p_min{};
+                p_min.kernel_dpc_active = false;
+                p_min.kernel_disk_active = false;
+                p_min.kernel_cswitch_active = false;
+                p_min.kernel_pagefault_active = false;
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_min);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "insufficient_evidence");
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Minimal provider tier active") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+            }
+
+            // 4. Partial coverage (standard tier: CSwitch off, DPC/Disk/PageFault active)
+            {
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "standard";
+                stuttometer::ProviderContext p_std{};
+                p_std.kernel_dpc_active = true;
+                p_std.kernel_disk_active = true;
+                p_std.kernel_pagefault_active = true;
+                p_std.kernel_cswitch_active = false;
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_std);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "insufficient_evidence");
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("active kernel providers (DPC/ISR, Disk I/O, Page Fault)") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Inactive: Context Switch (not enabled in standard tier).") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+
+                // Step 16 non-contradiction check on healthy standard tier
+                auto trig_smi = trig;
+                trig_smi.duration_ms = 50.0;
+                auto rep_smi = correlator.correlate(empty_snap, trig_smi, qpc_freq, opts, p_std);
+                STUTTO_ASSERT(!rep_smi.diagnoses.empty());
+                STUTTO_ASSERT(rep_smi.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
+                STUTTO_ASSERT(std::abs(rep_smi.diagnoses[0].confidence - 0.27) < 1e-4);
+                STUTTO_ASSERT(rep_smi.diagnoses[0].summary.find("CSwitch: INACTIVE") != std::string::npos);
+                STUTTO_ASSERT(rep_smi.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+            }
+
+            // 5. All-inactive standard tier (omits Context Switch since not enabled in standard)
+            {
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "standard";
+                stuttometer::ProviderContext p_none{};
+                p_none.kernel_dpc_active = false;
+                p_none.kernel_disk_active = false;
+                p_none.kernel_cswitch_active = false;
+                p_none.kernel_pagefault_active = false;
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_none);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "insufficient_evidence");
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Kernel ETW session inactive") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("DPC/ISR, Disk I/O, and Page Fault") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Context Switch") == std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+            }
+
+            // 6. 1-active / 3-inactive partial case (exercises comma separator in inactive_list)
+            {
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "full";
+                stuttometer::ProviderContext p_partial{};
+                p_partial.kernel_dpc_active = true;
+                p_partial.kernel_disk_active = false;
+                p_partial.kernel_cswitch_active = false;
+                p_partial.kernel_pagefault_active = false;
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_partial);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "insufficient_evidence");
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("active kernel providers (DPC/ISR)") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Inactive: Disk I/O, Context Switch, Page Fault.") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
+            }
+
+            // 7. Shared tier helpers (case-insensitive) + end-to-end "MINIMAL" check
+            {
+                STUTTO_ASSERT(stuttometer::is_minimal_provider_tier("minimal"));
+                STUTTO_ASSERT(stuttometer::is_minimal_provider_tier("MINIMAL"));
+                STUTTO_ASSERT(stuttometer::is_minimal_provider_tier("Minimal"));
+                STUTTO_ASSERT(!stuttometer::is_minimal_provider_tier("standard"));
+                STUTTO_ASSERT(!stuttometer::is_minimal_provider_tier("full"));
+                STUTTO_ASSERT(!stuttometer::is_minimal_provider_tier(""));
+                STUTTO_ASSERT(stuttometer::is_full_provider_tier("full"));
+                STUTTO_ASSERT(stuttometer::is_full_provider_tier("FULL"));
+                STUTTO_ASSERT(stuttometer::is_full_provider_tier("extended"));
+
+                stuttometer::ProviderContext p_all_false{};
+                p_all_false.kernel_dpc_active = false;
+                p_all_false.kernel_disk_active = false;
+                p_all_false.kernel_cswitch_active = false;
+                p_all_false.kernel_pagefault_active = false;
+                STUTTO_ASSERT(stuttometer::is_kernel_etw_degraded(p_all_false, "full"));
+                STUTTO_ASSERT(stuttometer::is_kernel_etw_degraded(p_all_false, "standard"));
+                STUTTO_ASSERT(!stuttometer::is_kernel_etw_degraded(p_all_false, "minimal"));
+                STUTTO_ASSERT(!stuttometer::is_kernel_etw_degraded(p_all_false, "MINIMAL"));
+                STUTTO_ASSERT(!stuttometer::is_kernel_etw_degraded(p_all_false, "Minimal"));
+
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "MINIMAL";
+                auto rep = correlator.correlate(empty_snap, trig, qpc_freq, opts, p_all_false);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Minimal provider tier active") != std::string::npos);
+                STUTTO_ASSERT(rep.diagnoses[0].summary.find("Kernel ETW session inactive") == std::string::npos);
+            }
+
+            std::cout << "  -> Provider-aware insufficient_evidence summary branches PASSED.\n";
+        }
+
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

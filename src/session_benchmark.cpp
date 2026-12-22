@@ -1,10 +1,13 @@
 #include "stuttometer/session_benchmark.hpp"
+#include "stuttometer/fixed_table.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <locale>
 #ifdef _WIN32
@@ -20,6 +23,17 @@
 namespace stuttometer {
 
 namespace {
+
+// Signed N-bit modular difference (a - b) using shift-only arithmetic (avoids shift-by-32 UB).
+//   > 0  => a is strictly newer than b (handles wraparound e.g. 0xFFFFFF -> 0x000000)
+//   == 0 => same epoch
+//   < 0  => a is strictly older (stale) than b
+template <unsigned Bits>
+[[nodiscard]] constexpr int32_t modular_epoch_diff(uint64_t a, uint64_t b) noexcept {
+    static_assert(Bits >= 2 && Bits <= 32, "Bits must be in [2, 32]");
+    constexpr uint32_t shift = 32U - Bits;
+    return static_cast<int32_t>(static_cast<uint32_t>(a - b) << shift);
+}
 
 [[nodiscard]] inline double periodic_tolerance(double period_sec) noexcept {
     return std::clamp(
@@ -502,10 +516,14 @@ std::string BenchmarkSummary::to_markdown() const {
         oss << "| 0.1% Low FPS | N/A |\n";
     }
     if (frametimes.max_frametime_ms > 0.0) {
-        oss << "| Max Frametime | " << std::fixed << std::setprecision(1) << frametimes.max_frametime_ms << " ms |\n\n";
+        oss << "| Max Frametime | " << std::fixed << std::setprecision(1) << frametimes.max_frametime_ms << " ms |\n";
     } else {
-        oss << "| Max Frametime | N/A |\n\n";
+        oss << "| Max Frametime | N/A |\n";
     }
+    if (unfocused_frames_excluded > 0) {
+        oss << "| Unfocused Excluded | " << unfocused_frames_excluded << " frames |\n";
+    }
+    oss << "\n";
 
     oss << "## Observed Presentation Cadence\n\n";
     oss << "| Metric | Value |\n";
@@ -561,6 +579,7 @@ std::string BenchmarkSummary::to_json() const {
     j["total_triggers"] = total_triggers;
     j["audio_glitches_detected"] = audio_glitches_detected;
     j["dropped_pause_frames"] = dropped_pause_frames;
+    j["unfocused_frames_excluded"] = unfocused_frames_excluded;
     j["redacted"] = redacted;
     j["frametimes"] = {
         {"avg_fps", frametimes.avg_fps},
@@ -636,6 +655,26 @@ SessionBenchmark::SessionBenchmark(uint64_t qpc_freq)
 {
 }
 
+void SessionBenchmark::set_target_foreground(
+    bool is_fg, bool latch_ever_focused, uint32_t expected_pid
+) noexcept {
+    if (expected_pid != 0) {
+        const uint32_t cur_pid = benchmark_detail::unpack_pid(
+            target_state_.load(std::memory_order_acquire));
+        if (cur_pid != expected_pid) {
+            return;
+        }
+    }
+    if (is_fg && latch_ever_focused) {
+        if (!target_ever_focused_.load(std::memory_order_relaxed)) {
+            target_ever_focused_.store(true, std::memory_order_release);
+        }
+    }
+    if (target_is_foreground_.load(std::memory_order_relaxed) != is_fg) {
+        target_is_foreground_.store(is_fg, std::memory_order_release);
+    }
+}
+
 void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t timestamp_qpc) noexcept {
     if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
         return;
@@ -666,7 +705,8 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
     while (true) {
         const uint64_t unpacked_ep = cur_tick_state >> 42;
         const uint64_t unpacked_tick = cur_tick_state & 0x3FFFFFFFFFFULL;
-        if (unpacked_ep > ep22 || (unpacked_ep == ep22 && unpacked_tick != 0)) {
+        const int32_t ep_diff = modular_epoch_diff<22>(ep22, unpacked_ep);
+        if (ep_diff < 0 || (ep_diff == 0 && unpacked_tick != 0)) {
             break;
         }
         const uint64_t now_tick = GetTickCount64() & 0x3FFFFFFFFFFULL;
@@ -677,57 +717,116 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
         }
     }
 
-    const uint64_t ticket = head_.fetch_add(1, std::memory_order_relaxed);
-    auto& slot = ring_[ticket % RING_CAPACITY];
+    const bool is_fg = (target_pid == 0) ? true : target_is_foreground_.load(std::memory_order_acquire);
+    const uint64_t ep24 = static_cast<uint64_t>(current_epoch & 0xFFFFFFU);
 
-    // D-3: Each producer claims a unique ticket via head_.fetch_add(1). Two producers
-    // can only touch the same slot if separated by multiples of RING_CAPACITY (262,144 frames).
-    // Slot sequence increments (odd = in-flight, even = published) ensure the reader's
-    // seq_before == seq_after seqlock check reliably catches any concurrent overwrite.
-    slot.sequence.fetch_add(1, std::memory_order_acq_rel);
-    slot.duration_ms = duration_ms;
-    slot.timestamp_qpc = timestamp_qpc;
-    slot.epoch = current_epoch;
-    slot.sequence.fetch_add(1, std::memory_order_release);
+    // Critical #1: Once the current epoch has recorded >= 1 focused frame, unfocused
+    // frames must not claim head_ or write ring_ slots (prevents long alt-tab periods
+    // from evicting focused gameplay frames).
+    bool skip_ring = false;
+    if (!is_fg) {
+        const uint64_t f_state = focused_frames_state_.load(std::memory_order_acquire);
+        skip_ring = ((f_state >> 40) == ep24) && ((f_state & 0xFFFFFFFFFFULL) > 0);
+    }
+
+    if (!skip_ring) {
+        const uint64_t ticket = head_.fetch_add(1, std::memory_order_relaxed);
+        auto& slot = ring_[ticket % RING_CAPACITY];
+
+        const uint64_t writing_seq = (ticket * 2ULL) + 1ULL;
+        const uint64_t ready_seq   = (ticket * 2ULL) + 2ULL;
+        const uint64_t dur_bits    = std::bit_cast<uint64_t>(duration_ms);
+        const uint8_t  slot_flags  = is_fg ? 0 : FRAME_FLAG_UNFOCUSED;
+
+        constexpr size_t MAX_SPINS = 256;
+        size_t spins = 0;
+        bool ring_published = false;
+        uint64_t seq = slot.sequence.load(std::memory_order_relaxed);
+        while (true) {
+            if (seq >= writing_seq) {
+                break; // Later generation already claimed this slot; drop stale write
+            }
+            if ((seq & 1ULL) != 0) {
+                if (++spins > MAX_SPINS) {
+                    break; // Bounded wait; never corrupt odd/even parity
+                }
+                cpu_pause();
+                seq = slot.sequence.load(std::memory_order_relaxed);
+                continue;
+            }
+            if (slot.sequence.compare_exchange_weak(
+                    seq, writing_seq, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                std::atomic_thread_fence(std::memory_order_release);
+                slot.duration_bits.store(dur_bits, std::memory_order_relaxed);
+                slot.timestamp_qpc.store(timestamp_qpc, std::memory_order_relaxed);
+                slot.epoch.store(current_epoch, std::memory_order_relaxed);
+                slot.flags.store(slot_flags, std::memory_order_relaxed);
+                slot.sequence.store(ready_seq, std::memory_order_release);
+                ring_published = true;
+                break;
+            }
+            cpu_pause();
+        }
+        if (!ring_published) {
+            return; // Keep counters strictly consistent with published slots
+        }
+    }
 
     // Update epoch-tagged total frames counter AFTER publishing the slot so an acquire load
     // of total_frames_state_ in get_summary() before reading head_ guarantees every counted
     // slot is already published when the ring has not wrapped.
-    const uint64_t ep24 = static_cast<uint64_t>(current_epoch & 0xFFFFFFU);
-    uint64_t cur_frames_state = total_frames_state_.load(std::memory_order_relaxed);
-    while (true) {
-        const uint64_t unpacked_ep = cur_frames_state >> 40;
-        const uint64_t unpacked_cnt = cur_frames_state & 0xFFFFFFFFFFULL;
-        if (unpacked_ep > ep24) {
-            break;
+    auto bump_ep24_counter = [ep24](std::atomic<uint64_t>& counter) noexcept {
+        uint64_t cur = counter.load(std::memory_order_relaxed);
+        while (true) {
+            const uint64_t unpacked_ep = cur >> 40;
+            const uint64_t unpacked_cnt = cur & 0xFFFFFFFFFFULL;
+            const int32_t ep_diff = modular_epoch_diff<24>(ep24, unpacked_ep);
+            if (ep_diff < 0) {
+                break;
+            }
+            const uint64_t next_cnt = (ep_diff > 0)
+                ? 1ULL
+                : ((unpacked_cnt + 1ULL) & 0xFFFFFFFFFFULL);
+            const uint64_t desired = (ep24 << 40) | next_cnt;
+            if (counter.compare_exchange_weak(
+                    cur, desired, std::memory_order_release, std::memory_order_relaxed)) {
+                break;
+            }
         }
-        const uint64_t next_cnt = (unpacked_ep < ep24)
-            ? 1ULL
-            : ((unpacked_cnt + 1ULL) & 0xFFFFFFFFFFULL);
-        const uint64_t desired = (ep24 << 40) | next_cnt;
-        if (total_frames_state_.compare_exchange_weak(
-                cur_frames_state, desired, std::memory_order_release, std::memory_order_relaxed)) {
-            break;
-        }
+    };
+    bump_ep24_counter(total_frames_state_);
+    if (is_fg) {
+        bump_ep24_counter(focused_frames_state_);
+    } else {
+        bump_ep24_counter(unfocused_frames_state_);
     }
 
     // Update epoch-tagged max frametime (microseconds) beyond ring capacity (M-8 / M-10)
     const uint32_t dur_us = saturating_double_to_u32(duration_ms * 1000.0);
-    uint64_t cur_max_state = max_frametime_state_.load(std::memory_order_relaxed);
-    while (true) {
-        const uint32_t unpacked_ep = static_cast<uint32_t>(cur_max_state >> 32);
-        const uint32_t unpacked_max = static_cast<uint32_t>(cur_max_state & 0xFFFFFFFFULL);
-        if (unpacked_ep > current_epoch) {
-            break;
+    auto bump_ep32_max = [current_epoch, dur_us](std::atomic<uint64_t>& max_atomic) noexcept {
+        uint64_t cur_max_state = max_atomic.load(std::memory_order_relaxed);
+        while (true) {
+            const uint32_t unpacked_ep = static_cast<uint32_t>(cur_max_state >> 32);
+            const uint32_t unpacked_max = static_cast<uint32_t>(cur_max_state & 0xFFFFFFFFULL);
+            const int32_t ep_diff = modular_epoch_diff<32>(current_epoch, unpacked_ep);
+            if (ep_diff < 0) {
+                break;
+            }
+            if (ep_diff == 0 && dur_us <= unpacked_max) {
+                break;
+            }
+            const uint64_t desired = (static_cast<uint64_t>(current_epoch) << 32) | static_cast<uint64_t>(dur_us);
+            if (max_atomic.compare_exchange_weak(
+                    cur_max_state, desired, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                break;
+            }
         }
-        if (unpacked_ep == current_epoch && dur_us <= unpacked_max) {
-            break;
-        }
-        const uint64_t desired = (static_cast<uint64_t>(current_epoch) << 32) | static_cast<uint64_t>(dur_us);
-        if (max_frametime_state_.compare_exchange_weak(
-                cur_max_state, desired, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            break;
-        }
+    };
+    if (!skip_ring) {
+        bump_ep32_max(max_frametime_state_);
+    }
+    if (is_fg) {
+        bump_ep32_max(focused_max_frametime_state_);
     }
 }
 
@@ -847,6 +946,11 @@ void SessionBenchmark::ingest_filtered_event(uint32_t pid, double duration_ms, T
     if (target_pid != 0 && pid != 0 && pid != target_pid) {
         return;
     }
+    if (target_pid != 0 &&
+        target_ever_focused_.load(std::memory_order_acquire) &&
+        !target_is_foreground_.load(std::memory_order_acquire)) {
+        return;
+    }
     minor_stutters_.fetch_add(1, std::memory_order_relaxed);
     if (reason != TriggerReason::CADENCE_JUDDER) {
         minor_stall_us_.fetch_add(saturating_double_to_u64(duration_ms * 1000.0), std::memory_order_relaxed);
@@ -875,9 +979,11 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         snap_live_delta = live_effective_delta_.load(std::memory_order_relaxed);
     }
 
-    // Snapshot total_frames_state_ with acquire BEFORE reading head_ so every frame counted
-    // in frames_packed has already published its ring slot (paired with release in ingest_frame).
+    // Snapshot frame counters with acquire BEFORE reading head_ so every counted frame
+    // has already published its ring slot (paired with release in ingest_frame).
     const uint64_t frames_packed = total_frames_state_.load(std::memory_order_acquire);
+    const uint64_t focused_packed = focused_frames_state_.load(std::memory_order_acquire);
+    const uint64_t unfocused_packed = unfocused_frames_state_.load(std::memory_order_acquire);
     uint64_t start_head = epoch_start_head_.load(std::memory_order_acquire);
     uint64_t current_head = head_.load(std::memory_order_acquire);
 
@@ -901,27 +1007,37 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     const uint64_t K = std::min<uint64_t>(available, RING_CAPACITY);
     const uint64_t scan_start = current_head - K;
 
-    size_t valid_count = 0;
+    size_t focused_count = 0;
+    size_t unfocused_count = 0;
     // Reading snap_epoch after current_head means it may reflect a newer epoch if a reset raced 
     // with the scan, in which case old-epoch slots are safely excluded by the epoch check (Resolves M-10-3)
     const uint64_t cur_state = target_state_.load(std::memory_order_acquire);
     const uint32_t snap_epoch = benchmark_detail::unpack_epoch(cur_state);
     const uint32_t snap_pid = benchmark_detail::unpack_pid(cur_state);
 
-    double sum_dur_ms = 0.0;
+    double focused_sum_dur_ms = 0.0;
+    double unfocused_sum_dur_ms = 0.0;
     for (uint64_t ticket = scan_start; ticket < current_head; ++ticket) {
         const auto& slot = ring_[ticket % RING_CAPACITY];
-        uint64_t seq_before = slot.sequence.load(std::memory_order_acquire);
-        if (seq_before & 1) continue; // In-flight write
+        const uint64_t seq_before = slot.sequence.load(std::memory_order_acquire);
+        if (seq_before == 0 || (seq_before & 1ULL) != 0) continue; // Unwritten or in-flight write
 
-        double dur = slot.duration_ms;
-        uint32_t ep = slot.epoch;
+        const uint64_t dur_bits = slot.duration_bits.load(std::memory_order_relaxed);
+        const uint32_t ep       = slot.epoch.load(std::memory_order_relaxed);
+        const uint8_t  flags    = slot.flags.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
-        uint64_t seq_after = slot.sequence.load(std::memory_order_acquire);
+        const uint64_t seq_after = slot.sequence.load(std::memory_order_acquire);
 
+        const double dur = std::bit_cast<double>(dur_bits);
         if (seq_before == seq_after && ep == snap_epoch && std::isfinite(dur) && dur > 0.0) {
-            scratch_buffer_[valid_count++] = dur;
-            sum_dur_ms += dur;
+            if ((flags & FRAME_FLAG_UNFOCUSED) == 0) {
+                scratch_buffer_[focused_count++] = dur;
+                focused_sum_dur_ms += dur;
+            } else {
+                scratch_buffer_[RING_CAPACITY - 1 - unfocused_count] = dur;
+                unfocused_count++;
+                unfocused_sum_dur_ms += dur;
+            }
         }
     }
 
@@ -931,13 +1047,55 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     const uint64_t epoch_total_frames = ((frames_packed >> 40) == ep24_snap)
         ? (frames_packed & 0xFFFFFFFFFFULL)
         : 0ULL;
+    const uint64_t epoch_focused_frames = ((focused_packed >> 40) == ep24_snap)
+        ? (focused_packed & 0xFFFFFFFFFFULL)
+        : 0ULL;
+    const uint64_t epoch_unfocused_frames = ((unfocused_packed >> 40) == ep24_snap)
+        ? (unfocused_packed & 0xFFFFFFFFFFULL)
+        : 0ULL;
 
     const uint64_t max_packed = max_frametime_state_.load(std::memory_order_relaxed);
-    const double epoch_max_ms = (static_cast<uint32_t>(max_packed >> 32) == snap_epoch)
+    const double epoch_all_max_ms = (static_cast<uint32_t>(max_packed >> 32) == snap_epoch)
         ? (static_cast<double>(static_cast<uint32_t>(max_packed & 0xFFFFFFFFULL)) / 1000.0)
         : 0.0;
+    const uint64_t focused_max_packed = focused_max_frametime_state_.load(std::memory_order_relaxed);
+    const double epoch_focused_max_ms = (static_cast<uint32_t>(focused_max_packed >> 32) == snap_epoch)
+        ? (static_cast<double>(static_cast<uint32_t>(focused_max_packed & 0xFFFFFFFFULL)) / 1000.0)
+        : 0.0;
 
-    summary.total_frames = std::max<uint64_t>(valid_count, epoch_total_frames);
+    size_t valid_count = 0;
+    double sum_dur_ms = 0.0;
+    double epoch_max_ms = 0.0;
+    if (focused_count > 0) {
+        // (a) Normal focused session: exclude unfocused frames from percentiles/FPS/max.
+        valid_count = focused_count;
+        sum_dur_ms = focused_sum_dur_ms;
+        epoch_max_ms = epoch_focused_max_ms;
+        summary.total_frames = std::max<uint64_t>(focused_count, epoch_focused_frames);
+        summary.unfocused_frames_excluded = std::max<uint64_t>(unfocused_count, epoch_unfocused_frames);
+    } else if (epoch_focused_frames == 0 && unfocused_count > 0) {
+        // (b) True never-focused fallback: zero focused frames ever observed in this epoch.
+        double* back_begin = scratch_buffer_.get() + (RING_CAPACITY - unfocused_count);
+        std::reverse(back_begin, back_begin + unfocused_count);
+        std::memmove(scratch_buffer_.get(), back_begin, unfocused_count * sizeof(double));
+        valid_count = unfocused_count;
+        sum_dur_ms = unfocused_sum_dur_ms;
+        epoch_max_ms = epoch_all_max_ms;
+        summary.total_frames = std::max<uint64_t>(unfocused_count, epoch_total_frames);
+        summary.unfocused_frames_excluded = 0;
+    } else if (epoch_focused_frames > 0) {
+        // (c) Defense-in-depth: focused frames existed in this epoch, but none recovered
+        // from ring scan. Never fall back to unfocused samples.
+        valid_count = 0;
+        sum_dur_ms = 0.0;
+        epoch_max_ms = epoch_focused_max_ms;
+        summary.total_frames = epoch_focused_frames;
+        summary.unfocused_frames_excluded = std::max<uint64_t>(unfocused_count, epoch_unfocused_frames);
+    } else {
+        // (d) Empty session.
+        summary.total_frames = epoch_total_frames;
+        summary.unfocused_frames_excluded = 0;
+    }
     summary.is_monitor_all = (snap_pid == 0);
     summary.target_pid = redact ? 0 : snap_pid;
     summary.pacing_profile = snap_profile;
@@ -1043,7 +1201,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     const uint64_t start_tick = ((tick_packed >> 42) == ep22_snap)
         ? (tick_packed & 0x3FFFFFFFFFFULL)
         : 0ULL;
-    if (start_tick == 0 || valid_count == 0) {
+    if (start_tick == 0 || summary.total_frames == 0) {
         summary.duration_ms = 0.0;
     } else {
         const uint64_t end_tick = session_end_tick_ms_.load(std::memory_order_acquire);
@@ -1074,6 +1232,8 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
                 summary.frametimes.low_01pct_fps = 1000.0 / summary.frametimes.p999_frametime_ms;
             }
         }
+    } else if (epoch_max_ms > 0.0) {
+        summary.frametimes.max_frametime_ms = epoch_max_ms;
     }
 
     // Attribution data
@@ -1245,7 +1405,14 @@ void SessionBenchmark::update_pacing_telemetry(
     double effective_mult,
     double effective_delta
 ) noexcept {
-    const uint32_t cur_epoch = benchmark_detail::unpack_epoch(target_state_.load(std::memory_order_acquire));
+    const uint64_t cur_state = target_state_.load(std::memory_order_acquire);
+    const uint32_t target_pid = benchmark_detail::unpack_pid(cur_state);
+    if (target_pid != 0 &&
+        target_ever_focused_.load(std::memory_order_acquire) &&
+        !target_is_foreground_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint32_t cur_epoch = benchmark_detail::unpack_epoch(cur_state);
     live_baseline_ms_.store(baseline_ms, std::memory_order_relaxed);
     live_effective_mult_.store(effective_mult, std::memory_order_relaxed);
     live_effective_delta_.store(effective_delta, std::memory_order_relaxed);
@@ -1277,9 +1444,16 @@ void SessionBenchmark::retarget(uint32_t new_pid) {
 
     clear_attribution_locked();
     has_live_telemetry_.store(false, std::memory_order_release);
+    target_is_foreground_.store(true, std::memory_order_release);
+    target_ever_focused_.store(false, std::memory_order_release);
     dropped_pause_frames_.store(0, std::memory_order_relaxed);
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
+    if (benchmark_detail::unpack_pid(cur_state) != new_pid) {
+        // Re-clear after publishing new_pid to close stale-PID set_target_foreground() window
+        target_is_foreground_.store(true, std::memory_order_release);
+        target_ever_focused_.store(false, std::memory_order_release);
+    }
     session_end_tick_ms_.store(0, std::memory_order_release);
 }
 
@@ -1295,6 +1469,8 @@ void SessionBenchmark::reset() {
 
     clear_attribution_locked();
     has_live_telemetry_.store(false, std::memory_order_release);
+    target_is_foreground_.store(true, std::memory_order_release);
+    target_ever_focused_.store(false, std::memory_order_release);
     dropped_pause_frames_.store(0, std::memory_order_relaxed);
     // D-2: Updating epoch_start_head_ before target_state_ guarantees that any producer
     // reading the old epoch and claiming a ticket >= epoch_start_head_ publishes with the old

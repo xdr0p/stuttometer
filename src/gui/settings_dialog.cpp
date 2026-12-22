@@ -1354,10 +1354,12 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_tier, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_tier, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
             SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Standard (Recommended)");
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Extended (adds Context Switch)");
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Full (adds Context Switch)");
             SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Minimal (DXGI Present only)");
-            // Internal value remains "full" for schema stability; "extended" accepted as a forward-compat alias.
-            int tier_sel = (g_settings_config.provider_tier == "full" || g_settings_config.provider_tier == "extended") ? 1 : ((g_settings_config.provider_tier == "minimal") ? 2 : 0);
+            // Legacy "extended" is normalized to canonical "full" on settings load.
+            int tier_sel = stuttometer::is_full_provider_tier(g_settings_config.provider_tier)
+                ? 1
+                : (stuttometer::is_minimal_provider_tier(g_settings_config.provider_tier) ? 2 : 0);
             SendMessageW(state->h_combo_tier, CB_SETCURSEL, tier_sel, 0);
             apply_control_dark_theme(state->h_combo_tier);
             SetWindowSubclass(state->h_combo_tier, DarkComboSubclassProc, IDC_SET_COMBO_TIER, 0);
@@ -1568,7 +1570,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 };
 
                 add_hwnd_tool(state->h_combo_buffer, L"Number of event slots in the flight recorder ring. Higher = more history retained, more RAM used.");
-                add_hwnd_tool(state->h_combo_tier, L"Standard covers DPC/ISR/Disk I/O. Extended adds Context Switch. Minimal is DXGI Present only.");
+                add_hwnd_tool(state->h_combo_tier, L"Standard covers DPC/ISR/Disk I/O. Full adds Context Switch. Minimal is DXGI Present only.");
                 add_hwnd_tool(state->h_edit_dpc, L"Duration above which a driver DPC routine is flagged as an anomaly.");
                 add_hwnd_tool(state->h_edit_isr, L"Duration above which a driver ISR routine is flagged as an anomaly.");
                 add_hwnd_tool(state->h_edit_disk, L"Duration above which a disk I/O request is flagged as an anomaly stall.");

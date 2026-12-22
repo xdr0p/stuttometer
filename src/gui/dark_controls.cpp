@@ -38,6 +38,13 @@ void apply_combo_popup_border(HWND h_combo, COLORREF color) {
         &color,
         sizeof(color)
     );
+
+    // Prevent Win32 ComboLBox from opening scrolled past index 0 on short dropdowns
+    // when CB_SETCURSEL ran before the popup listbox was sized.
+    const LRESULT item_count = SendMessageW(h_combo, CB_GETCOUNT, 0, 0);
+    if (item_count > 0 && item_count <= 8) {
+        SendMessageW(h_combo, CB_SETTOPINDEX, 0, 0);
+    }
 }
 
 int measure_edit_font_height(HWND hwnd, HFONT hFont) noexcept {

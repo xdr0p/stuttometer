@@ -456,8 +456,10 @@ static void draw_card(
     fill_rounded_rect(g, rc_banner, card_radius, &br_card, &pen_card);
 
     uint64_t total_loss = report.dropped_events + report.producer_dropped_events + report.etw_events_lost;
-    const float row1_top_y = (total_loss > 0) ? (banner_y + 8.0f * s)  : (banner_y + 10.0f * s);
-    const float row2_top_y = (total_loss > 0) ? (banner_y + 35.0f * s) : (banner_y + 40.0f * s);
+    const bool kernel_degraded = stuttometer::is_kernel_etw_degraded(report);
+    const bool has_row3_warning = (total_loss > 0) || kernel_degraded;
+    const float row1_top_y = has_row3_warning ? (banner_y + 8.0f * s)  : (banner_y + 10.0f * s);
+    const float row2_top_y = has_row3_warning ? (banner_y + 35.0f * s) : (banner_y + 40.0f * s);
     const float row3_top_y = banner_y + 62.0f * s;
 
     const bool is_unconfirmed = report.diagnoses.empty() || report.diagnoses[0].confidence <= 0.0;
@@ -534,14 +536,26 @@ static void draw_card(
         g.DrawString(summary_w.c_str(), -1, &font_regular, rc_sum, &fmt_left, &br_label);
     }
 
-    // Row 3: Telemetry loss warning (amber alert)
-    if (total_loss > 0) {
-        wchar_t loss_buf[128]{};
-        int loss_len = wfmt(loss_buf, L"[!] Telemetry Loss: %llu event(s) dropped upstream",
+    // Row 3: Telemetry loss and/or degraded capture warning (amber alert)
+    if (has_row3_warning) {
+        wchar_t warn_buf[192]{};
+        int warn_len = 0;
+        if (total_loss > 0 && kernel_degraded) {
+            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive | Telemetry Loss: %llu event(s)",
                             static_cast<unsigned long long>(total_loss));
-        RectF rc_loss(side_margin + 16.0f * s, row3_top_y, content_w - 32.0f * s, 16.0f * s);
-        SolidBrush br_loss(color_accent_amb);
-        g.DrawString(loss_buf, loss_len, &font_small_bold, rc_loss, &fmt_left, &br_loss);
+        } else if (total_loss > 0) {
+            warn_len = wfmt(warn_buf, L"[!] Telemetry Loss: %llu event(s) dropped upstream",
+                            static_cast<unsigned long long>(total_loss));
+        } else if (stuttometer::is_full_provider_tier(report.provider_tier)) {
+            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive (DPC/ISR, Disk, CSwitch, Page Fault unavailable)");
+        } else {
+            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive (DPC/ISR, Disk, Page Fault unavailable)");
+        }
+        if (warn_len > 0) {
+            RectF rc_loss(side_margin + 16.0f * s, row3_top_y, content_w - 32.0f * s, 16.0f * s);
+            SolidBrush br_loss(color_accent_amb);
+            g.DrawString(warn_buf, warn_len, &font_small_bold, rc_loss, &fmt_left, &br_loss);
+        }
     }
 
     // =========================================================================

@@ -140,6 +140,9 @@ public:
         benchmark_sink_.store(sink, std::memory_order_release);
     }
 
+    // Lock-free foreground state for unfocused/alt-tab pacing & trigger isolation.
+    void set_target_foreground(bool is_fg, bool latch_ever_focused = true, uint32_t expected_pid = 0) noexcept;
+
     // Dynamically update the active target PID from the background watcher (indivisible 64-bit state)
     void update_target_pid(uint32_t pid, bool waiting_for_process = false) noexcept {
         while (target_transition_lock_.test_and_set(std::memory_order_acquire)) {
@@ -473,6 +476,19 @@ private:
     std::atomic<uint64_t> filtered_reports_{0};
     std::atomic<uint64_t> filtered_stall_us_{0};
     FilteredEventRing filtered_events_;
+
+    alignas(64) std::atomic<bool> target_is_foreground_{true};
+    alignas(64) std::atomic<bool> target_ever_focused_{false};
+    alignas(64) std::atomic<uint32_t> refocus_epoch_{0};
+
+    [[nodiscard]] bool is_target_unfocused_suppressed(uint32_t pid) const noexcept {
+        const uint32_t target_pid = active_target_pid();
+        if (target_pid == 0 || (pid != 0 && pid != target_pid)) {
+            return false;
+        }
+        return target_ever_focused_.load(std::memory_order_acquire) &&
+               !target_is_foreground_.load(std::memory_order_acquire);
+    }
 };
 
 } // namespace stuttometer

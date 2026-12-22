@@ -125,10 +125,30 @@ public:
         return session_benchmark_;
     }
 
+    // Lock-free / synchronized foreground hints from UI thread and worker loop.
+    void notify_gui_activated() noexcept;
+    void notify_gui_deactivated() noexcept;
+    void sync_target_foreground_now(bool latch_ever_focused = true) noexcept;
+    void clear_degraded_state() noexcept;
+
+    [[nodiscard]] uint32_t last_kernel_start_error() const noexcept {
+        return last_kernel_start_error_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t last_user_start_error() const noexcept {
+        return last_user_start_error_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool session_degraded_kernel() const noexcept {
+        return session_degraded_kernel_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool session_degraded_user() const noexcept {
+        return session_degraded_user_.load(std::memory_order_acquire);
+    }
+
 private:
     void session_worker_loop(GuiConfig config);
     void finish_session_idle(bool stop_watcher = false) noexcept;
     void refresh_display_timing_for_pid(uint32_t pid) noexcept;
+    void sync_target_foreground_for_engine(TriggerEngine* engine, uint32_t target_pid, bool latch_ever_focused = true) noexcept;
     void post_state_change_locked(GuiSessionState s) noexcept {
         if (hwnd_ && IsWindow(hwnd_)) {
             PostMessage(hwnd_, WM_STUTTO_STATE_CHANGE, static_cast<WPARAM>(s), 0);
@@ -139,6 +159,11 @@ private:
     std::atomic<GuiSessionState> state_{GuiSessionState::IDLE};
     std::mutex state_notify_mutex_; // Strictly leaf lock serializing (state_ update + PostMessage)
     std::atomic<bool> stop_worker_requested_{false};
+    std::atomic<uint32_t> last_kernel_start_error_{0};
+    std::atomic<uint32_t> last_user_start_error_{0};
+    std::atomic<bool> session_degraded_kernel_{false};
+    std::atomic<bool> session_degraded_user_{false};
+    std::atomic<uint64_t> gui_activated_seq_{0};
     std::atomic<bool> is_enumerating_{false};
     std::atomic<bool> cancel_enumeration_{false};
 

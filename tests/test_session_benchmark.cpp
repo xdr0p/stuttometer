@@ -1829,6 +1829,349 @@ static void test_phase4_benchmark_epoch_and_mode_floors() {
     std::cout << "  -> Phase 4 SessionBenchmark regression tests PASSED.\n";
 }
 
+static void test_unfocused_frame_isolation_and_fallbacks() {
+    using namespace stuttometer;
+    std::cout << "[TEST 44] Unfocused / Alt-Tab Frame Isolation & Fallbacks (Issue #5)...\n";
+    const uint64_t qpc_freq = 10'000'000ULL;
+
+    // 1. Focused gameplay (1200 x 6.8 ms, clears 1000-frame 0.1% guard) + trailing unfocused 20 FPS burst (60 x 50.0 ms)
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(2000);
+        bm.set_target_foreground(true, true);
+        bm.update_pacing_telemetry(6.8, 2.0, 4.0);
+
+        uint64_t ts = 10'000ULL;
+        for (int i = 0; i < 1200; ++i) {
+            bm.ingest_frame(2000, 6.8, ts);
+            ts += 68'000ULL;
+        }
+
+        // User alt-tabs out to click Stop: game throttles to 20 FPS (50.0 ms)
+        bm.set_target_foreground(false, true);
+        bm.update_pacing_telemetry(50.0, 2.0, 4.0); // Must be ignored while unfocused after ever-focused
+        for (int i = 0; i < 60; ++i) {
+            bm.ingest_frame(2000, 50.0, ts);
+            ts += 500'000ULL;
+        }
+
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == 1200);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == 60);
+        STUTTO_ASSERT(std::abs(s.frametimes.avg_fps - (1000.0 / 6.8)) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.low_1pct_fps - (1000.0 / 6.8)) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.low_01pct_fps - (1000.0 / 6.8)) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.max_frametime_ms - 6.8) < 0.05);
+        STUTTO_ASSERT(std::abs(s.rolling_baseline_ms - 6.8) < 0.05);
+
+        auto j = nlohmann::json::parse(s.to_json());
+        STUTTO_ASSERT(j["schema_version"] == "1.5");
+        STUTTO_ASSERT(j["unfocused_frames_excluded"] == 60);
+
+        const std::string md = s.to_markdown();
+        STUTTO_ASSERT(md.find("Unfocused Excluded") != std::string::npos);
+        STUTTO_ASSERT(md.find("60 frames") != std::string::npos);
+    }
+
+    // 2. Never-focused fallback (>64 frames across two regimes proves chronological std::reverse)
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(3000);
+        bm.set_target_foreground(false, true);
+
+        uint64_t ts = 10'000ULL;
+        bm.ingest_frame(3000, 85.0, ts);
+        ts += 850'000ULL;
+        for (int i = 0; i < 63; ++i) {
+            bm.ingest_frame(3000, 50.0, ts);
+            ts += 500'000ULL;
+        }
+        for (int i = 0; i < 64; ++i) {
+            bm.ingest_frame(3000, 10.0, ts);
+            ts += 100'000ULL;
+        }
+
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == 128);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == 0);
+        STUTTO_ASSERT(std::abs(s.rolling_baseline_ms - 10.0) < 0.1);
+        STUTTO_ASSERT(std::abs(s.frametimes.max_frametime_ms - 85.0) < 0.05);
+
+        // Live telemetry must still be accepted while never focused
+        bm.update_pacing_telemetry(11.5, 2.0, 4.0);
+        auto s_live = bm.get_summary(false);
+        STUTTO_ASSERT(std::abs(s_live.rolling_baseline_ms - 11.5) < 0.05);
+    }
+
+    // 3. Monitor-All immunity (target_pid == 0) + reset() clears foreground latch (non-vacuous)
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(0);
+        bm.set_target_foreground(false, false); // Simulates notify_gui_activated() in Monitor-All
+        for (int i = 0; i < 30; ++i) {
+            bm.ingest_frame(4000, 10.0, 10'000ULL + static_cast<uint64_t>(i) * 100'000ULL);
+        }
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == 30);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == 0);
+        STUTTO_ASSERT(std::abs(s.frametimes.avg_fps - 100.0) < 0.2);
+
+        // Reset clears foreground latch for a new targeted epoch
+        bm.retarget(5000);
+        bm.set_target_foreground(true, true);
+        bm.update_pacing_telemetry(8.0, 2.0, 4.0);
+        bm.set_target_foreground(false, true);
+        bm.reset();
+
+        bm.set_target_foreground(false, false);
+        bm.update_pacing_telemetry(12.0, 2.0, 4.0); // Accepted only if target_ever_focused_ was cleared
+        STUTTO_ASSERT(std::abs(bm.get_summary(false).rolling_baseline_ms - 12.0) < 0.05);
+
+        bm.set_target_foreground(true, true);
+        bm.ingest_frame(5000, 12.0, 50'000ULL);
+        bm.set_target_foreground(false, false);
+        bm.ingest_frame(5000, 50.0, 550'000ULL);
+        auto s_after = bm.get_summary(false);
+        STUTTO_ASSERT(s_after.total_frames == 1);
+        STUTTO_ASSERT(s_after.unfocused_frames_excluded == 1);
+        STUTTO_ASSERT(std::abs(s_after.frametimes.max_frametime_ms - 12.0) < 0.05);
+        STUTTO_ASSERT(std::abs(s_after.rolling_baseline_ms - 12.0) < 0.05);
+    }
+
+    std::cout << "  -> Unfocused / Alt-Tab frame isolation & fallbacks PASSED.\n";
+}
+
+static void test_unfocused_ring_wraparound_isolation() {
+    using namespace stuttometer;
+    std::cout << "[TEST 45] Ring-Wraparound Focused Peak & Unfocused Flood Isolation (Critical #1)...\n";
+    const uint64_t qpc_freq = 10'000'000ULL;
+
+    // (a) Focused peak evicted by > RING_CAPACITY focused frames while larger unfocused frames occur
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(6000);
+        bm.set_target_foreground(true, true);
+        bm.ingest_frame(6000, 95.0, 10'000ULL);
+
+        bm.set_target_foreground(false, true);
+        for (int i = 0; i < 10; ++i) {
+            bm.ingest_frame(6000, 150.0, 1'000'000ULL + static_cast<uint64_t>(i) * 1'500'000ULL);
+        }
+
+        bm.set_target_foreground(true, true);
+        const uint64_t flood = SessionBenchmark::RING_CAPACITY + 64;
+        for (uint64_t i = 0; i < flood; ++i) {
+            bm.ingest_frame(6000, 8.0, 20'000'000ULL + i * 80'000ULL);
+        }
+
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == flood + 1);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == 10);
+        STUTTO_ASSERT(std::abs(s.frametimes.max_frametime_ms - 95.0) < 0.05);
+    }
+
+    // (b) Focused frames followed by > RING_CAPACITY unfocused frames must NEVER evict focused ring slots
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(6001);
+        bm.set_target_foreground(true, true);
+        for (uint64_t i = 0; i < 1200; ++i) {
+            bm.ingest_frame(6001, 6.8, 10'000ULL + i * 68'000ULL);
+        }
+
+        bm.set_target_foreground(false, true);
+        constexpr uint64_t UNFOCUSED_FLOOD = 262'200ULL;
+        for (uint64_t i = 0; i < UNFOCUSED_FLOOD; ++i) {
+            bm.ingest_frame(6001, 50.0, 100'000'000ULL + i * 500'000ULL);
+        }
+
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == 1200);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == UNFOCUSED_FLOOD);
+        STUTTO_ASSERT(std::abs(s.frametimes.avg_fps - (1000.0 / 6.8)) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.low_1pct_fps - (1000.0 / 6.8)) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.low_01pct_fps - (1000.0 / 6.8)) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.max_frametime_ms - 6.8) < 0.05);
+    }
+
+    std::cout << "  -> Ring-wraparound isolation PASSED.\n";
+}
+
+static void test_foreground_refocus_latch_and_expected_pid() {
+    using namespace stuttometer;
+    std::cout << "[TEST 46] Focus->Unfocus->Refocus, Latch Preservation & expected_pid Guard...\n";
+    const uint64_t qpc_freq = 10'000'000ULL;
+
+    // 1. Focus -> Unfocus -> Refocus + to_markdown() omission when unfocused_frames_excluded == 0
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(7000);
+        bm.set_target_foreground(true, true);
+        bm.update_pacing_telemetry(8.0, 2.0, 4.0);
+        for (uint64_t i = 0; i < 600; ++i) {
+            bm.ingest_frame(7000, 8.0, 10'000ULL + i * 80'000ULL);
+        }
+        auto s_clean = bm.get_summary(false);
+        STUTTO_ASSERT(s_clean.unfocused_frames_excluded == 0);
+        const std::string md_clean = s_clean.to_markdown();
+        STUTTO_ASSERT(md_clean.find("Unfocused Excluded") == std::string::npos);
+        STUTTO_ASSERT(md_clean.find("\xE2\x80\x94") == std::string::npos);
+
+        bm.set_target_foreground(false, true);
+        bm.update_pacing_telemetry(50.0, 2.0, 4.0);
+        for (uint64_t i = 0; i < 100; ++i) {
+            bm.ingest_frame(7000, 50.0, 60'000'000ULL + i * 500'000ULL);
+        }
+
+        bm.set_target_foreground(true, true);
+        bm.update_pacing_telemetry(8.0, 2.0, 4.0);
+        for (uint64_t i = 0; i < 600; ++i) {
+            bm.ingest_frame(7000, 8.0, 120'000'000ULL + i * 80'000ULL);
+        }
+
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == 1200);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == 100);
+        STUTTO_ASSERT(std::abs(s.frametimes.avg_fps - 125.0) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.low_1pct_fps - 125.0) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.low_01pct_fps - 125.0) < 0.2);
+        STUTTO_ASSERT(std::abs(s.frametimes.max_frametime_ms - 8.0) < 0.05);
+        STUTTO_ASSERT(std::abs(s.rolling_baseline_ms - 8.0) < 0.05);
+    }
+
+    // 2. set_target_foreground(true, false) does not latch target_ever_focused_
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(7001);
+        bm.set_target_foreground(true, false);
+        bm.set_target_foreground(false, true);
+        bm.update_pacing_telemetry(14.0, 2.0, 4.0);
+        for (uint64_t i = 0; i < 50; ++i) {
+            bm.ingest_frame(7001, 14.0, 10'000ULL + i * 140'000ULL);
+        }
+        auto s = bm.get_summary(false);
+        STUTTO_ASSERT(s.total_frames == 50);
+        STUTTO_ASSERT(s.unfocused_frames_excluded == 0);
+        STUTTO_ASSERT(std::abs(s.rolling_baseline_ms - 14.0) < 0.05);
+
+        bm.set_target_foreground(true, true);
+        bm.set_target_foreground(false, false);
+        bm.update_pacing_telemetry(40.0, 2.0, 4.0); // Rejected after latch
+        STUTTO_ASSERT(std::abs(bm.get_summary(false).rolling_baseline_ms - 14.0) < 0.05);
+    }
+
+    // 3. expected_pid mismatch rejection
+    {
+        SessionBenchmark bm(qpc_freq);
+        bm.retarget(7002);
+        bm.set_target_foreground(true, true, 7002);
+        bm.set_target_foreground(false, true, 9999); // Mismatched -> ignored
+        for (uint64_t i = 0; i < 20; ++i) {
+            bm.ingest_frame(7002, 10.0, 10'000ULL + i * 100'000ULL);
+        }
+        STUTTO_ASSERT(bm.get_summary(false).total_frames == 20);
+        STUTTO_ASSERT(bm.get_summary(false).unfocused_frames_excluded == 0);
+
+        bm.set_target_foreground(false, true, 7002);
+        bm.set_target_foreground(true, true, 9999); // Mismatched -> ignored
+        for (uint64_t i = 0; i < 5; ++i) {
+            bm.ingest_frame(7002, 50.0, 3'000'000ULL + i * 500'000ULL);
+        }
+        STUTTO_ASSERT(bm.get_summary(false).total_frames == 20);
+        STUTTO_ASSERT(bm.get_summary(false).unfocused_frames_excluded == 5);
+
+        bm.set_target_foreground(true, true, 0); // Wildcard -> accepted
+        for (uint64_t i = 0; i < 5; ++i) {
+            bm.ingest_frame(7002, 10.0, 6'000'000ULL + i * 100'000ULL);
+        }
+        STUTTO_ASSERT(bm.get_summary(false).total_frames == 25);
+        STUTTO_ASSERT(bm.get_summary(false).unfocused_frames_excluded == 5);
+    }
+
+    std::cout << "  -> Focus->unfocus->refocus, latch & expected_pid guard PASSED.\n";
+}
+
+static void test_foreground_concurrency_stress() {
+    using namespace stuttometer;
+    std::cout << "[TEST 47] Multi-Threaded Foreground/Reset Concurrency Stress...\n";
+    const uint64_t qpc_freq = 10'000'000ULL;
+    SessionBenchmark bm(qpc_freq);
+    bm.retarget(8000);
+
+    std::atomic<bool> done{false};
+    std::atomic<bool> failed{false};
+
+    std::thread producer([&]() {
+        for (uint64_t i = 0; i < 20000; ++i) {
+            bm.ingest_frame(8000, (i & 1) ? 25.0 : 8.0, 10'000ULL + i * 80'000ULL);
+            if ((i % 64) == 0) {
+                bm.update_pacing_telemetry(8.0, 2.0, 4.0);
+            }
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    std::thread toggler([&]() {
+        uint64_t step = 0;
+        while (!done.load(std::memory_order_acquire)) {
+            switch (step++ % 3) {
+                case 0: bm.set_target_foreground(true, true, 8000); break;
+                case 1: bm.set_target_foreground(false, false, 8000); break;
+                case 2: bm.set_target_foreground(false, true, 9999); break;
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread reader([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+            auto s = bm.get_summary(false);
+            if (!std::isfinite(s.frametimes.avg_fps) ||
+                !std::isfinite(s.frametimes.low_1pct_fps) ||
+                !std::isfinite(s.frametimes.low_01pct_fps) ||
+                !std::isfinite(s.frametimes.max_frametime_ms) ||
+                !std::isfinite(s.rolling_baseline_ms) ||
+                s.frametimes.avg_fps < 0.0 ||
+                s.frametimes.max_frametime_ms < 0.0 ||
+                s.total_frames > 20000 ||
+                s.unfocused_frames_excluded > 20000) {
+                failed.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread resetter([&]() {
+        for (int i = 0; i < 15 && !done.load(std::memory_order_acquire); ++i) {
+            bm.reset();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    producer.join();
+    toggler.join();
+    reader.join();
+    resetter.join();
+    STUTTO_ASSERT(!failed.load());
+
+    bm.reset();
+    bm.set_target_foreground(true, true, 8000);
+    for (uint64_t i = 0; i < 10; ++i) {
+        bm.ingest_frame(8000, 10.0, 10'000ULL + i * 100'000ULL);
+    }
+    bm.set_target_foreground(false, false, 8000);
+    for (uint64_t i = 0; i < 5; ++i) {
+        bm.ingest_frame(8000, 50.0, 2'000'000ULL + i * 500'000ULL);
+    }
+    auto s_final = bm.get_summary(false);
+    STUTTO_ASSERT(s_final.total_frames == 10);
+    STUTTO_ASSERT(s_final.unfocused_frames_excluded == 5);
+    STUTTO_ASSERT(std::abs(s_final.frametimes.max_frametime_ms - 10.0) < 0.05);
+
+    std::cout << "  -> Multi-threaded foreground/reset stress PASSED.\n";
+}
+
 int main() {
     try {
         test_glass_smooth();
@@ -1874,8 +2217,12 @@ int main() {
         test_periodic_period_boundaries_and_extreme_qpc();
         test_periodic_cache_invalidation_and_concurrency();
         test_phase4_benchmark_epoch_and_mode_floors();
+        test_unfocused_frame_isolation_and_fallbacks();
+        test_unfocused_ring_wraparound_isolation();
+        test_foreground_refocus_latch_and_expected_pid();
+        test_foreground_concurrency_stress();
 
-        std::cout << "\nAll 43 Session Benchmark tests PASSED successfully!\n";
+        std::cout << "\nAll 47 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

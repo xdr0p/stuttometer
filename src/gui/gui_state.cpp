@@ -59,6 +59,8 @@ bool g_has_received_data = false;
 uint32_t g_session_stutter_count = 0;
 uint32_t g_session_audio_count = 0;
 std::wstring g_metrics_text = L"Time: 00:00  |  Stutters: 0  |  Audio: 0";
+bool g_degraded_banner_active = false;
+std::wstring g_degraded_banner_text;
 
 std::deque<std::wstring> g_engine_logs;
 std::mutex g_engine_logs_mutex;

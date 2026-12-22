@@ -247,6 +247,8 @@ static void test_schema_1_2_benchmark_summary_serialization() {
     STUTTO_ASSERT(root["target_process"] == "Cyberpunk2077.exe");
     STUTTO_ASSERT(root["target_pid"] == 4321);
     STUTTO_ASSERT(root["total_frames"] == 3600);
+    STUTTO_ASSERT(root.contains("unfocused_frames_excluded"));
+    STUTTO_ASSERT(root["unfocused_frames_excluded"] == 0);
     STUTTO_ASSERT(root.contains("audio_glitches_detected"));
     STUTTO_ASSERT(root["audio_glitches_detected"] == 0);
     STUTTO_ASSERT(root.contains("minor_stutters"));
@@ -280,8 +282,11 @@ static void test_schema_1_2_benchmark_summary_serialization() {
 
     // State 3 (Warmup / Empty Session / NONE) cadence validation
     summary.binding_floor_source = stuttometer::BindingFloorSource::NONE;
+    summary.unfocused_frames_excluded = 42;
     std::string s3_json_str = summary.to_json();
     auto s3_root = nlohmann::json::parse(s3_json_str);
+    STUTTO_ASSERT(s3_root.contains("unfocused_frames_excluded"));
+    STUTTO_ASSERT(s3_root["unfocused_frames_excluded"] == 42);
     const auto& s3_cad = s3_root["presentation_cadence"];
     STUTTO_ASSERT(s3_cad["pacing_profile"] == "high_refresh");
     STUTTO_ASSERT(s3_cad["binding_floor_source"] == "none");

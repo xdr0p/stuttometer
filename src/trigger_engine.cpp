@@ -46,6 +46,29 @@ TriggerEngine::TriggerEngine(const TriggerConfig& config, uint64_t qpc_freq)
     effective_post_window_qpc_.store(post_window_qpc_, std::memory_order_relaxed);
 }
 
+void TriggerEngine::set_target_foreground(
+    bool is_fg, bool latch_ever_focused, uint32_t expected_pid
+) noexcept {
+    const uint32_t cur_pid = active_target_pid();
+    if (expected_pid != 0 && cur_pid != expected_pid) {
+        return;
+    }
+    if (is_fg && latch_ever_focused) {
+        if (!target_ever_focused_.load(std::memory_order_relaxed)) {
+            target_ever_focused_.store(true, std::memory_order_release);
+        }
+    }
+    const bool prev_fg = target_is_foreground_.load(std::memory_order_relaxed);
+    if (prev_fg != is_fg) {
+        // On refocus (false -> true) for a targeted PID, bump refocus_epoch_ BEFORE
+        // publishing target_is_foreground_ = true so the first post-refocus frame sees it.
+        if (!prev_fg && is_fg && cur_pid != 0) {
+            refocus_epoch_.fetch_add(1, std::memory_order_release);
+        }
+        target_is_foreground_.store(is_fg, std::memory_order_release);
+    }
+}
+
 void TriggerEngine::on_target_changed(uint32_t new_pid) noexcept {
     // Skip redundant reset if target PID didn't change (Resolves M-10-1)
     if (last_target_pid_.exchange(new_pid, std::memory_order_acq_rel) == new_pid) {
@@ -54,6 +77,8 @@ void TriggerEngine::on_target_changed(uint32_t new_pid) noexcept {
     dxgi_observed_for_target_.store(false, std::memory_order_release);
     last_dxgi_timestamp_qpc_.store(0, std::memory_order_release);
     target_attach_qpc_.store(get_current_qpc(), std::memory_order_release);
+    target_is_foreground_.store(true, std::memory_order_release);
+    target_ever_focused_.store(false, std::memory_order_release);
 }
 
 void TriggerEngine::record_filtered_event(
@@ -268,10 +293,17 @@ bool TriggerEngine::evaluate_frame_pacing_common(
     const uint64_t key = (stream_key != 0) ? stream_key : (static_cast<uint64_t>(pid) << 32 | tid);
     out_pacing_res = FramePacingResult{};
 
+    const uint32_t cur_refocus_ep = refocus_epoch_.load(std::memory_order_acquire);
     RollingFrameStats default_stats{};
     reset_frame_stats(default_stats, timestamp_qpc);
+    default_stats.refocus_epoch = cur_refocus_ep;
 
     bool upsert_ok = pacing_table_.upsert(key, default_stats, [&](RollingFrameStats& stats) {
+        if (stats.refocus_epoch != cur_refocus_ep) {
+            reset_frame_stats(stats, timestamp_qpc);
+            stats.refocus_epoch = cur_refocus_ep;
+            return; // Discard post-refocus transition frame
+        }
         const auto params = resolve_pacing_params(
             config_.pacing_profile, calculate_mean_ms(stats), config_.spike_multiplier, config_.min_spike_delta_ms
         );
@@ -354,6 +386,10 @@ bool TriggerEngine::on_dxgi_present(uint32_t pid, uint32_t tid, double duration_
     SessionBenchmark* sink = benchmark_sink_.load(std::memory_order_acquire);
     if (sink) {
         sink->ingest_frame(pid, duration_ms, timestamp_qpc);
+    }
+
+    if (is_target_unfocused_suppressed(pid)) {
+        return false;
     }
 
     FramePacingResult pacing_res{};
@@ -504,6 +540,10 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
         }
     }
 
+    if (is_target_unfocused_suppressed(pid)) {
+        return false;
+    }
+
     FramePacingResult pacing_res{};
     if (!evaluate_frame_pacing_common(pid, tid, duration_ms, timestamp_qpc, stream_key, pacing_res)) {
         return false;
@@ -574,6 +614,9 @@ bool TriggerEngine::on_dwm_glitch(uint32_t /*pid*/, uint32_t /*tid*/, uint32_t m
     // suppresses both).
     uint32_t effective_pid = 0;
     if (!resolve_non_game_target_pid(effective_pid)) {
+        return false;
+    }
+    if (effective_pid != 0 && is_target_unfocused_suppressed(effective_pid)) {
         return false;
     }
     const uint32_t effective_tid = 0;

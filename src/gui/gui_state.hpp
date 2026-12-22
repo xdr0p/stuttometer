@@ -104,6 +104,8 @@ extern bool g_has_received_data;
 extern uint32_t g_session_stutter_count;
 extern uint32_t g_session_audio_count;
 extern std::wstring g_metrics_text;
+extern bool g_degraded_banner_active;
+extern std::wstring g_degraded_banner_text;
 
 extern std::deque<std::wstring> g_engine_logs;
 extern std::mutex g_engine_logs_mutex;

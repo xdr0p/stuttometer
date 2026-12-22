@@ -157,7 +157,8 @@ void for_each_theme_brush(GdiThemeCache& t, Fn&& fn) {
         &t.br_btn_slate, &t.br_btn_slate_hover, &t.br_btn_slate_pressed,
         &t.br_btn_quick, &t.br_btn_quick_hover, &t.br_btn_quick_pressed,
         &t.br_btn_disabled,
-        &t.br_sev_normal, &t.br_sev_warning, &t.br_sev_danger
+        &t.br_sev_normal, &t.br_sev_warning, &t.br_sev_danger,
+        &t.br_warn_banner, &t.br_warn_accent
     };
     for (auto* b : brushes) {
         fn(*b);
@@ -169,7 +170,7 @@ void for_each_theme_pen(GdiThemeCache& t, Fn&& fn) {
     HPEN* pens[] = {
         &t.pen_header_border, &t.pen_card_border,
         &t.pen_input_border, &t.pen_badge_border,
-        &t.pen_list_hdr_border,
+        &t.pen_list_hdr_border, &t.pen_warn_banner,
         &t.pen_btn_emerald, &t.pen_btn_emerald_hover, &t.pen_btn_emerald_pressed,
         &t.pen_btn_danger, &t.pen_btn_danger_hover, &t.pen_btn_danger_pressed,
         &t.pen_btn_slate, &t.pen_btn_slate_hover, &t.pen_btn_slate_pressed,
@@ -229,6 +230,11 @@ void GdiThemeCache::init() {
     br_sev_normal = CreateSolidBrush(COLOR_SEV_NORMAL);
     br_sev_warning = CreateSolidBrush(COLOR_SEV_WARNING);
     br_sev_danger = CreateSolidBrush(COLOR_SEV_DANGER);
+
+    // Cached Warning Banner Resources
+    br_warn_banner = CreateSolidBrush(RGB(45, 33, 14));
+    br_warn_accent = CreateSolidBrush(COLOR_ACCENT_AMB);
+    pen_warn_banner = CreatePen(PS_SOLID, 1, RGB(120, 82, 18));
 
     // Buttons: Disabled
     br_btn_disabled = CreateSolidBrush(RGB(20, 23, 31));

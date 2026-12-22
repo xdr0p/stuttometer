@@ -63,6 +63,40 @@ struct ProviderContext {
     uint32_t etw_buffers_lost_delta{0};
 };
 
+namespace tier_detail {
+[[nodiscard]] constexpr bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + ('a' - 'A')) : a[i];
+        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + ('a' - 'A')) : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+} // namespace tier_detail
+
+[[nodiscard]] constexpr bool is_minimal_provider_tier(std::string_view tier) noexcept {
+    return tier_detail::ascii_iequals(tier, "minimal");
+}
+
+[[nodiscard]] constexpr bool is_standard_provider_tier(std::string_view tier) noexcept {
+    return tier_detail::ascii_iequals(tier, "standard");
+}
+
+[[nodiscard]] constexpr bool is_full_provider_tier(std::string_view tier) noexcept {
+    return tier_detail::ascii_iequals(tier, "full") || tier_detail::ascii_iequals(tier, "extended");
+}
+
+[[nodiscard]] constexpr bool is_kernel_etw_degraded(
+    const ProviderContext& ctx, std::string_view tier
+) noexcept {
+    return !is_minimal_provider_tier(tier) &&
+           !ctx.kernel_dpc_active &&
+           !ctx.kernel_disk_active &&
+           !ctx.kernel_cswitch_active &&
+           !ctx.kernel_pagefault_active;
+}
+
 struct ConfidenceFactors {
     double duration_severity{0.0};
     double core_affinity_match{0.0};
@@ -263,6 +297,10 @@ struct DiagnosticReport {
 
     EventContextInfo event_context;
 };
+
+[[nodiscard]] inline bool is_kernel_etw_degraded(const DiagnosticReport& report) noexcept {
+    return is_kernel_etw_degraded(report.provider_context, report.provider_tier);
+}
 
 // Pure function for attribution calculation and deterministic testing
 AttributionResult compute_attribution(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <atomic>
 #include <memory>
@@ -58,15 +59,28 @@ inline std::string_view binding_floor_source_to_string(BindingFloorSource src) n
     }
 }
 
-// 64-byte cache-line aligned seqlock slot
+// FrameSlot::flags bits
+inline constexpr uint8_t FRAME_FLAG_UNFOCUSED = 0x01;
+
+// 64-byte cache-line aligned seqlock slot (C++20 data-race-free Boehm seqlock)
 struct alignas(64) FrameSlot {
-    std::atomic<uint64_t> sequence{0}; // 8 bytes (offset 0..7)  - seqlock (even = published, odd = writing)
-    double duration_ms{0.0};           // 8 bytes (offset 8..15) - naturally 8-byte aligned
-    uint64_t timestamp_qpc{0};         // 8 bytes (offset 16..23)
-    uint32_t epoch{0};                 // 4 bytes (offset 24..27) - plain uint32_t (guarded by seqlock)
-    uint8_t _pad[36]{0};               // 36 bytes (offset 28..63) - explicit padding to 64 bytes
+    std::atomic<uint64_t> sequence{0};      // 8 bytes (offset 0..7)  - even = published, odd = writing
+    std::atomic<uint64_t> duration_bits{0}; // 8 bytes (offset 8..15) - IEEE-754 double via std::bit_cast
+    std::atomic<uint64_t> timestamp_qpc{0}; // 8 bytes (offset 16..23)
+    std::atomic<uint32_t> epoch{0};         // 4 bytes (offset 24..27)
+    std::atomic<uint8_t>  flags{0};         // 1 byte  (offset 28)    - FRAME_FLAG_* bitmask
+    uint8_t _pad[35]{0};                    // 35 bytes (offset 29..63) - explicit padding to 64 bytes
 };
 static_assert(sizeof(FrameSlot) == 64, "FrameSlot must be strictly 64 bytes (1 cache line)");
+static_assert(alignof(FrameSlot) == 64, "FrameSlot must be 64-byte aligned");
+static_assert(offsetof(FrameSlot, duration_bits) == 8, "FrameSlot::duration_bits offset must be 8");
+static_assert(offsetof(FrameSlot, timestamp_qpc) == 16, "FrameSlot::timestamp_qpc offset must be 16");
+static_assert(offsetof(FrameSlot, epoch) == 24, "FrameSlot::epoch offset must be 24");
+static_assert(offsetof(FrameSlot, flags) == 28, "FrameSlot::flags offset must remain 28");
+static_assert(sizeof(double) == sizeof(uint64_t), "double must be 64-bit IEEE-754 for std::bit_cast");
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "64-bit atomics must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "32-bit atomics must be lock-free");
+static_assert(std::atomic<uint8_t>::is_always_lock_free, "8-bit atomics must be lock-free");
 
 struct FrametimePercentiles {
     double avg_fps{0.0};
@@ -115,6 +129,7 @@ struct BenchmarkSummary {
     uint64_t suppressed_transitions{0};
     uint64_t total_triggers{0};
     uint64_t dropped_pause_frames{0};
+    uint64_t unfocused_frames_excluded{0};
     FrametimePercentiles frametimes;
     std::vector<HypothesisAttributionStat> culprits; // Top 5 + "Other"
     std::vector<TagAttributionStat> tag_stats;
@@ -168,6 +183,7 @@ public:
     SessionBenchmark& operator=(SessionBenchmark&&) = delete;
 
     void ingest_frame(uint32_t pid, double duration_ms, uint64_t timestamp_qpc) noexcept;
+    void set_target_foreground(bool is_fg, bool latch_ever_focused = true, uint32_t expected_pid = 0) noexcept;
     void ingest_report(const DiagnosticReport& report);
     void ingest_filtered_event(double duration_ms) noexcept;
     void ingest_filtered_event(uint32_t pid, double duration_ms, TriggerReason reason = TriggerReason::NONE) noexcept;
@@ -219,10 +235,20 @@ private:
     std::atomic<uint64_t> total_frames_state_{0};
     // Packed max frametime state: [epoch (32 bits)][dur_us (32 bits)]
     std::atomic<uint64_t> max_frametime_state_{0};
+    // Packed focused-only frames state: [epoch (24 bits)][count (40 bits)]
+    alignas(64) std::atomic<uint64_t> focused_frames_state_{0};
+    // Packed unfocused-only frames state: [epoch (24 bits)][count (40 bits)] (eliminates cross-counter subtraction race)
+    std::atomic<uint64_t> unfocused_frames_state_{0};
+    // Packed focused-only max frametime state: [epoch (32 bits)][dur_us (32 bits)]
+    std::atomic<uint64_t> focused_max_frametime_state_{0};
     std::atomic<uint64_t> dropped_pause_frames_{0};
 
-    // Pacing context & live telemetry
-    std::atomic<PacingProfile> pacing_profile_{PacingProfile::AUTO_ADAPTIVE};
+    // Read-mostly foreground state (isolated from both hot counters and live telemetry)
+    alignas(64) std::atomic<bool> target_is_foreground_{true};
+    alignas(64) std::atomic<bool> target_ever_focused_{false};
+
+    // Pacing context & live telemetry (isolated onto its own cache line)
+    alignas(64) std::atomic<PacingProfile> pacing_profile_{PacingProfile::AUTO_ADAPTIVE};
     std::atomic<FrameTriggerMode> trigger_mode_{FrameTriggerMode::HYBRID};
     std::atomic<double> present_threshold_ms_{DEFAULT_60HZ_VBLANK_MS};
     std::atomic<double> spike_multiplier_{2.0};

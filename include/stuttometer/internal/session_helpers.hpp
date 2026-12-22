@@ -22,19 +22,20 @@
 namespace stuttometer::session_helpers {
 
 [[nodiscard]] inline EtwSessionConfig make_etw_config(std::string_view tier, bool enable_audio) noexcept {
+    const bool minimal = is_minimal_provider_tier(tier);
     EtwSessionConfig etw_config;
     etw_config.enable_dxgi = true;
-    etw_config.enable_audio = enable_audio && (tier != "minimal");
-    etw_config.enable_kernel_dpc = (tier != "minimal");
-    etw_config.enable_kernel_disk = (tier != "minimal");
-    etw_config.enable_kernel_cswitch = (tier == "full");
-    etw_config.enable_dxgkrnl = (tier != "minimal");
-    etw_config.enable_dwm_core = (tier != "minimal");
-    etw_config.enable_kernel_pagefault = (tier != "minimal");
-    etw_config.enable_processor_power = (tier != "minimal");
-    etw_config.enable_antimalware = (tier != "minimal");
-    etw_config.enable_d3d12 = (tier != "minimal");
-    etw_config.enable_kernel_memory = (tier != "minimal");
+    etw_config.enable_audio = enable_audio && !minimal;
+    etw_config.enable_kernel_dpc = !minimal;
+    etw_config.enable_kernel_disk = !minimal;
+    etw_config.enable_kernel_cswitch = is_full_provider_tier(tier);
+    etw_config.enable_dxgkrnl = !minimal;
+    etw_config.enable_dwm_core = !minimal;
+    etw_config.enable_kernel_pagefault = !minimal;
+    etw_config.enable_processor_power = !minimal;
+    etw_config.enable_antimalware = !minimal;
+    etw_config.enable_d3d12 = !minimal;
+    etw_config.enable_kernel_memory = !minimal;
     return etw_config;
 }
 

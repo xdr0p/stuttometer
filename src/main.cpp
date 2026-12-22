@@ -376,18 +376,45 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
 
     const auto start_result = session_mgr.start();
     if (start_result == stuttometer::SessionStartResult::FAILED) {
-        std::cerr << "error: [STUTTOMETER] Failed to start ETW sessions.\n";
+        const uint32_t uerr = session_mgr.user_start_error();
+        const uint32_t kerr = session_mgr.kernel_start_error();
+        std::cerr << "error: [STUTTOMETER] Failed to start ETW sessions.";
+        if (uerr != 0 || kerr != 0) {
+            std::cerr << " (";
+            if (uerr != 0) {
+                std::cerr << "User: " << stuttometer::format_etw_start_error(uerr);
+            }
+            if (uerr != 0 && kerr != 0) {
+                std::cerr << "; ";
+            }
+            if (kerr != 0) {
+                std::cerr << "Kernel: " << stuttometer::format_etw_start_error(kerr);
+            }
+            std::cerr << ")";
+        }
+        std::cerr << " Run --self-check for diagnostics.\n";
         session_mgr.set_ndjson_writer(nullptr);
         if (ndjson_writer) {
             ndjson_writer->stop();
         }
         return 1;
     } else if (start_result == stuttometer::SessionStartResult::DEGRADED_USER_ONLY) {
-        info << "info: [STUTTOMETER] Notice: Running in DEGRADED USER-ONLY mode (Kernel trace session unavailable).\n";
+        std::cerr << "warn: [STUTTOMETER] Running in DEGRADED USER-ONLY mode (Kernel ETW session unavailable";
+        const uint32_t kerr = session_mgr.kernel_start_error();
+        if (kerr != 0) {
+            std::cerr << ": " << stuttometer::format_etw_start_error(kerr);
+        }
+        std::cerr << "). DPC/ISR, Disk I/O, Context Switch, and Page Fault tracking disabled. Run --self-check for diagnostics.\n";
     } else if (start_result == stuttometer::SessionStartResult::DEGRADED_KERNEL_ONLY) {
-        info << "info: [STUTTOMETER] Notice: Running in DEGRADED KERNEL-ONLY mode (User DXGI/Audio session unavailable).\n";
+        std::cerr << "warn: [STUTTOMETER] Running in DEGRADED KERNEL-ONLY mode (User DXGI/Audio session unavailable";
+        const uint32_t uerr = session_mgr.user_start_error();
+        if (uerr != 0) {
+            std::cerr << ": " << stuttometer::format_etw_start_error(uerr);
+        }
+        std::cerr << "). Run --self-check for diagnostics.\n";
     }
 
+    int exit_code = 0;
     try {
         const auto ps = session_mgr.provider_status();
         auto warn_provider = [&info](bool active, bool requested, const char* name) {
@@ -483,6 +510,8 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
         uint32_t last_report_events_lost = 0;
         uint32_t last_report_buffers_lost = 0;
         bool short_dpc_warned = false;
+        bool user_failure_handled = false;
+        bool kernel_failure_handled = false;
         auto last_refresh_query_tp = std::chrono::steady_clock::now();
 
         while (!g_stop_requested.load(std::memory_order_relaxed)) {
@@ -502,6 +531,30 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                 std::cerr << "[ETW] Warning: DPC/ISR event opcode=" << opcode
                           << " UserDataLength=" << len
                           << " (< 16 bytes; 32-bit InitialTime schema unsupported, dropping).\n";
+            }
+
+            if (session_mgr.consumer_failed()) {
+                if (session_mgr.kernel_consumer_failed() && !kernel_failure_handled) {
+                    kernel_failure_handled = true;
+                    session_mgr.stop_kernel_session();
+                    if (session_mgr.is_user_session_active()) {
+                        std::cerr << "warn: [STUTTOMETER] Kernel ETW consumer stopped unexpectedly; "
+                                  << "continuing in DEGRADED USER-ONLY mode (DPC/ISR, Disk I/O, Context Switch, and Page Fault disabled).\n";
+                    }
+                }
+                if (session_mgr.user_consumer_failed() && !user_failure_handled) {
+                    user_failure_handled = true;
+                    session_mgr.stop_user_session();
+                    if (session_mgr.is_kernel_session_active()) {
+                        std::cerr << "warn: [STUTTOMETER] User ETW consumer stopped unexpectedly; "
+                                  << "continuing in DEGRADED KERNEL-ONLY mode (DXGI Present, Audio, DxgKrnl, and DWM disabled).\n";
+                    }
+                }
+                if (!session_mgr.is_user_session_active() && !session_mgr.is_kernel_session_active()) {
+                    std::cerr << "error: [STUTTOMETER] All active ETW trace consumers terminated unexpectedly. Stopping monitoring.\n";
+                    exit_code = 1;
+                    break;
+                }
             }
 
             // Periodic ~10s display refresh & DWM PID re-query (catches monitor drags & dwm.exe restarts)
@@ -721,7 +774,7 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
         return 1;
     }
 
-    return 0;
+    return exit_code;
 }
 
 #if defined(_WIN32)

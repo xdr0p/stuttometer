@@ -16,10 +16,217 @@
 
 namespace stuttometer {
 
+static constexpr const wchar_t* USER_SESSION_PREFIX = L"StuttometerUserSession_";
+static constexpr const wchar_t* KERNEL_SYSTEM_SESSION_PREFIX = L"StuttometerKernelSession_";
+static constexpr const wchar_t* CKCL_SESSION_NAME = L"Circular Kernel Context Logger";
+
 static std::wstring get_user_session_name() {
-    return L"StuttometerUserSession_" + std::to_wstring(GetCurrentProcessId());
+    return std::wstring(USER_SESSION_PREFIX) + std::to_wstring(GetCurrentProcessId());
+}
+static std::wstring get_kernel_session_name() {
+    return std::wstring(KERNEL_SYSTEM_SESSION_PREFIX) + std::to_wstring(GetCurrentProcessId());
 }
 static constexpr const wchar_t* KERNEL_SESSION_NAME = KERNEL_LOGGER_NAMEW;
+
+std::string format_etw_start_error(uint32_t win32_err) {
+    switch (win32_err) {
+        case ERROR_SUCCESS:
+            return "Success";
+        case ERROR_ACCESS_DENIED:
+            return "Error 5: Access denied (run as Administrator with SeSystemProfilePrivilege)";
+        case ERROR_INVALID_PARAMETER:
+            return "Error 87: Invalid ETW session parameter";
+        case ERROR_ALREADY_EXISTS:
+            return "Error 183: Trace session already owned by another tool (e.g. WPA, xperf, PresentMon, or Antivirus)";
+        case ERROR_NO_SYSTEM_RESOURCES:
+            return "Error 1450: Insufficient system resources for ETW session (active ETW session or system logger slot limit reached)";
+        case ERROR_NOT_FOUND:
+            return "Error 1168: Required ETW provider or schema not found";
+        default:
+            return "Error " + std::to_string(win32_err);
+    }
+}
+
+namespace {
+
+struct ActiveEtwSessionInfo {
+    std::wstring name;
+    GUID guid{};
+    ULONG log_file_mode{0};
+};
+
+std::string wide_to_ascii_lossy(const std::wstring& w) {
+    std::string out;
+    out.reserve(w.size());
+    for (wchar_t ch : w) {
+        out.push_back((ch >= 0x20 && ch <= 0x7E) ? static_cast<char>(ch) : '?');
+    }
+    return out;
+}
+
+bool query_active_etw_sessions(std::vector<ActiveEtwSessionInfo>& out_sessions, ULONG& out_status) {
+    out_sessions.clear();
+    out_status = ERROR_SUCCESS;
+
+    constexpr size_t MAX_NAME_CHARS = 1024;
+    constexpr size_t EXTRA_BYTES = 2 * MAX_NAME_CHARS * sizeof(wchar_t); // 4096 bytes
+    constexpr size_t ENTRY_SIZE = sizeof(EVENT_TRACE_PROPERTIES) + EXTRA_BYTES;
+    struct alignas(EVENT_TRACE_PROPERTIES) QueryEntry {
+        uint8_t bytes[ENTRY_SIZE]{};
+    };
+    static_assert(sizeof(QueryEntry) >= ENTRY_SIZE &&
+                  (sizeof(QueryEntry) % alignof(EVENT_TRACE_PROPERTIES)) == 0,
+                  "QueryEntry must preserve EVENT_TRACE_PROPERTIES alignment");
+
+    constexpr size_t CAPACITIES[] = { 64, 128, 256 };
+    constexpr size_t NUM_CAPACITIES = sizeof(CAPACITIES) / sizeof(CAPACITIES[0]);
+
+    for (size_t attempt = 0; attempt < NUM_CAPACITIES; ++attempt) {
+        const size_t cap = CAPACITIES[attempt];
+        const bool is_last = (attempt + 1 == NUM_CAPACITIES);
+
+        std::vector<QueryEntry> storage(cap);
+        std::vector<PEVENT_TRACE_PROPERTIES> ptrs(cap, nullptr);
+        for (size_t i = 0; i < cap; ++i) {
+            auto* p = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(storage[i].bytes);
+            p->Wnode.BufferSize = static_cast<ULONG>(ENTRY_SIZE);
+            p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+            p->LogFileNameOffset = static_cast<ULONG>(sizeof(EVENT_TRACE_PROPERTIES) + MAX_NAME_CHARS * sizeof(wchar_t));
+            ptrs[i] = p;
+        }
+
+        ULONG session_count = 0;
+        ULONG status = QueryAllTracesW(ptrs.data(), static_cast<ULONG>(cap), &session_count);
+        out_status = status;
+        if (status == ERROR_MORE_DATA && !is_last) {
+            continue;
+        }
+        if (status != ERROR_SUCCESS && !(status == ERROR_MORE_DATA && is_last)) {
+            return false;
+        }
+
+        const size_t safe_count = std::min<size_t>(session_count, cap);
+        out_sessions.reserve(safe_count);
+        for (size_t i = 0; i < safe_count; ++i) {
+            const auto* p = ptrs[i];
+            if (!p) continue;
+            ActiveEtwSessionInfo info{};
+            info.guid = p->Wnode.Guid;
+            info.log_file_mode = p->LogFileMode;
+            const size_t valid_bytes = std::min<size_t>(p->Wnode.BufferSize, ENTRY_SIZE);
+            if (p->LoggerNameOffset >= sizeof(EVENT_TRACE_PROPERTIES) &&
+                p->LoggerNameOffset < valid_bytes &&
+                (p->LoggerNameOffset % alignof(wchar_t)) == 0) {
+                const auto* raw = reinterpret_cast<const uint8_t*>(p);
+                const auto* name_ptr = reinterpret_cast<const wchar_t*>(raw + p->LoggerNameOffset);
+                const size_t max_chars = (valid_bytes - p->LoggerNameOffset) / sizeof(wchar_t);
+                const size_t len = wcsnlen(name_ptr, max_chars);
+                info.name.assign(name_ptr, len);
+            }
+            out_sessions.push_back(std::move(info));
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool is_pid_confirmed_dead(uint32_t pid) noexcept {
+    HANDLE h_proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!h_proc) {
+        return GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    const DWORD wait_res = WaitForSingleObject(h_proc, 0);
+    CloseHandle(h_proc);
+    return wait_res == WAIT_OBJECT_0;
+}
+
+void sweep_orphaned_stuttometer_sessions() {
+    std::vector<ActiveEtwSessionInfo> sessions;
+    ULONG query_status = ERROR_SUCCESS;
+    if (!query_active_etw_sessions(sessions, query_status)) {
+        return;
+    }
+
+    const uint32_t self_pid = GetCurrentProcessId();
+    constexpr size_t EXTRA_BYTES = 2 * 1024 * sizeof(wchar_t); // 4096 bytes
+    constexpr size_t PROP_SIZE = sizeof(EVENT_TRACE_PROPERTIES) + EXTRA_BYTES;
+    alignas(EVENT_TRACE_PROPERTIES) uint8_t stop_buf[PROP_SIZE]{};
+
+    for (const auto& s : sessions) {
+        uint32_t pid = 0;
+        if (!detail::parse_stuttometer_session_pid(s.name, pid) || pid == self_pid) {
+            continue;
+        }
+        if (!is_pid_confirmed_dead(pid)) {
+            continue;
+        }
+        std::memset(stop_buf, 0, sizeof(stop_buf));
+        auto* p_stop = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(stop_buf);
+        p_stop->Wnode.BufferSize = static_cast<ULONG>(PROP_SIZE);
+        p_stop->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        ULONG stop_status = ControlTraceW(0, s.name.c_str(), p_stop, EVENT_TRACE_CONTROL_STOP);
+        if (stop_status == ERROR_SUCCESS) {
+            std::cerr << "[ETW] Notice: Cleaned up orphaned session '"
+                      << wide_to_ascii_lossy(s.name) << "' from dead PID " << pid << ".\n";
+        }
+    }
+}
+
+bool is_system_logger_session(const ActiveEtwSessionInfo& s) noexcept {
+    if ((s.log_file_mode & EVENT_TRACE_SYSTEM_LOGGER_MODE) != 0) {
+        return true;
+    }
+    if (IsEqualGUID(s.guid, SYSTEM_TRACE_CONTROL_GUID) || IsEqualGUID(s.guid, CKCL_GUID)) {
+        return true;
+    }
+    if (_wcsicmp(s.name.c_str(), KERNEL_LOGGER_NAMEW) == 0) {
+        return true;
+    }
+    if (_wcsicmp(s.name.c_str(), CKCL_SESSION_NAME) == 0) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+namespace detail {
+
+bool parse_stuttometer_session_pid(std::wstring_view session_name, uint32_t& out_pid) noexcept {
+    out_pid = 0;
+    std::wstring_view suffix;
+    if (session_name.rfind(KERNEL_SYSTEM_SESSION_PREFIX, 0) == 0) {
+        suffix = session_name.substr(std::wcslen(KERNEL_SYSTEM_SESSION_PREFIX));
+    } else if (session_name.rfind(USER_SESSION_PREFIX, 0) == 0) {
+        suffix = session_name.substr(std::wcslen(USER_SESSION_PREFIX));
+    } else {
+        return false;
+    }
+
+    if (suffix.empty() || suffix.size() > 10 || suffix[0] == L'0') {
+        return false;
+    }
+
+    uint64_t val = 0;
+    for (wchar_t ch : suffix) {
+        if (ch < L'0' || ch > L'9') {
+            return false;
+        }
+        val = val * 10 + static_cast<uint64_t>(ch - L'0');
+        if (val > UINT32_MAX) {
+            return false;
+        }
+    }
+    if (val == 0) {
+        return false;
+    }
+
+    out_pid = static_cast<uint32_t>(val);
+    return true;
+}
+
+} // namespace detail
 
 // Named ETW Provider Keywords
 constexpr uint64_t ETW_KEYWORD_DXGI_DEFAULT             = 0x0000000000000003ULL;
@@ -136,10 +343,15 @@ SessionStartResult EtwSessionManager::start() {
 
     user_consumer_failed_.store(false, std::memory_order_release);
     kernel_consumer_failed_.store(false, std::memory_order_release);
+    user_start_error_.store(0, std::memory_order_release);
+    kernel_start_error_.store(0, std::memory_order_release);
+    kernel_session_name_.clear();
 
     if (!is_supported_windows_build()) {
         std::cerr << "[ETW] Warning: Windows build is older than 19041 or unrecognized. Kernel MOF parsing may be degraded.\n";
     }
+
+    sweep_orphaned_stuttometer_sessions();
 
     user_last_processed_qpc_.store(0, std::memory_order_release);
     kernel_last_processed_qpc_.store(0, std::memory_order_release);
@@ -189,6 +401,7 @@ SessionStartResult EtwSessionManager::start() {
             } catch (...) {}
             self->close_trace_consumer_handle(self->user_trace_handle_);
             self->close_trace_consumer_handle(self->kernel_trace_handle_);
+            self->kernel_session_name_.clear();
             self->provider_status_mask_.store(0, std::memory_order_release);
         }
     } rollback(this);
@@ -229,15 +442,23 @@ SessionStartResult EtwSessionManager::start() {
         TRACEHANDLE local_user_handle = 0;
         ULONG status = StartTraceW(&local_user_handle, user_session_name.data(), p_user_props);
         if (status != ERROR_SUCCESS) {
-            std::cerr << "[ETW] Warning: Failed to start User Trace Session (Error " << status << ")\n";
+            user_start_error_.store(status, std::memory_order_release);
+            std::cerr << "[ETW] Warning: Failed to start User Trace Session (" << format_etw_start_error(status) << ").\n";
             user_session_handle_.store(0, std::memory_order_release);
         } else {
             user_session_handle_.store(local_user_handle, std::memory_order_release);
             bool any_user_provider_enabled = false;
+            ULONG first_enable_err = ERROR_SUCCESS;
+            auto record_enable_err = [&first_enable_err](ULONG err) noexcept {
+                if (first_enable_err == ERROR_SUCCESS && err != ERROR_SUCCESS) {
+                    first_enable_err = err;
+                }
+            };
             if (config_.enable_dxgi) {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &DXGI_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_VERBOSE, ETW_KEYWORD_DXGI_DEFAULT, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable DXGI provider (Error " << en_status << ")\n";
                 } else {
                     local_status.dxgi_enabled = true;
@@ -280,6 +501,7 @@ SessionStartResult EtwSessionManager::start() {
                                                    TRACE_LEVEL_VERBOSE, audio_glitch_schema_.keyword, 0, 0, nullptr);
                     }
                     if (en_status != ERROR_SUCCESS) {
+                        record_enable_err(en_status);
                         std::cerr << "[ETW] Warning: Failed to enable Audio provider (Error " << en_status << ")\n";
                     } else {
                         local_status.audio_enabled = true;
@@ -291,6 +513,7 @@ SessionStartResult EtwSessionManager::start() {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &DXGKRNL_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DXGKRNL_DEFAULT, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable DxgKrnl provider (Error " << en_status << ")\n";
                 } else {
                     local_status.dxgkrnl_enabled = true;
@@ -331,6 +554,7 @@ SessionStartResult EtwSessionManager::start() {
                                                    TRACE_LEVEL_INFORMATION, ETW_KEYWORD_DWM_CORE_GLITCH, 0, 0, nullptr);
                     }
                     if (en_status != ERROR_SUCCESS) {
+                        record_enable_err(en_status);
                         std::cerr << "[ETW] Warning: Failed to enable DWM-Core provider (Error " << en_status << ")\n";
                     } else {
                         local_status.dwm_core_enabled = true;
@@ -342,6 +566,7 @@ SessionStartResult EtwSessionManager::start() {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &KERNEL_PROCESSOR_POWER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_KERNEL_PROCESSOR_POWER, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable Kernel-Processor-Power provider (Error " << en_status << ")\n";
                 } else {
                     local_status.processor_power_enabled = true;
@@ -352,6 +577,7 @@ SessionStartResult EtwSessionManager::start() {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &ANTIMALWARE_ENGINE_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_ANTIMALWARE_ALL, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable Antimalware-Engine provider (Error " << en_status << ")\n";
                 } else {
                     local_status.antimalware_enabled = true;
@@ -362,6 +588,7 @@ SessionStartResult EtwSessionManager::start() {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &DIRECT3D12_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_D3D12_DEFAULT, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable Direct3D12 provider (Error " << en_status << ")\n";
                 } else {
                     local_status.d3d12_enabled = true;
@@ -372,6 +599,7 @@ SessionStartResult EtwSessionManager::start() {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &KERNEL_MEMORY_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_KERNEL_MEMORY_DEFAULT, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable Microsoft-Windows-Kernel-Memory provider (Error " << en_status << ")\n";
                 } else {
                     local_status.kernel_memory_enabled = true;
@@ -382,6 +610,7 @@ SessionStartResult EtwSessionManager::start() {
                 ULONG en_status = EnableTraceEx2(local_user_handle, &KERNEL_PROCESS_PROVIDER_GUID, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                                                  TRACE_LEVEL_INFORMATION, ETW_KEYWORD_KERNEL_PROCESS_DEFAULT, 0, 0, nullptr);
                 if (en_status != ERROR_SUCCESS) {
+                    record_enable_err(en_status);
                     std::cerr << "[ETW] Warning: Failed to enable Microsoft-Windows-Kernel-Process provider (Error " << en_status << ")\n";
                 } else {
                     local_status.kernel_process_enabled = true;
@@ -392,7 +621,12 @@ SessionStartResult EtwSessionManager::start() {
             if (any_user_provider_enabled) {
                 user_started = true;
             } else {
-                std::cerr << "[ETW] Warning: User session started but no requested providers could be enabled.\n";
+                const uint32_t err_to_store = (first_enable_err != ERROR_SUCCESS)
+                    ? static_cast<uint32_t>(first_enable_err)
+                    : static_cast<uint32_t>(ERROR_NOT_FOUND);
+                user_start_error_.store(err_to_store, std::memory_order_release);
+                std::cerr << "[ETW] Warning: User session started but no requested providers could be enabled ("
+                          << format_etw_start_error(err_to_store) << ").\n";
                 stop_trace_session_handle(user_session_handle_);
                 user_started = false;
             }
@@ -406,16 +640,6 @@ SessionStartResult EtwSessionManager::start() {
     if (kernel_requested) {
         std::vector<uint8_t> kernel_props_buf(prop_size, 0);
         auto p_kernel_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(kernel_props_buf.data());
-        p_kernel_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
-        p_kernel_props->Wnode.Guid = SYSTEM_TRACE_CONTROL_GUID;
-        p_kernel_props->Wnode.ClientContext = 1; // QPC Clock
-        p_kernel_props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        p_kernel_props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        p_kernel_props->FlushTimer = ETW_FLUSH_TIMER_SEC;
-        p_kernel_props->BufferSize = ETW_BUFFER_SIZE_KB;
-        p_kernel_props->MinimumBuffers = ETW_MIN_BUFFERS;
-        p_kernel_props->MaximumBuffers = ETW_MAX_BUFFERS;
-        p_kernel_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
 
         ULONG flags = 0;
         if (config_.enable_kernel_dpc) {
@@ -436,34 +660,78 @@ SessionStartResult EtwSessionManager::start() {
         if (config_.enable_kernel_pagefault) {
             flags |= (EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS | EVENT_TRACE_FLAG_VIRTUAL_ALLOC);
         }
+
+        // Preferred path: dedicated named System Logger session (Windows 8+/10/11).
+        // Avoids colliding with another tool holding the legacy singleton NT Kernel Logger.
+        std::wstring target_kernel_name = get_kernel_session_name();
+
+        // Clear any leftover session with our exact PID name before StartTraceW.
+        p_kernel_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
+        p_kernel_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        ControlTraceW(0, target_kernel_name.c_str(), p_kernel_props, EVENT_TRACE_CONTROL_STOP);
+
+        std::fill(kernel_props_buf.begin(), kernel_props_buf.end(), uint8_t{0});
+        p_kernel_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
+        p_kernel_props->Wnode.Guid = GUID{}; // Auto-generated GUID; never SYSTEM_TRACE_CONTROL_GUID for named loggers
+        p_kernel_props->Wnode.ClientContext = 1; // QPC Clock
+        p_kernel_props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        p_kernel_props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+        p_kernel_props->FlushTimer = ETW_FLUSH_TIMER_SEC;
+        p_kernel_props->BufferSize = ETW_BUFFER_SIZE_KB;
+        p_kernel_props->MinimumBuffers = ETW_MIN_BUFFERS;
+        p_kernel_props->MaximumBuffers = ETW_MAX_BUFFERS;
+        p_kernel_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
         p_kernel_props->EnableFlags = flags;
 
-        // Query existing NT Kernel Logger status using an isolated buffer so p_kernel_props is preserved
-        std::vector<uint8_t> query_buf(prop_size, 0);
-        auto p_query_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(query_buf.data());
-        p_query_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
-        p_query_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-
-        ULONG query_status = ControlTraceW(0, KERNEL_SESSION_NAME, p_query_props, EVENT_TRACE_CONTROL_QUERY);
-        if (query_status == ERROR_SUCCESS) {
-            std::cerr << "[ETW] Notice: NT Kernel Logger is currently active on the system.\n";
-        }
-
         TRACEHANDLE local_kernel_handle = 0;
-        ULONG status = StartTraceW(&local_kernel_handle, KERNEL_SESSION_NAME, p_kernel_props);
-        if (status == ERROR_ALREADY_EXISTS) {
-            std::cerr << "[ETW] Warning: NT Kernel Logger session already owned by another tool (e.g. WPA, xperf, or Antivirus). Please close active performance recorders to enable kernel-level DPC/ISR/CSwitch tracking.\n";
-            kernel_session_handle_.store(0, std::memory_order_release);
-        } else if (status != ERROR_SUCCESS) {
-            std::cerr << "[ETW] Warning: Failed to start Kernel Trace Session (Error " << status << ").\n";
-            kernel_session_handle_.store(0, std::memory_order_release);
-        } else {
+        ULONG status = StartTraceW(&local_kernel_handle, target_kernel_name.data(), p_kernel_props);
+        if (status == ERROR_SUCCESS) {
+            kernel_session_name_ = target_kernel_name;
             kernel_session_handle_.store(local_kernel_handle, std::memory_order_release);
             kernel_started = true;
             local_status.kernel_dpc_enabled = config_.enable_kernel_dpc;
             local_status.kernel_disk_enabled = config_.enable_kernel_disk;
             local_status.kernel_cswitch_enabled = config_.enable_kernel_cswitch;
             local_status.kernel_pagefault_enabled = config_.enable_kernel_pagefault;
+        } else if (status == ERROR_NO_SYSTEM_RESOURCES) {
+            // Dynamic system logger slots are full; try legacy singleton slot 0 once.
+            std::fill(kernel_props_buf.begin(), kernel_props_buf.end(), uint8_t{0});
+            p_kernel_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
+            p_kernel_props->Wnode.Guid = SYSTEM_TRACE_CONTROL_GUID;
+            p_kernel_props->Wnode.ClientContext = 1;
+            p_kernel_props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            p_kernel_props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            p_kernel_props->FlushTimer = ETW_FLUSH_TIMER_SEC;
+            p_kernel_props->BufferSize = ETW_BUFFER_SIZE_KB;
+            p_kernel_props->MinimumBuffers = ETW_MIN_BUFFERS;
+            p_kernel_props->MaximumBuffers = ETW_MAX_BUFFERS;
+            p_kernel_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+            p_kernel_props->EnableFlags = flags;
+
+            local_kernel_handle = 0;
+            ULONG fb_status = StartTraceW(&local_kernel_handle, KERNEL_SESSION_NAME, p_kernel_props);
+            if (fb_status == ERROR_SUCCESS) {
+                std::cerr << "[ETW] Notice: Dynamic system logger slots full; fell back to legacy NT Kernel Logger.\n";
+                kernel_session_name_ = KERNEL_SESSION_NAME;
+                kernel_session_handle_.store(local_kernel_handle, std::memory_order_release);
+                kernel_started = true;
+                local_status.kernel_dpc_enabled = config_.enable_kernel_dpc;
+                local_status.kernel_disk_enabled = config_.enable_kernel_disk;
+                local_status.kernel_cswitch_enabled = config_.enable_kernel_cswitch;
+                local_status.kernel_pagefault_enabled = config_.enable_kernel_pagefault;
+            } else {
+                kernel_start_error_.store(ERROR_NO_SYSTEM_RESOURCES, std::memory_order_release);
+                std::cerr << "[ETW] Warning: Failed to start Kernel System Logger ("
+                          << format_etw_start_error(status)
+                          << ") and fallback NT Kernel Logger ("
+                          << format_etw_start_error(fb_status) << ").\n";
+                kernel_session_handle_.store(0, std::memory_order_release);
+            }
+        } else {
+            kernel_start_error_.store(status, std::memory_order_release);
+            std::cerr << "[ETW] Warning: Failed to start Kernel System Logger ("
+                      << format_etw_start_error(status) << ").\n";
+            kernel_session_handle_.store(0, std::memory_order_release);
         }
     }
 
@@ -563,6 +831,7 @@ void EtwSessionManager::stop() {
     // 4. Close trace consumer handles strictly after ProcessTrace has returned
     close_trace_consumer_handle(user_trace_handle_);
     close_trace_consumer_handle(kernel_trace_handle_);
+    kernel_session_name_.clear();
 
     // 5. Final drain of hot-path warning latches after both consumer threads have joined
     drain_hotpath_warnings();
@@ -913,8 +1182,11 @@ void EtwSessionManager::kernel_trace_consumer_loop() {
         return;
     }
 
+    std::wstring session_name = kernel_session_name_.empty()
+        ? std::wstring(KERNEL_SESSION_NAME)
+        : kernel_session_name_;
     EVENT_TRACE_LOGFILEW log_file{};
-    log_file.LoggerName = const_cast<LPWSTR>(KERNEL_SESSION_NAME);
+    log_file.LoggerName = session_name.data();
     log_file.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     log_file.EventRecordCallback = &EtwSessionManager::on_event_record;
     log_file.Context = this;
@@ -1105,24 +1377,77 @@ bool run_environment_self_check(std::ostream& out) {
         has_critical_failure = true;
     }
 
-    // 3. NT Kernel Logger Status
+    // 3. Kernel System Logger Status (read-only)
     if (is_admin) {
-        const size_t prop_size = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
-        std::vector<uint8_t> query_buf(prop_size, 0);
-        auto p_query_props = reinterpret_cast<PEVENT_TRACE_PROPERTIES>(query_buf.data());
-        p_query_props->Wnode.BufferSize = static_cast<ULONG>(prop_size);
-        p_query_props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
-
-        ULONG query_status = ControlTraceW(0, KERNEL_LOGGER_NAMEW, p_query_props, EVENT_TRACE_CONTROL_QUERY);
-        if (query_status == ERROR_WMI_INSTANCE_NOT_FOUND) {
-            out << "[PASS] NT Kernel Logger: Available\n";
-        } else if (query_status == ERROR_SUCCESS) {
-            out << "[WARN] NT Kernel Logger: Currently in use by another session (WPA/xperf/PresentMon)\n";
+        std::vector<ActiveEtwSessionInfo> sessions;
+        ULONG query_status = ERROR_SUCCESS;
+        if (!query_active_etw_sessions(sessions, query_status)) {
+            out << "[WARN] Kernel System Logger: Session enumeration returned code " << query_status << "\n";
         } else {
-            out << "[WARN] NT Kernel Logger: Status query returned code " << query_status << "\n";
+            bool nt_kernel_logger_busy = false;
+            bool ckcl_busy = false;
+            size_t dynamic_count = 0;
+            std::vector<std::string> active_sys_names;
+
+            for (const auto& s : sessions) {
+                if (!is_system_logger_session(s)) {
+                    continue;
+                }
+                const bool is_nt_kl = IsEqualGUID(s.guid, SYSTEM_TRACE_CONTROL_GUID) ||
+                                      (_wcsicmp(s.name.c_str(), KERNEL_LOGGER_NAMEW) == 0);
+                const bool is_ckcl = IsEqualGUID(s.guid, CKCL_GUID) ||
+                                     (_wcsicmp(s.name.c_str(), CKCL_SESSION_NAME) == 0);
+                if (is_nt_kl) {
+                    nt_kernel_logger_busy = true;
+                } else if (is_ckcl) {
+                    ckcl_busy = true;
+                } else {
+                    dynamic_count++;
+                }
+                if (!s.name.empty()) {
+                    active_sys_names.push_back(wide_to_ascii_lossy(s.name));
+                }
+            }
+
+            constexpr size_t MAX_DYNAMIC_SLOTS = 6;
+            constexpr size_t MAX_TOTAL_SLOTS = 8;
+            const size_t raw_total_active = (nt_kernel_logger_busy ? 1 : 0) + (ckcl_busy ? 1 : 0) + dynamic_count;
+            const size_t total_active = std::min<size_t>(raw_total_active, MAX_TOTAL_SLOTS);
+            const size_t dynamic_free = (dynamic_count < MAX_DYNAMIC_SLOTS) ? (MAX_DYNAMIC_SLOTS - dynamic_count) : 0;
+
+            if (query_status == ERROR_MORE_DATA) {
+                out << "[WARN] ETW session enumeration hit 256-session cap (ERROR_MORE_DATA); slot counts are lower bounds\n";
+            }
+            out << "[INFO] Total active ETW sessions: " << sessions.size()
+                << (query_status == ERROR_MORE_DATA ? "+ (truncated)" : "") << "\n";
+
+            if (dynamic_free > 0) {
+                out << "[PASS] Kernel System Logger: Available (" << total_active
+                    << "/8 system logger slots active, " << dynamic_free << "/6 dynamic slots free)\n";
+                if (nt_kernel_logger_busy) {
+                    out << "[INFO] Legacy NT Kernel Logger is in use by another tool (Stuttometer uses a dedicated system logger and is unaffected)\n";
+                }
+            } else {
+                out << "[WARN] Kernel System Logger: All 6 dynamic system logger slots are in use ("
+                    << total_active << "/8 total active)";
+                if (!active_sys_names.empty()) {
+                    out << " [";
+                    for (size_t i = 0; i < active_sys_names.size(); ++i) {
+                        if (i > 0) out << ", ";
+                        out << active_sys_names[i];
+                    }
+                    out << "]";
+                }
+                out << "\n";
+                if (!nt_kernel_logger_busy) {
+                    out << "[INFO] Legacy NT Kernel Logger slot 0 is free and will be used as fallback\n";
+                } else {
+                    out << "[WARN] Legacy NT Kernel Logger slot 0 is also occupied; kernel ETW fallback unavailable\n";
+                }
+            }
         }
     } else {
-        out << "[INFO] NT Kernel Logger: Requires Administrator privileges to query status\n";
+        out << "[INFO] Kernel System Logger: Requires Administrator privileges to query status\n";
     }
 
     // 4. ETW Manifest Providers (TDH)

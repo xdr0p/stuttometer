@@ -153,6 +153,9 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
         if (!self->active_trigger_engine_->try_attach_pid(pid)) return false;
         if (self->session_benchmark_) {
             self->session_benchmark_->retarget(pid);
+        }
+        self->sync_target_foreground_for_engine(self->active_trigger_engine_.get(), pid, /*latch_ever_focused=*/true);
+        if (self->session_benchmark_) {
             self->active_trigger_engine_->set_benchmark_sink(self->session_benchmark_.get());
         }
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
@@ -225,6 +228,10 @@ bool GuiController::start_session_async(const GuiConfig& config) {
     }
 
     stop_worker_requested_.store(false, std::memory_order_release);
+    last_kernel_start_error_.store(0, std::memory_order_release);
+    last_user_start_error_.store(0, std::memory_order_release);
+    session_degraded_kernel_.store(false, std::memory_order_release);
+    session_degraded_user_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
         state_.store(GuiSessionState::STARTING, std::memory_order_release);
@@ -262,6 +269,91 @@ void GuiController::stop_session_async() {
     // Thread joins will complete on background worker and post IDLE
 }
 
+void GuiController::sync_target_foreground_for_engine(
+    TriggerEngine* engine, uint32_t target_pid, bool latch_ever_focused
+) noexcept {
+    bool is_fg = true;
+    if (target_pid != 0) {
+        DWORD fg_pid = 0;
+        HWND fg_wnd = GetForegroundWindow();
+        if (fg_wnd) {
+            GetWindowThreadProcessId(fg_wnd, &fg_pid);
+        }
+        is_fg = (fg_pid == target_pid);
+    }
+    const bool latch = (target_pid != 0) && latch_ever_focused;
+    if (session_benchmark_) {
+        session_benchmark_->set_target_foreground(is_fg, latch, target_pid);
+    }
+    if (engine) {
+        engine->set_target_foreground(is_fg, latch, target_pid);
+    }
+}
+
+void GuiController::notify_gui_activated() noexcept {
+    gui_activated_seq_.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+    const uint32_t active_pid = active_trigger_engine_
+        ? active_trigger_engine_->active_target_pid()
+        : 0;
+    if (active_pid != 0) {
+        if (session_benchmark_) {
+            session_benchmark_->set_target_foreground(false, false, active_pid);
+        }
+        if (active_trigger_engine_) {
+            active_trigger_engine_->set_target_foreground(false, false, active_pid);
+        }
+    }
+}
+
+void GuiController::sync_target_foreground_now(bool latch_ever_focused) noexcept {
+    const uint64_t seq_before = gui_activated_seq_.load(std::memory_order_acquire);
+    uint32_t target_pid = 0;
+    {
+        std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+        if (!active_trigger_engine_) return;
+        target_pid = active_trigger_engine_->active_target_pid();
+    }
+    // In Monitor-All or waiting mode (target_pid == 0), skip polling writes so we
+    // cannot race with an ETW on_process_launched() attach on another thread.
+    if (target_pid == 0) {
+        return;
+    }
+
+    DWORD fg_pid = 0;
+    HWND fg_wnd = GetForegroundWindow();
+    if (fg_wnd) {
+        GetWindowThreadProcessId(fg_wnd, &fg_pid);
+    }
+    const bool is_fg = (fg_pid == target_pid);
+
+    std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+    if (gui_activated_seq_.load(std::memory_order_acquire) != seq_before) {
+        return; // GUI activation/deactivation/reset occurred while sampling
+    }
+    if (!active_trigger_engine_ || active_trigger_engine_->active_target_pid() != target_pid) {
+        return; // Target PID changed while sampling
+    }
+    if (session_benchmark_) {
+        session_benchmark_->set_target_foreground(is_fg, latch_ever_focused, target_pid);
+    }
+    active_trigger_engine_->set_target_foreground(is_fg, latch_ever_focused, target_pid);
+}
+
+void GuiController::notify_gui_deactivated() noexcept {
+    gui_activated_seq_.fetch_add(1, std::memory_order_acq_rel);
+    sync_target_foreground_now(/*latch_ever_focused=*/true);
+}
+
+void GuiController::clear_degraded_state() noexcept {
+    if (!is_busy()) {
+        last_kernel_start_error_.store(0, std::memory_order_release);
+        last_user_start_error_.store(0, std::memory_order_release);
+        session_degraded_kernel_.store(false, std::memory_order_release);
+        session_degraded_user_.store(false, std::memory_order_release);
+    }
+}
+
 void GuiController::update_target_filter(uint32_t pid, const std::string& process_name) {
     if (!is_capturing()) {
         return;
@@ -281,12 +373,14 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
             if (session_benchmark_) {
                 session_benchmark_->retarget(0);
             }
+            sync_target_foreground_for_engine(active_trigger_engine_.get(), 0, /*latch_ever_focused=*/false);
             should_stop_watcher = true;
         } else {
-            // Targeted or waiting mode: Retarget FIRST, then attach sink
+            // Targeted or waiting mode: Retarget & sync foreground FIRST, then attach sink
             if (session_benchmark_) {
                 session_benchmark_->retarget(pid);
             }
+            sync_target_foreground_for_engine(active_trigger_engine_.get(), pid, /*latch_ever_focused=*/(pid != 0));
             if (active_trigger_engine_) {
                 active_trigger_engine_->set_benchmark_sink(session_benchmark_.get());
             }
@@ -385,9 +479,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 config.frame_trigger_mode
             );
             if (config.target_pid != 0 || !config.target_process_name.empty()) {
-                // Attach sink if target PID is set OR if waiting for a target process by name (Resolves S-10-2)
-                trigger_engine->set_benchmark_sink(session_benchmark_.get());
+                // Retarget BEFORE attaching sink (Resolves S-10-2); foreground is synced under lock upon publish
                 session_benchmark_->retarget(config.target_pid);
+                trigger_engine->set_benchmark_sink(session_benchmark_.get());
             } else {
                 // In monitor-all mode, retarget to 0 so no stale target PID persists from a prior session (sink remains null)
                 session_benchmark_->retarget(0);
@@ -402,6 +496,11 @@ void GuiController::session_worker_loop(GuiConfig config) {
             active_spike_multiplier_ = config.spike_multiplier;
             active_min_spike_delta_ms_ = config.min_spike_delta_ms;
             active_trigger_engine_ = std::move(trigger_engine);
+            sync_target_foreground_for_engine(
+                active_trigger_engine_.get(),
+                config.target_pid,
+                /*latch_ever_focused=*/(config.target_pid != 0)
+            );
         }
 
         EtwSessionConfig etw_config = session_helpers::make_etw_config(config.provider_tier, config.enable_audio);
@@ -417,6 +516,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
         session_mgr->set_target_pid(engine_ptr->active_target_pid());
 
         const auto start_result = session_mgr->start();
+        last_kernel_start_error_.store(session_mgr->kernel_start_error(), std::memory_order_release);
+        last_user_start_error_.store(session_mgr->user_start_error(), std::memory_order_release);
         if (start_result == SessionStartResult::FAILED) {
             std::cerr << "[STUTTOMETER] Error: Failed to start ETW trace sessions.\n";
             session_mgr.reset();
@@ -433,8 +534,10 @@ void GuiController::session_worker_loop(GuiConfig config) {
         GuiSessionState target_state = GuiSessionState::RUNNING;
         if (start_result == SessionStartResult::DEGRADED_USER_ONLY) {
             target_state = GuiSessionState::DEGRADED_USER_ONLY;
+            session_degraded_kernel_.store(true, std::memory_order_release);
         } else if (start_result == SessionStartResult::DEGRADED_KERNEL_ONLY) {
             target_state = GuiSessionState::DEGRADED_KERNEL_ONLY;
+            session_degraded_user_.store(true, std::memory_order_release);
         }
         GuiSessionState expected_starting = GuiSessionState::STARTING;
         bool started_ok = false;
@@ -447,6 +550,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
             }
         }
         if (!started_ok) {
+            session_degraded_kernel_.store(false, std::memory_order_release);
+            session_degraded_user_.store(false, std::memory_order_release);
             session_mgr->stop();
             session_mgr.reset();
             finish_session_idle();
@@ -534,6 +639,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
             }
         }
 
+        // Off-hot-path foreground tracking (~10ms cadence) to isolate alt-tab unfocused frames
+        sync_target_foreground_now(/*latch_ever_focused=*/true);
+
         // Live metrics update (every ~200ms)
         if (++loop_counter % gui_constants::METRICS_UPDATE_INTERVAL_LOOPS == 0 && hwnd_ && IsWindow(hwnd_)) {
             auto* p_metrics = new GuiMetrics();
@@ -564,13 +672,19 @@ void GuiController::session_worker_loop(GuiConfig config) {
             if (session_mgr->user_consumer_failed()) {
                 session_mgr->stop_user_session();
             }
-            if (session_mgr->kernel_consumer_failed() && session_mgr->user_consumer_failed()) {
-                std::cerr << "[STUTTOMETER] Error: All ETW trace consumers terminated unexpectedly.\n";
+            if (!session_mgr->is_kernel_session_active() && !session_mgr->is_user_session_active()) {
+                std::cerr << "[STUTTOMETER] Error: All active ETW trace consumers terminated unexpectedly.\n";
                 stop_worker_requested_.store(true, std::memory_order_release);
             } else {
                 auto cur = state_.load(std::memory_order_acquire);
                 if (cur == GuiSessionState::RUNNING) {
-                    auto new_state = session_mgr->kernel_consumer_failed() ? GuiSessionState::DEGRADED_USER_ONLY : GuiSessionState::DEGRADED_KERNEL_ONLY;
+                    const bool kern_fail = session_mgr->kernel_consumer_failed();
+                    if (kern_fail) {
+                        session_degraded_kernel_.store(true, std::memory_order_release);
+                    } else {
+                        session_degraded_user_.store(true, std::memory_order_release);
+                    }
+                    auto new_state = kern_fail ? GuiSessionState::DEGRADED_USER_ONLY : GuiSessionState::DEGRADED_KERNEL_ONLY;
                     std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
                     if (state_.compare_exchange_strong(cur, new_state, std::memory_order_acq_rel, std::memory_order_acquire)) {
                         post_state_change_locked(new_state);

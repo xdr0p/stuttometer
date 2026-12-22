@@ -80,6 +80,8 @@ static void test_session_manager_initial_state() {
     STUTTO_ASSERT(mgr.events_lost() == 0);
     STUTTO_ASSERT(mgr.buffers_lost() == 0);
     STUTTO_ASSERT(mgr.unpaired_evictions() == 0);
+    STUTTO_ASSERT(mgr.kernel_start_error() == 0);
+    STUTTO_ASSERT(mgr.user_start_error() == 0);
 
     std::cout << "  -> Initial state assertions PASSED.\n";
 }
@@ -1052,6 +1054,8 @@ static void test_environment_self_check_in_memory() {
     STUTTO_ASSERT(out_str.find("STUTTOMETER ENVIRONMENT & ETW PROVIDER SELF-CHECK") != std::string::npos);
     STUTTO_ASSERT(out_str.find("QPC Clock Resolution:") != std::string::npos);
     STUTTO_ASSERT(out_str.find("ETW Provider (Required):") != std::string::npos);
+    STUTTO_ASSERT(out_str.find("Kernel System Logger:") != std::string::npos);
+    STUTTO_ASSERT(out_str.find("\xE2\x80\x94") == std::string::npos);
     STUTTO_ASSERT(result == true);
     std::cout << "  -> run_environment_self_check in-memory test PASSED.\n";
 }
@@ -5058,6 +5062,81 @@ static void test_resolve_process_name_invalid_utf8() {
     std::cout << "  -> resolve_process_name_to_pid invalid UTF-8 guard PASSED.\n";
 }
 
+static void test_etw_error_formatting_and_orphan_pid_parser() {
+    std::cout << "[TEST] Validating format_etw_start_error and orphan session PID parser (Issue #5)...\n";
+
+    const uint32_t codes[] = { 0, 5, 87, 183, 1168, 1450, 9999 };
+    for (uint32_t code : codes) {
+        const std::string msg = format_etw_start_error(code);
+        STUTTO_ASSERT(!msg.empty());
+        // AGENTS.md §4: zero UTF-8 em dashes in user-facing strings
+        STUTTO_ASSERT(msg.find("\xE2\x80\x94") == std::string::npos);
+    }
+    STUTTO_ASSERT(format_etw_start_error(0) == "Success");
+    STUTTO_ASSERT(format_etw_start_error(5).find("Error 5:") != std::string::npos);
+    STUTTO_ASSERT(format_etw_start_error(87).find("Error 87:") != std::string::npos);
+    STUTTO_ASSERT(format_etw_start_error(183).find("Error 183:") != std::string::npos);
+    STUTTO_ASSERT(format_etw_start_error(1168).find("Error 1168:") != std::string::npos);
+    const std::string err1450 = format_etw_start_error(1450);
+    STUTTO_ASSERT(err1450.find("Error 1450:") != std::string::npos);
+    STUTTO_ASSERT(err1450.find("Insufficient system resources") != std::string::npos);
+    STUTTO_ASSERT(format_etw_start_error(9999) == "Error 9999");
+
+    auto expect_valid = [](std::wstring_view name, uint32_t expected) {
+        uint32_t pid = 9999;
+        const bool ok = detail::parse_stuttometer_session_pid(name, pid);
+        STUTTO_ASSERT(ok);
+        STUTTO_ASSERT(pid == expected);
+    };
+    auto expect_invalid = [](std::wstring_view name) {
+        uint32_t pid = 9999; // Non-zero sentinel verifies parser clears out_pid on failure
+        const bool ok = detail::parse_stuttometer_session_pid(name, pid);
+        STUTTO_ASSERT(!ok);
+        STUTTO_ASSERT(pid == 0);
+    };
+
+    expect_valid(L"StuttometerKernelSession_1", 1);
+    expect_valid(L"StuttometerUserSession_1", 1);
+    expect_valid(L"StuttometerKernelSession_1234", 1234);
+    expect_valid(L"StuttometerKernelSession_4294967295", UINT32_MAX);
+    expect_valid(L"StuttometerUserSession_4294967295", UINT32_MAX);
+
+    expect_invalid(L"");
+    expect_invalid(L"StuttometerKernelSession_0");
+    expect_invalid(L"StuttometerUserSession_0");
+    expect_invalid(L"StuttometerKernelSession_001234");
+    expect_invalid(L"StuttometerUserSession_001234");
+    expect_invalid(L"StuttometerKernelSession_0000");
+    expect_invalid(L"StuttometerKernelSession_");
+    expect_invalid(L"StuttometerUserSession_");
+    expect_invalid(L" StuttometerKernelSession_1234");
+    expect_invalid(L"StuttometerKernelSession_1234 ");
+    expect_invalid(L"StuttometerKernelSession_ 1234");
+    expect_invalid(L"StuttometerKernelSession_12 34");
+    expect_invalid(L"StuttometerUserSession_1234\t");
+    expect_invalid(L"StuttometerKernelSession_+1234");
+    expect_invalid(L"StuttometerKernelSession_-1234");
+    expect_invalid(L"StuttometerUserSession_+1");
+    expect_invalid(L"StuttometerUserSession_-1");
+    expect_invalid(L"StuttometerKernelSession_12a4");
+    expect_invalid(L"StuttometerUserSession_12a4");
+    expect_invalid(L"StuttometerUserSession_abc");
+    expect_invalid(L"StuttometerKernelSession_4294967296");
+    expect_invalid(L"StuttometerUserSession_4294967296");
+    expect_invalid(L"StuttometerKernelSession_12345678901");
+    expect_invalid(L"StuttometerUserSession_12345678901");
+    expect_invalid(std::wstring_view(L"StuttometerKernelSession_12\0" L"34", 30));
+    expect_invalid(std::wstring_view(L"StuttometerUserSession_1234\0", 28));
+    expect_invalid(std::wstring_view(L"\0StuttometerKernelSession_1234", 30));
+    expect_invalid(L"stuttometerkernelsession_1234");
+    expect_invalid(L"STUTTOMETERUSERSESSION_1234");
+    expect_invalid(L"StuttometerKernelSESSION_1234");
+    expect_invalid(L"NT Kernel Logger");
+    expect_invalid(L"OtherSession_1234");
+
+    std::cout << "  -> format_etw_start_error & orphan session PID parser PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -5126,6 +5205,7 @@ int main() {
         test_watermark_poison_guards();
         test_try_attach_detach_pid_zero_rejected();
         test_resolve_process_name_invalid_utf8();
+        test_etw_error_formatting_and_orphan_pid_parser();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

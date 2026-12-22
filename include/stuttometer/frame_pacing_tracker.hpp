@@ -259,7 +259,7 @@ struct alignas(64) RollingFrameStats {
     uint32_t baseline_observed_var_us{0};               // Bytes 356..359 (M3: cached baseline variance in us^2 [telemetry])
     uint64_t _adaptation_reserved[2]{};                 // Bytes 360..375 (16 bytes reserved)
     uint32_t candidate_total_clean_frames{0};           // Bytes 376..379 (clean frames interleaved during candidate)
-    uint32_t _adaptation_pad{0};                        // Bytes 380..383 (padding to 384 B)
+    uint32_t refocus_epoch{0};                          // Bytes 380..383 (incremented on alt-tab refocus)
 };
 static_assert(sizeof(RollingFrameStats) == 384, "RollingFrameStats must be exactly 384 bytes (6 cache lines)");
 static_assert(alignof(RollingFrameStats) == 64, "RollingFrameStats must be 64-byte aligned");
@@ -272,6 +272,7 @@ static_assert(offsetof(RollingFrameStats, candidate_eval_count) == 352);
 static_assert(offsetof(RollingFrameStats, hysteresis_factor_q100) == 354);
 static_assert(offsetof(RollingFrameStats, baseline_observed_var_us) == 356);
 static_assert(offsetof(RollingFrameStats, _adaptation_reserved) == 360);
+static_assert(offsetof(RollingFrameStats, refocus_epoch) == 380);
 static_assert(std::is_trivially_copyable_v<RollingFrameStats>, "RollingFrameStats must be trivially copyable");
 
 inline void reset_cadence_state(RollingFrameStats& stats) noexcept {
@@ -329,7 +330,7 @@ inline void reset_frame_stats(RollingFrameStats& stats, uint64_t qpc_ts = 0) noe
     for (size_t i = 0; i < 2; ++i) {
         stats._adaptation_reserved[i] = 0;
     }
-    stats._adaptation_pad = 0;
+    stats.refocus_epoch = 0;
 }
 
 inline double calculate_mean_ms(const RollingFrameStats& stats) noexcept {

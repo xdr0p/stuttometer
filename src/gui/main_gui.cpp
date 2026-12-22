@@ -100,7 +100,9 @@ static std::wstring get_status_bar_text() {
     if (g_status_text.rfind(L"Stopping", 0) == 0) return L"STOPPING";
     if (g_status_text.rfind(L"DEGRADED", 0) == 0 ||
         g_status_text.rfind(L"WAITING", 0) == 0 ||
-        g_status_text == L"IDLE (Session Complete)") {
+        g_status_text == L"IDLE (Session Complete)" ||
+        g_status_text == L"IDLE (Session Complete - Degraded)" ||
+        g_status_text == L"IDLE (Ready - Last session degraded)") {
         return g_status_text;
     }
     size_t sp = g_status_text.find(L' ');
@@ -294,7 +296,11 @@ static void update_inspector(int selected_index) {
             << L" ms, Effective: " << eff_thresh << L" ms)\r\n";
     }
     oss << L"  CAPTURE WINDOW:      " << r.window_pre_ms << L" ms pre-trigger / " << r.window_post_ms << L" ms post-trigger\r\n";
-    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier) << (effective_redact ? L" [REDACTED]" : L"") << L"\r\n";
+    const bool report_kernel_degraded = stuttometer::is_kernel_etw_degraded(r);
+
+    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier)
+        << (report_kernel_degraded ? L" [DEGRADED: Kernel ETW inactive]" : L"")
+        << (effective_redact ? L" [REDACTED]" : L"") << L"\r\n";
     oss << L"  EVENT CONTEXT:       " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
     if (r.event_context.classification != EventContextClass::UNCLASSIFIED) {
         oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << L"% conf";
@@ -357,7 +363,13 @@ static void update_inspector(int selected_index) {
     oss << L"   FLIGHT RECORDER METRICS:\r\n";
     oss << L"  ------------------------------------------------------------------------------\r\n";
     oss << L"   Total Events: " << r.total_events << L"\r\n";
-    oss << L"   DPC: " << r.event_counts.dpc << L" | ISR: " << r.event_counts.isr << L" | Disk I/O: " << r.event_counts.disk << L" | CSwitch: " << r.event_counts.cswitch << L"\r\n";
+    auto fmt_kcount = [](bool active, uint64_t count) -> std::wstring {
+        return active ? std::to_wstring(count) : L"(inactive)";
+    };
+    oss << L"   DPC: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.dpc)
+        << L" | ISR: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.isr)
+        << L" | Disk I/O: " << fmt_kcount(r.provider_context.kernel_disk_active, r.event_counts.disk)
+        << L" | CSwitch: " << fmt_kcount(r.provider_context.kernel_cswitch_active, r.event_counts.cswitch) << L"\r\n";
     oss << L"   DXGI Present: " << r.event_counts.dxgi << L" | Audio: " << r.event_counts.audio << L"\r\n";
     oss << L"   Buffer Drops: " << r.dropped_events << L" | Upstream Lost: " << r.etw_events_lost << L"\r\n";
     oss << L"   Evictions: " << r.unpaired_evictions << L" | Ins Failures: " << r.insertion_failures << L"\r\n";
@@ -590,7 +602,7 @@ static void update_clear_button_state() {
         std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
         has_logs = !g_engine_logs.empty();
     }
-    bool has_data = g_has_received_data || !g_stutters.empty() || has_logs;
+    bool has_data = g_has_received_data || !g_stutters.empty() || has_logs || g_degraded_banner_active;
     EnableWindow(g_h_btn_clear, (is_idle && has_data) ? TRUE : FALSE);
     BOOL has_stutters = !g_stutters.empty() ? TRUE : FALSE;
     if (g_h_btn_export) EnableWindow(g_h_btn_export, has_stutters);
@@ -612,16 +624,24 @@ static void clear_stutter_history() {
     g_session_audio_count = 0;
     g_capture_start_tick = 0;
     g_capture_elapsed_seconds = 0;
+    const bool had_degraded_banner = g_degraded_banner_active;
+    g_degraded_banner_active = false;
+    g_degraded_banner_text.clear();
     reset_osd_aggregation_state();
     g_osd_toast.hide();
     if (g_current_session_state == GuiSessionState::IDLE) {
         g_status_text = L"IDLE (Ready to monitor)";
     }
+    if (had_degraded_banner && g_hwnd_main) {
+        relayout_main_window();
+    }
     if (g_controller) {
+        g_controller->clear_degraded_state();
         auto bench = g_controller->get_session_benchmark();
         if (bench) {
             if (g_controller->is_capturing()) {
                 bench->reset();
+                g_controller->notify_gui_activated();
             } else {
                 bench->retarget(0);
             }
@@ -773,6 +793,62 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
 }
 
 // Update session state
+static std::wstring format_etw_banner_reason(uint32_t win32_err) {
+    switch (win32_err) {
+        case ERROR_ACCESS_DENIED:
+            return L"Error 5: Access denied - run as Administrator";
+        case ERROR_ALREADY_EXISTS:
+            return L"Error 183: Session owned by another tool, e.g. WPA/PresentMon/AV";
+        case ERROR_NO_SYSTEM_RESOURCES:
+            return L"Error 1450: ETW session or system logger slot limit reached";
+        case ERROR_NOT_FOUND:
+            return L"Error 1168: Required ETW provider or schema not found";
+        default:
+            return utf8_to_wstring(format_etw_start_error(win32_err));
+    }
+}
+
+static void sync_degraded_banner_from_controller(GuiSessionState state) {
+    if (state == GuiSessionState::STARTING) {
+        g_degraded_banner_active = false;
+        g_degraded_banner_text.clear();
+        return;
+    }
+
+    const bool show_kernel_deg =
+        (g_controller && g_controller->session_degraded_kernel()) ||
+        (state == GuiSessionState::DEGRADED_USER_ONLY);
+    const bool show_user_deg =
+        (g_controller && g_controller->session_degraded_user()) ||
+        (state == GuiSessionState::DEGRADED_KERNEL_ONLY);
+
+    if (show_kernel_deg) {
+        const uint32_t kerr = g_controller ? g_controller->last_kernel_start_error() : 0;
+        const wchar_t* disabled_list = stuttometer::is_full_provider_tier(g_settings_config.provider_tier)
+            ? L"DPC/ISR, Disk, CSwitch, Page Fault disabled."
+            : L"DPC/ISR, Disk, Page Fault disabled.";
+        g_degraded_banner_active = true;
+        if (kerr != 0) {
+            g_degraded_banner_text = L"Kernel ETW inactive (" + format_etw_banner_reason(kerr) +
+                L") - " + disabled_list;
+        } else {
+            g_degraded_banner_text = L"Kernel ETW consumer stopped unexpectedly - " + std::wstring(disabled_list);
+        }
+    } else if (show_user_deg) {
+        const uint32_t uerr = g_controller ? g_controller->last_user_start_error() : 0;
+        g_degraded_banner_active = true;
+        if (uerr != 0) {
+            g_degraded_banner_text = L"User ETW inactive (" + format_etw_banner_reason(uerr) +
+                L") - DXGI Present, Audio, DxgKrnl, DWM disabled.";
+        } else {
+            g_degraded_banner_text = L"User ETW consumer stopped unexpectedly - DXGI Present, Audio, DxgKrnl, DWM disabled.";
+        }
+    } else {
+        g_degraded_banner_active = false;
+        g_degraded_banner_text.clear();
+    }
+}
+
 static void update_session_ui_state(GuiSessionState state) {
     GuiSessionState prev_state = g_current_session_state;
     g_current_session_state = state;
@@ -821,6 +897,9 @@ static void update_session_ui_state(GuiSessionState state) {
         g_armed_target_name.clear();
     }
 
+    const bool prev_banner_active = g_degraded_banner_active;
+    sync_degraded_banner_from_controller(state);
+
     switch (state) {
         case GuiSessionState::IDLE:
             EnableWindow(g_h_btn_start, TRUE);
@@ -828,9 +907,15 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, TRUE);
             EnableWindow(g_h_combo_process, TRUE);
             EnableWindow(g_h_btn_browse_target, TRUE);
-            g_status_text = (!g_stutters.empty() || g_capture_elapsed_seconds > 0)
-                ? L"IDLE (Session Complete)"
-                : L"IDLE (Ready to monitor)";
+            if (!g_stutters.empty() || g_capture_elapsed_seconds > 0) {
+                g_status_text = g_degraded_banner_active
+                    ? L"IDLE (Session Complete - Degraded)"
+                    : L"IDLE (Session Complete)";
+            } else {
+                g_status_text = g_degraded_banner_active
+                    ? L"IDLE (Ready - Last session degraded)"
+                    : L"IDLE (Ready to monitor)";
+            }
             break;
 
         case GuiSessionState::STARTING:
@@ -851,23 +936,25 @@ static void update_session_ui_state(GuiSessionState state) {
             g_status_text = L"CAPTURING (Kernel + User Active)";
             break;
 
-        case GuiSessionState::DEGRADED_USER_ONLY:
+        case GuiSessionState::DEGRADED_USER_ONLY: {
             EnableWindow(g_h_btn_start, FALSE);
             EnableWindow(g_h_btn_stop, TRUE);
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (User-Only DXGI/Audio)";
+            g_status_text = L"DEGRADED (User-Only - No Kernel ETW)";
             break;
+        }
 
-        case GuiSessionState::DEGRADED_KERNEL_ONLY:
+        case GuiSessionState::DEGRADED_KERNEL_ONLY: {
             EnableWindow(g_h_btn_start, FALSE);
             EnableWindow(g_h_btn_stop, TRUE);
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (Kernel-Only DPC/CSwitch)";
+            g_status_text = L"DEGRADED (Kernel-Only - No User ETW)";
             break;
+        }
 
         case GuiSessionState::STOPPING:
             EnableWindow(g_h_btn_start, FALSE);
@@ -883,7 +970,11 @@ static void update_session_ui_state(GuiSessionState state) {
         std::wstring armed_w = !g_armed_target_name.empty()
             ? utf8_to_wstring(g_armed_target_name)
             : (!g_browsed_target_process_name.empty() ? utf8_to_wstring(g_browsed_target_process_name) : L"target");
-        g_status_text = L"WAITING (Armed for " + armed_w + L")";
+        g_status_text = L"WAITING (Armed for " + armed_w + L")" + (g_degraded_banner_active ? L" [DEGRADED]" : L"");
+    }
+
+    if (prev_banner_active != g_degraded_banner_active && g_hwnd_main) {
+        relayout_main_window();
     }
 
     update_clear_button_state();
@@ -979,9 +1070,10 @@ static void layout_controls(HWND hwnd, int width, int height) {
     MoveWindow(g_h_lbl_sev_filter, sev_lbl_x, act_y + scale_dpi(1), lbl_sev_w, ctrl_h, TRUE);
     MoveWindow(g_h_combo_sev_filter, sev_combo_x, act_y + scale_dpi(2), combo_filter_w, scale_dpi(150), TRUE);
 
-    // 3. Stutter Events Table (Full-Bleed) & Diagnostic Inspector
+    // 3. Optional Degraded Banner + Stutter Events Table (Full-Bleed) & Diagnostic Inspector
     const int status_bar_h = scale_dpi(26);
-    const int content_top = act_y + act_h + scale_dpi(10);
+    const int degraded_bar_h = g_degraded_banner_active ? scale_dpi(28) : 0;
+    const int content_top = act_y + act_h + scale_dpi(10) + degraded_bar_h;
     const int content_bottom = height - status_bar_h;
     const int total_avail = content_bottom - content_top;
 
@@ -1312,6 +1404,35 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 DrawTextW(mem_dc, mode_status_text.c_str(), -1, &text_mode_rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
 
+            // Optional Degraded Mode Warning Strip above Stutter ListView
+            if (g_degraded_banner_active && !g_degraded_banner_text.empty()) {
+                const int bar_top = scale_dpi(46) + scale_dpi(10) + scale_dpi(28) + scale_dpi(10);
+                const int bar_h = scale_dpi(28);
+                RECT warn_rc = { 0, bar_top, width, bar_top + bar_h };
+                if (IntersectRect(&dummy, &warn_rc, &ps.rcPaint)) {
+                    FillRect(mem_dc, &warn_rc, g_theme.br_warn_banner);
+                    RECT accent_rc = { 0, bar_top, scale_dpi(4), bar_top + bar_h };
+                    FillRect(mem_dc, &accent_rc, g_theme.br_warn_accent);
+
+                    SelectObject(mem_dc, g_theme.pen_warn_banner);
+                    MoveToEx(mem_dc, 0, bar_top, NULL);
+                    LineTo(mem_dc, width, bar_top);
+                    MoveToEx(mem_dc, 0, bar_top + bar_h - 1, NULL);
+                    LineTo(mem_dc, width, bar_top + bar_h - 1);
+
+                    SetBkMode(mem_dc, TRANSPARENT);
+                    SelectObject(mem_dc, g_font_ui_bold);
+                    SetTextColor(mem_dc, COLOR_ACCENT_AMB);
+                    RECT icon_rc = { scale_dpi(12), bar_top, scale_dpi(34), bar_top + bar_h };
+                    DrawTextW(mem_dc, L"[!]", -1, &icon_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    SelectObject(mem_dc, g_font_ui);
+                    SetTextColor(mem_dc, COLOR_TEXT_BRIGHT);
+                    RECT msg_rc = { scale_dpi(36), bar_top, width - scale_dpi(12), bar_top + bar_h };
+                    DrawTextW(mem_dc, g_degraded_banner_text.c_str(), -1, &msg_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+            }
+
             // 2. Diagnostic Report Inspector Header Band (Full-Bleed, Title Case)
             RECT inspector_rect;
             GetWindowRect(g_h_edit_inspector, &inspector_rect);
@@ -1419,7 +1540,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     dot_color = RGB(245, 158, 11);
                 } else if (g_current_session_state == GuiSessionState::RUNNING) {
                     dot_color = COLOR_ACCENT_EMERALD;
-                } else if (g_current_session_state == GuiSessionState::DEGRADED_USER_ONLY ||
+                } else if (g_degraded_banner_active ||
+                           g_current_session_state == GuiSessionState::DEGRADED_USER_ONLY ||
                            g_current_session_state == GuiSessionState::DEGRADED_KERNEL_ONLY ||
                            g_current_session_state == GuiSessionState::STARTING ||
                            g_current_session_state == GuiSessionState::STOPPING) {
@@ -1455,12 +1577,20 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_ACTIVATEAPP: {
-            if (wParam /* activating */ && g_controller && !g_controller->is_capturing()) {
-                static auto last_scan = std::chrono::steady_clock::now();
-                auto now = std::chrono::steady_clock::now();
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scan).count() > 1500) {
-                    last_scan = now;
-                    g_controller->enumerate_graphical_processes_async();
+            if (g_controller) {
+                if (wParam /* activating */) {
+                    if (g_controller->is_capturing()) {
+                        g_controller->notify_gui_activated();
+                    } else {
+                        static auto last_scan = std::chrono::steady_clock::now();
+                        auto now = std::chrono::steady_clock::now();
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scan).count() > 1500) {
+                            last_scan = now;
+                            g_controller->enumerate_graphical_processes_async();
+                        }
+                    }
+                } else if (g_controller->is_capturing()) {
+                    g_controller->notify_gui_deactivated();
                 }
             }
             break;
@@ -1924,7 +2054,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             g_is_target_waiting = false;
             g_target_attach_tick = GetTickCount64();
             reset_osd_aggregation_state();
-            update_session_ui_state(g_current_session_state);
+            update_session_ui_state(g_controller ? g_controller->current_state() : g_current_session_state);
             update_metrics_text();
 
             invalidate_status_pill(hwnd);

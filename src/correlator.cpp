@@ -1566,10 +1566,10 @@ DiagnosticReport CorrelationEngine::correlate(
         diag.confidence = base_cap * (0.5 + 0.5 * software_coverage(provider_ctx));
         diag.factors = { detail::severity::SMI_CAP_WITH_CSWITCH, 0.0, 1.0 };
         diag.summary = (trigger.source == TriggerSource::AUDIO_GLITCH)
-            ? "Audio buffer underrun occurred without evidence of software DPC/ISR or context-switch stalls in the monitored subsystems. "
+            ? "Audio buffer underrun occurred. "
               + software_ruling_out_clause(provider_ctx)
               + " Unprofiled hardware interrupt or BIOS SMI is suspected."
-            : "Severe frame delay occurred without evidence of software DPC/ISR or context-switch stalls in the monitored subsystems. "
+            : "Severe frame delay occurred. "
               + software_ruling_out_clause(provider_ctx)
               + " Unprofiled hardware interrupt, BIOS SMI, or GPU pipeline wait is suspected.";
         attach_audio_fallback_evidence(diag);
@@ -1582,7 +1582,42 @@ DiagnosticReport CorrelationEngine::correlate(
         diag.hypothesis = "insufficient_evidence";
         diag.confidence = 0.15;
         diag.factors = { 0.0, 0.0, 0.0 };
-        diag.summary = "No decisive kernel-level driver DPC, disk stall, or thread preemption anomalies were detected in this window.";
+
+        const bool k_dpc   = provider_ctx.kernel_dpc_active;
+        const bool k_disk  = provider_ctx.kernel_disk_active;
+        const bool k_cs    = provider_ctx.kernel_cswitch_active;
+        const bool k_pf    = provider_ctx.kernel_pagefault_active;
+
+        if (k_dpc && k_disk && k_cs && k_pf) {
+            diag.summary = "No decisive kernel-level driver DPC, disk stall, or thread preemption anomalies were detected in this window.";
+        } else if (is_kernel_etw_degraded(provider_ctx, options.provider_tier)) {
+            if (is_standard_provider_tier(options.provider_tier)) {
+                diag.summary = "Kernel ETW session inactive (DPC/ISR, Disk I/O, and Page Fault providers unavailable); kernel-level root-cause analysis could not be performed for this window.";
+            } else {
+                diag.summary = "Kernel ETW session inactive (DPC/ISR, Disk I/O, Context Switch, and Page Fault providers unavailable); kernel-level root-cause analysis could not be performed for this window.";
+            }
+        } else if (!k_dpc && !k_disk && !k_cs && !k_pf && is_minimal_provider_tier(options.provider_tier)) {
+            diag.summary = "Minimal provider tier active (kernel DPC/ISR, Disk I/O, Context Switch, and Page Fault providers disabled); only presentation timing was captured.";
+        } else if (is_standard_provider_tier(options.provider_tier) && k_dpc && k_disk && !k_cs && k_pf) {
+            diag.summary = "No decisive anomalies were detected among the active kernel providers (DPC/ISR, Disk I/O, Page Fault). Inactive: Context Switch (not enabled in standard tier).";
+        } else {
+            auto append_name = [](std::string& dst, const char* label) {
+                if (!dst.empty()) {
+                    dst += ", ";
+                }
+                dst += label;
+            };
+            std::string active_list;
+            std::string inactive_list;
+            if (k_dpc)  append_name(active_list, "DPC/ISR");        else append_name(inactive_list, "DPC/ISR");
+            if (k_disk) append_name(active_list, "Disk I/O");       else append_name(inactive_list, "Disk I/O");
+            if (k_cs)   append_name(active_list, "Context Switch"); else append_name(inactive_list, "Context Switch");
+            if (k_pf)   append_name(active_list, "Page Fault");     else append_name(inactive_list, "Page Fault");
+
+            diag.summary = "No decisive anomalies were detected among the active kernel providers ("
+                + active_list + "). Inactive: " + inactive_list + ".";
+        }
+
         attach_audio_fallback_evidence(diag);
         hypotheses.push_back(std::move(diag));
     }

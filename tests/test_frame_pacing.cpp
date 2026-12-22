@@ -2839,7 +2839,100 @@ int main() {
             std::cout << "  -> on_dxgi_present non-positive/non-finite rejection PASSED.\n";
         }
 
-        std::cout << "\n>>> ALL 47 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
+        // Test 48: TriggerEngine unfocused/alt-tab gating & refocus reset (Medium #12)
+        {
+            std::cout << "[TEST 48] Verifying TriggerEngine unfocused gating, refocus reset & Monitor-All immunity...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+            stuttometer::TriggerConfig cfg{};
+            cfg.target_pid = 2000;
+            cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+            cfg.present_threshold_ms = 16.67;
+            cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+            cfg.window_post_ms = 0.0;
+            cfg.cooldown_ms = 0.0;
+            cfg.enable_dwm_glitch = true;
+            cfg.enable_kernel_frame_stall = true;
+
+            // 1. Focused baseline -> unfocused DXGI/DWM suppression -> refocus warmup + re-arm
+            {
+                stuttometer::TriggerEngine engine(cfg, qpc_freq);
+                engine.set_target_foreground(true, true, 2000);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 64; ++i) {
+                    STUTTO_ASSERT(!engine.on_dxgi_present(2000, 1, 6.8, ts, 0x1001, 0));
+                    ts += 68'000ULL;
+                }
+                const double b_focused = engine.current_stream_baseline_ms_for_test(0x1001, 2000, 1);
+                STUTTO_ASSERT(std::abs(b_focused - 6.8) < 0.2);
+
+                engine.set_target_foreground(false, false, 2000);
+                {
+                    stuttometer::test::ScopedNoAllocGuard guard;
+                    for (int i = 0; i < 60; ++i) {
+                        STUTTO_ASSERT(!engine.on_dxgi_present(2000, 1, 50.0, ts, 0x1001, 0));
+                        ts += 500'000ULL;
+                    }
+                    STUTTO_ASSERT(!engine.on_dwm_glitch(444, 1, 3, 50.0, ts, 0, 16.67));
+                    STUTTO_ASSERT(!guard.detected());
+                }
+                STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+                STUTTO_ASSERT(engine.filtered_reports() == 0);
+                STUTTO_ASSERT(engine.suppressed_trigger_count() == 0);
+                STUTTO_ASSERT(engine.current_stream_baseline_ms_for_test(0x1001, 2000, 1) < 8.0);
+
+                // Refocus: transition frame resets stream; warmup clears INITIAL_WARMUP_SAMPLES in HYBRID mode
+                engine.set_target_foreground(true, true, 2000);
+                ts += 1'200'000ULL;
+                for (int i = 0; i < 16; ++i) {
+                    STUTTO_ASSERT(!engine.on_dxgi_present(2000, 1, 6.8, ts, 0x1001, 0));
+                    ts += 68'000ULL;
+                }
+                STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::ARMED);
+                STUTTO_ASSERT(std::abs(engine.current_stream_baseline_ms_for_test(0x1001, 2000, 1) - 6.8) < 0.3);
+                STUTTO_ASSERT(engine.on_dxgi_present(2000, 1, 45.0, ts, 0x1001, 0));
+                STUTTO_ASSERT(engine.current_state() != stuttometer::TriggerState::ARMED);
+            }
+
+            // 1b. Audio glitches stay un-gated while unfocused (audible while alt-tabbed)
+            {
+                stuttometer::TriggerEngine a_engine(cfg, qpc_freq);
+                a_engine.set_target_foreground(true, true, 2000);
+                a_engine.set_target_foreground(false, false, 2000);
+                STUTTO_ASSERT(a_engine.on_audio_glitch(2000, 1, 3, 10'000'000ULL, 0));
+            }
+
+            // 2. Kernel-only engine: non-vacuous on_kernel_frame_stall suppression while unfocused
+            {
+                stuttometer::TriggerEngine k_engine(cfg, qpc_freq);
+                k_engine.set_target_foreground(true, true, 2000);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 16; ++i) {
+                    STUTTO_ASSERT(!k_engine.on_kernel_frame_stall(2000, 1, 6.8, ts, 0x2001, 0));
+                    ts += 68'000ULL;
+                }
+                k_engine.set_target_foreground(false, false, 2000);
+                STUTTO_ASSERT(!k_engine.on_kernel_frame_stall(2000, 1, 50.0, ts, 0x2001, 0));
+                STUTTO_ASSERT(k_engine.current_state() == stuttometer::TriggerState::ARMED);
+                STUTTO_ASSERT(k_engine.filtered_reports() == 0);
+            }
+
+            // 3. Monitor-All immunity (target_pid == 0)
+            {
+                auto ma_cfg = cfg;
+                ma_cfg.target_pid = 0;
+                stuttometer::TriggerEngine ma_engine(ma_cfg, qpc_freq);
+                ma_engine.set_target_foreground(false, false, 0);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 32; ++i) {
+                    ma_engine.on_dxgi_present(3000, 1, 6.8, ts, 0x3001, 0);
+                    ts += 68'000ULL;
+                }
+                STUTTO_ASSERT(ma_engine.on_dxgi_present(3000, 1, 50.0, ts, 0x3001, 0));
+            }
+            std::cout << "  -> TriggerEngine unfocused gating, refocus reset & Monitor-All immunity PASSED.\n";
+        }
+
+        std::cout << "\n>>> ALL 48 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
         test_evaluate_frame_pacing_zero_allocations();
         {
             std::cout << "[TEST] Verifying FlightRecorder::push, FixedInFlightTable, and SessionBenchmark::ingest_frame perform zero heap allocations...\n";

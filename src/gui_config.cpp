@@ -190,6 +190,9 @@ void deserialize_gui_settings_from_json(
 
         if (j.contains("provider_tier") && j["provider_tier"].is_string()) {
             std::string tier = j["provider_tier"].get<std::string>();
+            if (tier == "extended") {
+                tier = "full";
+            }
             if (tier == "full" || tier == "standard" || tier == "minimal") {
                 out_config.provider_tier = tier;
             }

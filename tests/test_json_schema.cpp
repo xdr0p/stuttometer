@@ -748,6 +748,70 @@ static void test_phase5_extended_paths_and_driver_module_sanitization() {
     std::cout << "  -> Phase 5 extended paths & ev.driver_module sanitization PASSED.\n";
 }
 
+static void test_console_summary_degraded_kernel_warning() {
+    std::cout << "[TEST] Validating console summary DEGRADED kernel ETW warning (Issue #5)...\n";
+
+    auto make_report = [](const std::string& tier, bool dpc, bool disk, bool cs, bool pf) {
+        stuttometer::DiagnosticReport rep{};
+        rep.provider_tier = tier;
+        rep.provider_context.kernel_dpc_active = dpc;
+        rep.provider_context.kernel_disk_active = disk;
+        rep.provider_context.kernel_cswitch_active = cs;
+        rep.provider_context.kernel_pagefault_active = pf;
+        rep.target_process = "SecretGame.exe";
+        rep.trigger.target_pid = 4242;
+        rep.trigger.target_tid = 9999;
+        rep.trigger.duration_ms = 42.0;
+        rep.attribution_process = "nvlddmkm.sys";
+        rep.attribution_pid = 4242;
+        stuttometer::Diagnosis diag{};
+        diag.hypothesis = "insufficient_evidence";
+        diag.confidence = 0.15;
+        diag.summary = "Stall in nvlddmkm.sys for C:\\Users\\Alice\\save.dat on PID 4242";
+        rep.diagnoses.push_back(diag);
+        return rep;
+    };
+
+    auto render = [](const stuttometer::DiagnosticReport& rep, bool redact) {
+        stuttometer::JsonReporter reporter;
+        std::ostringstream oss;
+        reporter.print_console_summary(rep, oss, redact);
+        return oss.str();
+    };
+
+    // 1. Degraded standard (no CSwitch mention)
+    const std::string std_deg = render(make_report("standard", false, false, false, false), false);
+    STUTTO_ASSERT(std_deg.find("DEGRADED") != std::string::npos);
+    STUTTO_ASSERT(std_deg.find("CSwitch") == std::string::npos);
+    STUTTO_ASSERT(std_deg.find("\xE2\x80\x94") == std::string::npos);
+
+    // 2. Degraded full (includes CSwitch)
+    const std::string full_deg = render(make_report("full", false, false, false, false), false);
+    STUTTO_ASSERT(full_deg.find("DEGRADED") != std::string::npos);
+    STUTTO_ASSERT(full_deg.find("CSwitch") != std::string::npos);
+    STUTTO_ASSERT(full_deg.find("\xE2\x80\x94") == std::string::npos);
+
+    // 3. Minimal / MINIMAL (no warning)
+    STUTTO_ASSERT(render(make_report("minimal", false, false, false, false), false).find("DEGRADED") == std::string::npos);
+    STUTTO_ASSERT(render(make_report("MINIMAL", false, false, false, false), false).find("DEGRADED") == std::string::npos);
+
+    // 4. Healthy standard (T, T, F, T) (no warning)
+    STUTTO_ASSERT(render(make_report("standard", true, true, false, true), false).find("DEGRADED") == std::string::npos);
+
+    // 5. Degraded full with redaction (still warns, zero PII)
+    const std::string red_deg = render(make_report("full", false, false, false, false), true);
+    STUTTO_ASSERT(red_deg.find("DEGRADED") != std::string::npos);
+    STUTTO_ASSERT(red_deg.find("SecretGame.exe") == std::string::npos);
+    STUTTO_ASSERT(red_deg.find("4242") == std::string::npos);
+    STUTTO_ASSERT(red_deg.find("9999") == std::string::npos);
+    STUTTO_ASSERT(red_deg.find("nvlddmkm.sys") == std::string::npos);
+    STUTTO_ASSERT(red_deg.find("Alice") == std::string::npos);
+    STUTTO_ASSERT(red_deg.find("save.dat") == std::string::npos);
+    STUTTO_ASSERT(red_deg.find("\xE2\x80\x94") == std::string::npos);
+
+    std::cout << "  -> Console summary DEGRADED kernel ETW warning PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer JSON Schema & Redaction Tests ===\n";
     try {
@@ -767,6 +831,7 @@ int main() {
         test_redact_addresses_scrubs_base_hex_in_extra_info();
         test_redact_diagnosis_summary_contract();
         test_phase5_extended_paths_and_driver_module_sanitization();
+        test_console_summary_degraded_kernel_warning();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

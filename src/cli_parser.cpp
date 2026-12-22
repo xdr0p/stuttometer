@@ -825,6 +825,9 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         return CliParseResult::ERROR_USAGE;
     }
 
+    if (provider_tier == "extended") {
+        provider_tier = "full";
+    }
     static const std::set<std::string> valid_tiers = { "minimal", "standard", "full" };
     if (valid_tiers.find(provider_tier) == valid_tiers.end()) {
         err << "[STUTTOMETER] Error: Invalid provider tier '" << provider_tier << "'. Must be 'minimal', 'standard', or 'full'.\n";

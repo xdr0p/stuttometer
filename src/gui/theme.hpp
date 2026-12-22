@@ -184,11 +184,16 @@ struct GdiThemeCache {
     HBRUSH br_sev_warning{nullptr};
     HBRUSH br_sev_danger{nullptr};
 
+    // Cached Warning Banner Resources
+    HBRUSH br_warn_banner{nullptr};
+    HBRUSH br_warn_accent{nullptr};
+
     HPEN pen_header_border{nullptr};
     HPEN pen_card_border{nullptr};
     HPEN pen_input_border{nullptr};
     HPEN pen_badge_border{nullptr};
     HPEN pen_list_hdr_border{nullptr};
+    HPEN pen_warn_banner{nullptr};
 
     // Cached Button Pens
     HPEN pen_btn_emerald{nullptr};
