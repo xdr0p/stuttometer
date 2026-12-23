@@ -3,6 +3,7 @@
 #include "gui_state.hpp"
 #include "dark_controls.hpp"
 #include "gui_helpers.hpp"
+#include "stuttometer/internal/i18n.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -57,6 +58,7 @@ constexpr int IDC_SET_EDIT_JUDDER_MIN_ALT  = 2038;
 constexpr int IDC_SET_COMBO_AUTO_SAVE_MODE = 2039;
 constexpr int IDC_SET_CHK_TRANSITION_SALIENCE = 2040;
 constexpr int IDC_SET_COMBO_UI_SCALE          = 2041;
+constexpr int IDC_SET_COMBO_UI_LANGUAGE       = 2042;
 
 
 
@@ -148,6 +150,7 @@ struct SettingsDialogState {
 
     HWND h_hotkey_edit{nullptr};
     HWND h_combo_ui_scale{nullptr};
+    HWND h_combo_ui_language{nullptr};
     HWND h_chk_sound{nullptr};
     HWND h_chk_redact{nullptr};
     HWND h_chk_audio{nullptr};
@@ -216,6 +219,7 @@ struct SettingsDialogState {
     RECT rc_lbl_osd{};
     RECT rc_lbl_judder{};
     RECT rc_lbl_transition_salience{};
+    RECT rc_lbl_lang{};
 };
 
 static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
@@ -249,7 +253,7 @@ static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM 
                 state->original_hotkey_vk = state->hotkey_vk;
                 state->original_hotkey_mods = state->hotkey_mods;
             }
-            SetWindowTextW(hwnd, L"Ctrl/Alt + ...");
+            SetWindowTextW(hwnd, i18n::t("settings.hotkey_placeholder").c_str());
             apply_edit_centered_padding(hwnd);
             SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(-1), 0);
             HideCaret(hwnd);
@@ -328,17 +332,17 @@ static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM 
             }
 
             if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL) {
-                SetWindowTextW(hwnd, L"Ctrl + ...");
+                SetWindowTextW(hwnd, i18n::t("settings.hotkey_ctrl").c_str());
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
             if (wParam == VK_MENU || wParam == VK_LMENU || wParam == VK_RMENU) {
-                SetWindowTextW(hwnd, L"Alt + ...");
+                SetWindowTextW(hwnd, i18n::t("settings.hotkey_alt").c_str());
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
             if (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT) {
-                SetWindowTextW(hwnd, L"Shift + ...");
+                SetWindowTextW(hwnd, i18n::t("settings.hotkey_shift").c_str());
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
@@ -354,13 +358,13 @@ static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM 
             bool is_f_key = (vk >= VK_F1 && vk <= VK_F24) || vk == VK_PAUSE || vk == VK_SCROLL || vk == VK_INSERT;
 
             if ((vk == VK_F1 || vk == VK_F5 || vk == VK_F10) && !ctrl_down && !alt_down && !shift_down) {
-                SetWindowTextW(hwnd, L"Ctrl/Alt + [Key]");
+                SetWindowTextW(hwnd, i18n::t("settings.hotkey_invalid_key").c_str());
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
 
             if (!ctrl_down && !alt_down && !is_f_key) {
-                SetWindowTextW(hwnd, L"Ctrl/Alt + [Key]");
+                SetWindowTextW(hwnd, i18n::t("settings.hotkey_invalid_key").c_str());
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
@@ -441,16 +445,16 @@ static void update_settings_dependencies(SettingsDialogState* state) {
     EnableWindow(state->h_edit_judder_min_alt, enable_judder_alt);
 
     if (mode == FrameTriggerMode::STATIC_ONLY) {
-        SetWindowTextW(state->h_lbl_profile_hint, L"(N/A in Static Only mode)");
+        SetWindowTextW(state->h_lbl_profile_hint, i18n::t("settings.hint_static_only").c_str());
     } else if (state->current_profile == PacingProfile::CUSTOM) {
         if (!state->advanced_unlocked) {
-            SetWindowTextW(state->h_lbl_profile_hint, L"Custom profile active - click 'Unlock Advanced Settings' below to edit");
+            SetWindowTextW(state->h_lbl_profile_hint, i18n::t("settings.hint_custom_locked").c_str());
         } else {
             SetWindowTextW(state->h_lbl_profile_hint, L"");
         }
     } else {
         if (state->advanced_unlocked) {
-            SetWindowTextW(state->h_lbl_profile_hint, L"Preset locked - select Custom to edit (manual edits demote preset to Custom)");
+            SetWindowTextW(state->h_lbl_profile_hint, i18n::t("settings.hint_preset_locked").c_str());
         } else {
             SetWindowTextW(state->h_lbl_profile_hint, L"");
         }
@@ -467,8 +471,8 @@ static void toggle_advanced_settings(HWND hwnd, SettingsDialogState* state) {
     if (!state) return;
     if (!state->advanced_unlocked) {
         int res = show_centered_message_box(hwnd,
-            L"Modifying ETW provider tiers, buffer capacities, frame pacing triggers, or anomaly thresholds can impact diagnostic accuracy, memory consumption, or ETW tracing overhead.\n\nAre you sure you want to unlock advanced settings?",
-            L"Advanced Settings Safeguard",
+            i18n::t("settings.advanced_warning_body").c_str(),
+            i18n::t("settings.advanced_warning_title").c_str(),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
         if (!IsWindow(hwnd)) return;
         state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -638,24 +642,26 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     HFONT f_bold = state->font_ui_bold ? state->font_ui_bold : g_font_ui_bold;
     HFONT old_font = (HFONT)SelectObject(hdc, f_bold);
 
-    const wchar_t* txt_snd = L"Enable Sound Cues";
-    const wchar_t* txt_rd = L"Redact Personal Info (usernames & paths)";
-    const wchar_t* txt_aud = L"Enable Audio Glitch Trigger";
-    const wchar_t* txt_as = L"Auto-save Reports";
-    const wchar_t* txt_osd = L"Enable In-Game OSD Toast";
-    const wchar_t* txt_adv = L"Unlock Advanced Settings";
-    const wchar_t* txt_jud = L"Enable Presentation Judder Detection";
-    const wchar_t* txt_sal = L"Suppress Loading / Transition Stutters (OSD & Benchmark)";
+    const std::wstring txt_snd = i18n::t("settings.chk.sound");
+    const std::wstring txt_rd = i18n::t("settings.chk.redact");
+    const std::wstring txt_aud = i18n::t("settings.chk.audio");
+    const std::wstring txt_as = i18n::t("settings.chk.auto_save");
+    const std::wstring txt_osd = i18n::t("settings.chk.osd");
+    const std::wstring txt_adv = i18n::t("settings.chk.advanced");
+    const std::wstring txt_jud = i18n::t("settings.chk.judder");
+    const std::wstring txt_sal = i18n::t("settings.chk.transition_salience");
+    const std::wstring txt_lang = i18n::t("settings.label.ui_language");
 
-    SIZE sz_snd{}, sz_rd{}, sz_aud{}, sz_as{}, sz_osd{}, sz_adv{}, sz_jud{}, sz_sal{};
-    GetTextExtentPoint32W(hdc, txt_snd, static_cast<int>(wcslen(txt_snd)), &sz_snd);
-    GetTextExtentPoint32W(hdc, txt_rd, static_cast<int>(wcslen(txt_rd)), &sz_rd);
-    GetTextExtentPoint32W(hdc, txt_aud, static_cast<int>(wcslen(txt_aud)), &sz_aud);
-    GetTextExtentPoint32W(hdc, txt_as, static_cast<int>(wcslen(txt_as)), &sz_as);
-    GetTextExtentPoint32W(hdc, txt_osd, static_cast<int>(wcslen(txt_osd)), &sz_osd);
-    GetTextExtentPoint32W(hdc, txt_adv, static_cast<int>(wcslen(txt_adv)), &sz_adv);
-    GetTextExtentPoint32W(hdc, txt_jud, static_cast<int>(wcslen(txt_jud)), &sz_jud);
-    GetTextExtentPoint32W(hdc, txt_sal, static_cast<int>(wcslen(txt_sal)), &sz_sal);
+    SIZE sz_snd{}, sz_rd{}, sz_aud{}, sz_as{}, sz_osd{}, sz_adv{}, sz_jud{}, sz_sal{}, sz_lang{};
+    GetTextExtentPoint32W(hdc, txt_snd.c_str(), static_cast<int>(txt_snd.length()), &sz_snd);
+    GetTextExtentPoint32W(hdc, txt_rd.c_str(), static_cast<int>(txt_rd.length()), &sz_rd);
+    GetTextExtentPoint32W(hdc, txt_aud.c_str(), static_cast<int>(txt_aud.length()), &sz_aud);
+    GetTextExtentPoint32W(hdc, txt_as.c_str(), static_cast<int>(txt_as.length()), &sz_as);
+    GetTextExtentPoint32W(hdc, txt_osd.c_str(), static_cast<int>(txt_osd.length()), &sz_osd);
+    GetTextExtentPoint32W(hdc, txt_adv.c_str(), static_cast<int>(txt_adv.length()), &sz_adv);
+    GetTextExtentPoint32W(hdc, txt_jud.c_str(), static_cast<int>(txt_jud.length()), &sz_jud);
+    GetTextExtentPoint32W(hdc, txt_sal.c_str(), static_cast<int>(txt_sal.length()), &sz_sal);
+    GetTextExtentPoint32W(hdc, txt_lang.c_str(), static_cast<int>(txt_lang.length()), &sz_lang);
 
     SelectObject(hdc, old_font);
     ReleaseDC(hwnd, hdc);
@@ -666,6 +672,8 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     MoveWindow(state->h_hotkey_edit, L.c1_x + scale_px(140, dpi), L.r1_y - sy, scale_px(110, dpi), L.ctrl_h, TRUE);
     apply_edit_centered_padding(state->h_hotkey_edit);
     MoveWindow(state->h_combo_ui_scale, L.c1_x + scale_px(304, dpi), L.r1_y - sy + scale_px(1, dpi), L.c1_w - scale_px(318, dpi), scale_px(150, dpi), TRUE);
+    MoveWindow(state->h_combo_ui_language, L.c1_x + scale_px(304, dpi), L.r1_y - sy + scale_px(32, dpi), L.c1_w - scale_px(318, dpi), scale_px(150, dpi), TRUE);
+    state->rc_lbl_lang = { L.c1_x + scale_px(258, dpi), L.r1_y + scale_px(32, dpi), L.c1_x + scale_px(300, dpi), L.r1_y + scale_px(52, dpi) };
 
     MoveWindow(state->h_chk_sound, L.c1_x + scale_px(14, dpi), L.r2_y - sy + (L.ctrl_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
     state->rc_lbl_snd = { L.c1_x + scale_px(32, dpi), L.r2_y, (std::min<int>)(L.c1_x + scale_px(32, dpi) + static_cast<int>(sz_snd.cx) + scale_px(6, dpi), L.c1_x + L.c1_w - scale_px(14, dpi)), L.r2_y + L.ctrl_h };
@@ -686,7 +694,7 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     MoveWindow(state->h_edit_auto_save, edit_as_x, L.r6_y - sy, edit_as_w, L.ctrl_h, TRUE);
     RECT rc_as = { scale_px(4, dpi), scale_px(3, dpi), edit_as_w - scale_px(4, dpi), L.ctrl_h };
     SendMessageW(state->h_edit_auto_save, EM_SETRECTNP, 0, (LPARAM)&rc_as);
-    SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)L"Default: %LOCALAPPDATA%\\Stuttometer\\Reports");
+    SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)i18n::t("settings.cue.auto_save_dir").c_str());
     MoveWindow(state->h_btn_browse_auto_save, edit_as_x + edit_as_w + scale_px(8, dpi), L.r6_y - sy, browse_w, L.ctrl_h, TRUE);
 
     MoveWindow(state->h_chk_osd, L.c1_x + scale_px(14, dpi), L.r7_osd_y - sy + (L.ctrl_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
@@ -829,40 +837,42 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, COLOR_TEXT_PRI);
 
     RECT t1 = { L.c1_x + scale_px(14, dpi), L.c1_y + L.scale_y(6), L.c1_x + L.c1_w, L.c1_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"General Preferences", -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.card.general").c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT t3 = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(6), L.c3_x + L.c3_w, L.c3_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"Advanced Engine & Buffer Tuning", -1, &t3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.card.advanced").c_str(), -1, &t3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT t2 = { L.c2_x + scale_px(14, dpi), L.c2_y + L.scale_y(6), L.c2_x + L.c2_w, L.c2_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"Frame Pacing & Judder Triggers", -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.card.pacing").c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT t4 = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(6), L.c4_x + L.c4_w, L.c4_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"Kernel & System Anomaly Thresholds", -1, &t4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.card.kernel").c_str(), -1, &t4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Card 1 Labels (General Preferences)
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
 
     RECT rc_lbl_hk = { L.c1_x + scale_px(14, dpi), L.r1_y, L.c1_x + scale_px(135, dpi), L.r1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Capture Hotkey:", -1, &rc_lbl_hk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.hotkey").c_str(), -1, &rc_lbl_hk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     RECT rc_lbl_scale = { L.c1_x + scale_px(258, dpi), L.r1_y, L.c1_x + scale_px(300, dpi), L.r1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Scale:", -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Enable Sound Cues", -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Redact Personal Info (usernames & paths)", -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Enable Audio Glitch Trigger", -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Auto-save Reports", -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.scale").c_str(), -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    RECT rc_lbl_lang_paint = { L.c1_x + scale_px(258, dpi), L.r1_y + L.ctrl_h + scale_px(8, dpi), L.c1_x + scale_px(300, dpi), L.r1_y + L.ctrl_h + scale_px(26, dpi) };
+    DrawTextW(mem_dc, i18n::t("settings.label.ui_language").c_str(), -1, &rc_lbl_lang_paint, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.sound").c_str(), -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.redact").c_str(), -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.audio").c_str(), -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.auto_save").c_str(), -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     const bool auto_save_enabled = (SendMessageW(state->h_chk_auto_save, BM_GETCHECK, 0, 0) == BST_CHECKED);
     SetTextColor(mem_dc, auto_save_enabled ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED);
     RECT rc_lbl_as_mode = { L.c1_x + scale_px(196, dpi), L.r5_y, L.c1_x + scale_px(248, dpi), L.r5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Format:", -1, &rc_lbl_as_mode, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.format").c_str(), -1, &rc_lbl_as_mode, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     RECT rc_lbl_as_dir = { L.c1_x + scale_px(32, dpi), L.r6_y, L.c1_x + scale_px(135, dpi), L.r6_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Output Folder:", -1, &rc_lbl_as_dir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.output_folder").c_str(), -1, &rc_lbl_as_dir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Enable In-Game OSD Toast", -1, &state->rc_lbl_osd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.osd").c_str(), -1, &state->rc_lbl_osd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_pos = { L.c1_x + scale_px(220, dpi), L.r7_osd_y, L.c1_x + scale_px(276, dpi), L.r7_osd_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Position:", -1, &rc_lbl_pos, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.position").c_str(), -1, &rc_lbl_pos, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 3 Labels (Advanced Engine & Buffer Tuning)
     COLORREF adv_lbl_color = state->advanced_unlocked ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
@@ -870,49 +880,49 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, adv_lbl_color);
 
     RECT rc_lbl_tier = { L.c3_x + scale_px(14, dpi), L.r10_y, L.c3_x + scale_px(136, dpi), L.r10_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Provider Tier:", -1, &rc_lbl_tier, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.provider_tier").c_str(), -1, &rc_lbl_tier, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_buf = { L.c3_x + scale_px(14, dpi), L.r11_y, L.c3_x + scale_px(136, dpi), L.r11_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Buffer Capacity:", -1, &rc_lbl_buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.buffer_capacity").c_str(), -1, &rc_lbl_buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui_sm_bold);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
     RECT rc_sub_win = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(100), L.c3_x + L.c3_w, L.c3_y + L.scale_y(116) };
-    DrawTextW(mem_dc, L"Event Capture Windows", -1, &rc_sub_win, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.event_capture_windows").c_str(), -1, &rc_sub_win, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
 
     RECT rc_lbl_pre = { L.c3_x + scale_px(14, dpi), L.r12_y, L.c3_x + scale_px(136, dpi), L.r12_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Pre-Event Window:", -1, &rc_lbl_pre, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.pre_event_window").c_str(), -1, &rc_lbl_pre, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_post = { L.c3_x + scale_px(14, dpi), L.r13_y, L.c3_x + scale_px(136, dpi), L.r13_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Post-Event Window:", -1, &rc_lbl_post, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.post_event_window").c_str(), -1, &rc_lbl_post, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_cd = { L.c3_x + scale_px(14, dpi), L.r14_y, L.c3_x + scale_px(136, dpi), L.r14_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Trigger Cooldown:", -1, &rc_lbl_cd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.trigger_cooldown").c_str(), -1, &rc_lbl_cd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
     RECT rc_lbl_pre_unit = { L.c3_x + scale_px(204, dpi), L.r12_y, L.c3_x + L.c3_w - scale_px(14, dpi), L.r12_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"50.0 \u2013 1000.0 ms", -1, &rc_lbl_pre_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.pre_event_unit").c_str(), -1, &rc_lbl_pre_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_post_unit = { L.c3_x + scale_px(204, dpi), L.r13_y, L.c3_x + L.c3_w - scale_px(14, dpi), L.r13_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"0.0 \u2013 200.0 ms", -1, &rc_lbl_post_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.post_event_unit").c_str(), -1, &rc_lbl_post_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_cd_unit = { L.c3_x + scale_px(204, dpi), L.r14_y, L.c3_x + L.c3_w - scale_px(14, dpi), L.r14_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"100 \u2013 10000 ms", -1, &rc_lbl_cd_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.trigger_cooldown_unit").c_str(), -1, &rc_lbl_cd_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 2 Labels (Frame Pacing & Judder Triggers)
     SelectObject(mem_dc, f_ui_bold);
 
     RECT rc_lbl_preset = { L.c2_x + scale_px(14, dpi), L.p0_y, L.c2_x + scale_px(130, dpi), L.p0_y + L.ctrl_h };
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Detection Preset:", -1, &rc_lbl_preset, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.detection_preset").c_str(), -1, &rc_lbl_preset, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_tm = { L.c2_x + scale_px(14, dpi), L.p1_y, L.c2_x + scale_px(130, dpi), L.p1_y + L.ctrl_h };
     SetTextColor(mem_dc, adv_lbl_color);
-    DrawTextW(mem_dc, L"Trigger Mode:", -1, &rc_lbl_tm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.trigger_mode").c_str(), -1, &rc_lbl_tm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     int tm_sel_paint = static_cast<int>(SendMessageW(state->h_combo_trig_mode, CB_GETCURSEL, 0, 0));
     FrameTriggerMode mode_paint = (tm_sel_paint == 1) ? FrameTriggerMode::DYNAMIC_ONLY : ((tm_sel_paint == 2) ? FrameTriggerMode::STATIC_ONLY : FrameTriggerMode::HYBRID);
@@ -920,11 +930,11 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     COLORREF prof_lbl_color = (mode_paint != FrameTriggerMode::STATIC_ONLY) ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
     SetTextColor(mem_dc, prof_lbl_color);
     RECT rc_lbl_prof = { L.c2_x + scale_px(14, dpi), L.p2_y, L.c2_x + scale_px(130, dpi), L.p2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Sensitivity Profile:", -1, &rc_lbl_prof, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.sensitivity_profile").c_str(), -1, &rc_lbl_prof, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SetTextColor(mem_dc, adv_lbl_color);
     RECT rc_lbl_fps = { L.c2_x + scale_px(14, dpi), L.p3_y, L.c2_x + scale_px(130, dpi), L.p3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Target FPS Floor:", -1, &rc_lbl_fps, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.target_fps_floor").c_str(), -1, &rc_lbl_fps, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     RECT rc_lbl_fps_unit = { L.c2_x + scale_px(190, dpi), L.p3_y, L.c2_x + L.c2_w - scale_px(14, dpi), L.p3_y + L.ctrl_h };
@@ -948,9 +958,9 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
             ? static_cast<int>(std::round(state->detected_display.refresh_rate_hz))
             : 60;
         if (state->target_pid != 0) {
-            swprintf_s(hint_str, L"Auto (Target display: %d Hz)", hz);
+            swprintf_s(hint_str, i18n::t("settings.lbl.target_fps_auto_hint_target").c_str(), hz);
         } else {
-            swprintf_s(hint_str, L"Auto (Primary display: %d Hz)", hz);
+            swprintf_s(hint_str, i18n::t("settings.lbl.target_fps_auto_hint_primary").c_str(), hz);
         }
         DrawTextW(mem_dc, hint_str, -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     } else {
@@ -975,48 +985,48 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, spike_lbl_col);
 
     RECT rc_lbl_sm = { L.c2_x + scale_px(14, dpi), L.p4_y, L.sm_edit_x - scale_px(4, dpi), L.p4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Spike Multiplier:", -1, &rc_lbl_sm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.spike_multiplier").c_str(), -1, &rc_lbl_sm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_md = { L.c2_x + scale_px(234, dpi), L.p4_y, L.md_edit_x - scale_px(4, dpi), L.p4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Min Spike Delta:", -1, &rc_lbl_md, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.min_spike_delta").c_str(), -1, &rc_lbl_md, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
     RECT rc_lbl_sm_unit = { L.sm_edit_x + L.th_pacing_w + scale_px(6, dpi), L.p4_y, L.c2_x + scale_px(228, dpi), L.p4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"1.2\u201310x", -1, &rc_lbl_sm_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.spike_multiplier_unit").c_str(), -1, &rc_lbl_sm_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_md_unit = { L.md_edit_x + L.th_pacing_w + scale_px(6, dpi), L.p4_y, L.c2_x + L.c2_w - scale_px(10, dpi), L.p4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"1\u201350ms", -1, &rc_lbl_md_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.min_spike_delta_unit").c_str(), -1, &rc_lbl_md_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
-    DrawTextW(mem_dc, L"Enable Judder Detection", -1, &state->rc_lbl_judder, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.judder").c_str(), -1, &state->rc_lbl_judder, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     COLORREF jud_lbl_col = (state->advanced_unlocked && state->current_preset == DetectionPreset::CUSTOM && (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED)) ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, jud_lbl_col);
 
     RECT rc_lbl_jalt = { L.c2_x + scale_px(234, dpi), L.p6_jud_y, L.j_edit_x - scale_px(4, dpi), L.p6_jud_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Min Alternations:", -1, &rc_lbl_jalt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.min_alt").c_str(), -1, &rc_lbl_jalt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
     RECT rc_lbl_jalt_unit = { L.j_edit_x + L.th_pacing_w + scale_px(6, dpi), L.p6_jud_y, L.c2_x + L.c2_w - scale_px(10, dpi), L.p6_jud_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"1\u201350", -1, &rc_lbl_jalt_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.min_alt_unit").c_str(), -1, &rc_lbl_jalt_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Suppress Loading / Transition Stutters (OSD & Benchmark)", -1, &state->rc_lbl_transition_salience, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.chk.transition_salience").c_str(), -1, &state->rc_lbl_transition_salience, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 4 Labels (Kernel & System Anomaly Thresholds)
     SelectObject(mem_dc, f_ui_sm_bold);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
 
     RECT rc_sub_cpu = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(30), L.c4_x + scale_px(220, dpi), L.c4_y + L.scale_y(46) };
-    DrawTextW(mem_dc, L"CPU & GPU Pipeline", -1, &rc_sub_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.cpu_gpu_pipeline").c_str(), -1, &rc_sub_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT rc_sub_mem = { L.c4_x + scale_px(234, dpi), L.c4_y + L.scale_y(30), L.c4_x + L.c4_w - scale_px(14, dpi), L.c4_y + L.scale_y(46) };
-    DrawTextW(mem_dc, L"Memory & Storage", -1, &rc_sub_mem, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.memory_storage").c_str(), -1, &rc_sub_mem, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
@@ -1026,38 +1036,38 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     int col1_lbl_w = scale_px(116, dpi);
 
     RECT rc_lbl_dpc = { col1_lbl_x, L.k1_y, col1_lbl_x + col1_lbl_w, L.k1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Driver DPC Spike:", -1, &rc_lbl_dpc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.dpc_spike").c_str(), -1, &rc_lbl_dpc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_isr = { col1_lbl_x, L.k2_y, col1_lbl_x + col1_lbl_w, L.k2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Driver ISR Spike:", -1, &rc_lbl_isr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.isr_spike").c_str(), -1, &rc_lbl_isr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_cs = { col1_lbl_x, L.k3_y, col1_lbl_x + col1_lbl_w, L.k3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"CSwitch Preempt:", -1, &rc_lbl_cs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.cswitch_preempt").c_str(), -1, &rc_lbl_cs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_smi = { col1_lbl_x, L.k4_y, col1_lbl_x + col1_lbl_w, L.k4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Hardware SMI Gap:", -1, &rc_lbl_smi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.smi_gap").c_str(), -1, &rc_lbl_smi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_d3d12 = { col1_lbl_x, L.k5_y, col1_lbl_x + col1_lbl_w, L.k5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"D3D12 PSO Compile:", -1, &rc_lbl_d3d12, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.d3d12_pso").c_str(), -1, &rc_lbl_d3d12, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Right Sub-Column Labels (Memory & Storage)
     int col2_lbl_x = L.c4_x + scale_px(234, dpi);
     int col2_lbl_w = scale_px(116, dpi);
 
     RECT rc_lbl_disk = { col2_lbl_x, L.k1_y, col2_lbl_x + col2_lbl_w, L.k1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Disk Latency Stall:", -1, &rc_lbl_disk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.disk_latency").c_str(), -1, &rc_lbl_disk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_mem_alloc = { col2_lbl_x, L.k2_y, col2_lbl_x + col2_lbl_w, L.k2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"VirtualAlloc Stall:", -1, &rc_lbl_mem_alloc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.virtualalloc_stall").c_str(), -1, &rc_lbl_mem_alloc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_mem_trim = { col2_lbl_x, L.k3_y, col2_lbl_x + col2_lbl_w, L.k3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"WorkingSet Trim:", -1, &rc_lbl_mem_trim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.working_set_trim").c_str(), -1, &rc_lbl_mem_trim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_mem_phys = { col2_lbl_x, L.k4_y, col2_lbl_x + col2_lbl_w, L.k4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Physical MDL Stall:", -1, &rc_lbl_mem_phys, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.physical_mdl_stall").c_str(), -1, &rc_lbl_mem_phys, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_vram = { col2_lbl_x, L.k5_y, col2_lbl_x + col2_lbl_w, L.k5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"VRAM Demoted Limit:", -1, &rc_lbl_vram, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("settings.lbl.vram_demoted").c_str(), -1, &rc_lbl_vram, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Unit Labels
     SelectObject(mem_dc, f_ui);
@@ -1067,34 +1077,34 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     int col2_unit_x = L.c4_x + scale_px(412, dpi);
 
     RECT rc_u_dpc = { col1_unit_x, L.k1_y, col1_unit_x + scale_px(26, dpi), L.k1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"\u00B5s", -1, &rc_u_dpc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.microseconds").c_str(), -1, &rc_u_dpc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_isr = { col1_unit_x, L.k2_y, col1_unit_x + scale_px(26, dpi), L.k2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"\u00B5s", -1, &rc_u_isr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.microseconds").c_str(), -1, &rc_u_isr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_cs = { col1_unit_x, L.k3_y, col1_unit_x + scale_px(26, dpi), L.k3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"ms", -1, &rc_u_cs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.milliseconds").c_str(), -1, &rc_u_cs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_smi = { col1_unit_x, L.k4_y, col1_unit_x + scale_px(26, dpi), L.k4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"ms", -1, &rc_u_smi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.milliseconds").c_str(), -1, &rc_u_smi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_pso = { col1_unit_x, L.k5_y, col1_unit_x + scale_px(26, dpi), L.k5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"ms", -1, &rc_u_pso, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.milliseconds").c_str(), -1, &rc_u_pso, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_disk = { col2_unit_x, L.k1_y, col2_unit_x + scale_px(28, dpi), L.k1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"ms", -1, &rc_u_disk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.milliseconds").c_str(), -1, &rc_u_disk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_alloc = { col2_unit_x, L.k2_y, col2_unit_x + scale_px(28, dpi), L.k2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"MB", -1, &rc_u_alloc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.megabytes").c_str(), -1, &rc_u_alloc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_trim = { col2_unit_x, L.k3_y, col2_unit_x + scale_px(28, dpi), L.k3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"MB", -1, &rc_u_trim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.megabytes").c_str(), -1, &rc_u_trim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_phys = { col2_unit_x, L.k4_y, col2_unit_x + scale_px(28, dpi), L.k4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"\u00B5s", -1, &rc_u_phys, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.microseconds").c_str(), -1, &rc_u_phys, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_u_vram = { col2_unit_x, L.k5_y, col2_unit_x + scale_px(28, dpi), L.k5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"MB", -1, &rc_u_vram, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, i18n::t("fmt.megabytes").c_str(), -1, &rc_u_vram, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 static void apply_content_scroll(HWND hwnd, SettingsDialogState* state, int new_scroll_y) {
@@ -1318,7 +1328,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             int scale_idx = (g_settings_config.ui_scale >= 1.375) ? 2 : ((g_settings_config.ui_scale >= 1.125) ? 1 : 0);
             state->h_combo_ui_scale = create_dropdown(hContent, IDC_SET_COMBO_UI_SCALE,
-                { L"Small (100%)", L"Medium (125%)", L"Large (150%)" }, scale_idx);
+                { i18n::t("settings.scale.small").c_str(), i18n::t("settings.scale.medium").c_str(), i18n::t("settings.scale.large").c_str() }, scale_idx);
+
+            int lang_idx = (g_settings_config.ui_language == "ru") ? 1 : 0;
+            state->h_combo_ui_language = create_dropdown(hContent, IDC_SET_COMBO_UI_LANGUAGE,
+                { i18n::t("lang.english").c_str(), i18n::t("lang.russian").c_str() }, lang_idx);
 
             state->h_chk_sound     = create_checkbox(hContent, IDC_SET_CHK_SOUND,     g_sound_cues_enabled);
             state->h_chk_redact    = create_checkbox(hContent, IDC_SET_CHK_REDACT,    g_settings_config.redact);
@@ -1335,15 +1349,15 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 0, 0, 0, 0, hContent, (HMENU)(INT_PTR)IDC_SET_EDIT_AUTO_SAVE, NULL, NULL);
             SendMessageW(state->h_edit_auto_save, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SetWindowSubclass(state->h_edit_auto_save, EditCenteredSubclassProc, IDC_SET_EDIT_AUTO_SAVE, 0);
-            SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)L"Default: %LOCALAPPDATA%\\Stuttometer\\Reports");
+            SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)i18n::t("settings.cue.auto_save_dir").c_str());
 
-            state->h_btn_browse_auto_save = create_owner_button(hContent, IDC_SET_BTN_BROWSE_AUTO_SAVE, L"Browse", BtnStyle::QuickAction, true);
+            state->h_btn_browse_auto_save = create_owner_button(hContent, IDC_SET_BTN_BROWSE_AUTO_SAVE, i18n::t("settings.btn.browse").c_str(), BtnStyle::QuickAction, true);
 
             state->h_chk_osd = create_checkbox(hContent, IDC_SET_CHK_OSD, g_settings_config.enable_osd);
 
             int osd_pos_idx = static_cast<int>(g_settings_config.osd_position);
             state->h_combo_osd_pos = create_dropdown(hContent, IDC_SET_COMBO_OSD_POS,
-                { L"Top-Right", L"Bottom-Right", L"Top-Left", L"Bottom-Left" },
+                { i18n::t("settings.osd.pos.top_right").c_str(), i18n::t("settings.osd.pos.bottom_right").c_str(), i18n::t("settings.osd.pos.top_left").c_str(), i18n::t("settings.osd.pos.bottom_left").c_str() },
                 (osd_pos_idx >= 0 && osd_pos_idx <= 3) ? osd_pos_idx : 0);
 
             state->h_chk_advanced = create_checkbox(hwnd, IDC_SET_CHK_ADVANCED, state->advanced_unlocked);
@@ -1353,9 +1367,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_tier, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SendMessageW(state->h_combo_tier, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_tier, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Standard (Recommended)");
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Full (adds Context Switch)");
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Minimal (DXGI Present only)");
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.tier.standard").c_str());
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.tier.full").c_str());
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.tier.minimal").c_str());
             // Legacy "extended" is normalized to canonical "full" on settings load.
             int tier_sel = stuttometer::is_full_provider_tier(g_settings_config.provider_tier)
                 ? 1
@@ -1425,11 +1439,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_preset, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SendMessageW(state->h_combo_preset, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_preset, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Balanced (General Gaming)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Competitive (High Refresh / Esports)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Conservative (High Floor / Minimal Alerts)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Forensic (Full Micro-Stutter Analysis)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Custom");
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.preset.balanced").c_str());
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.preset.competitive").c_str());
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.preset.conservative").c_str());
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.preset.forensic").c_str());
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.preset.custom").c_str());
 
             state->current_preset = g_settings_config.detection_preset;
             int preset_idx = static_cast<int>(state->current_preset);
@@ -1443,8 +1457,8 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_trig_mode, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_trig_mode, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
             SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)L"Hybrid (Relative + Judder) [Default]");
-            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)L"Dynamic Only (Relative & Judder)");
-            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)L"Static FPS Floor Only");
+            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.trigger.dynamic_only").c_str());
+            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.trigger.static_fps_only").c_str());
             int tm_sel = (g_settings_config.frame_trigger_mode == FrameTriggerMode::DYNAMIC_ONLY) ? 1 : ((g_settings_config.frame_trigger_mode == FrameTriggerMode::STATIC_ONLY) ? 2 : 0);
             SendMessageW(state->h_combo_trig_mode, CB_SETCURSEL, tm_sel, 0);
             apply_control_dark_theme(state->h_combo_trig_mode);
@@ -1459,10 +1473,10 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                        HIGH_REFRESH_SPIKE_MULTIPLIER, HIGH_REFRESH_MIN_DELTA_MS);
             swprintf_s(cons_label, L"Standard Presentation (Console Parity: %.1fx / %.1fms)",
                        CONSERVATIVE_SPIKE_MULTIPLIER, CONSERVATIVE_MIN_DELTA_MS);
-            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Auto-Adaptive (Dynamic Baseline)");
+            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.pacing.auto_adaptive").c_str());
             SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)hr_label);
             SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)cons_label);
-            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Custom");
+            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)i18n::t("settings.pacing.custom").c_str());
 
             state->current_profile = g_settings_config.pacing_profile;
             state->previous_preset = (g_settings_config.pacing_profile == PacingProfile::CUSTOM)
@@ -1534,9 +1548,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             state->custom_judder_min_alt = g_settings_config.judder_min_alternations;
 
             // 5. Action Buttons Section
-            state->h_btn_reset  = create_owner_button(hwnd, IDC_SET_BTN_RESET,  L"Reset Defaults", BtnStyle::SecondarySlate);
-            state->h_btn_cancel = create_owner_button(hwnd, IDC_SET_BTN_CANCEL, L"Cancel",         BtnStyle::SecondarySlate);
-            state->h_btn_save   = create_owner_button(hwnd, IDC_SET_BTN_SAVE,   L"Save & Apply",   BtnStyle::PrimaryEmerald);
+            state->h_btn_reset  = create_owner_button(hwnd, IDC_SET_BTN_RESET,  i18n::t("settings.btn.reset_defaults").c_str(), BtnStyle::SecondarySlate);
+            state->h_btn_cancel = create_owner_button(hwnd, IDC_SET_BTN_CANCEL, i18n::t("settings.btn.cancel").c_str(),         BtnStyle::SecondarySlate);
+            state->h_btn_save   = create_owner_button(hwnd, IDC_SET_BTN_SAVE,   i18n::t("settings.btn.save_apply").c_str(),   BtnStyle::PrimaryEmerald);
             }
 
             if (!state->h_content || !state->h_hotkey_edit || !state->h_chk_sound || !state->h_chk_redact ||
@@ -1569,25 +1583,25 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     SendMessageW(hwnd_tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
                 };
 
-                add_hwnd_tool(state->h_combo_buffer, L"Number of event slots in the flight recorder ring. Higher = more history retained, more RAM used.");
-                add_hwnd_tool(state->h_combo_tier, L"Standard covers DPC/ISR/Disk I/O. Full adds Context Switch. Minimal is DXGI Present only.");
-                add_hwnd_tool(state->h_edit_dpc, L"Duration above which a driver DPC routine is flagged as an anomaly.");
-                add_hwnd_tool(state->h_edit_isr, L"Duration above which a driver ISR routine is flagged as an anomaly.");
-                add_hwnd_tool(state->h_edit_disk, L"Duration above which a disk I/O request is flagged as an anomaly stall.");
-                add_hwnd_tool(state->h_edit_cswitch, L"Duration above which thread preemption is flagged as scheduling contention.");
-                add_hwnd_tool(state->h_edit_smi, L"Execution gap above which firmware System Management Interrupts (SMI) are flagged.");
-                add_hwnd_tool(state->h_edit_mem_alloc, L"Minimum VirtualAlloc size that flags an allocation stall (MB).");
-                add_hwnd_tool(state->h_edit_mem_trim, L"Minimum working set trim size that flags an OS memory pressure stall (MB).");
-                add_hwnd_tool(state->h_edit_mem_phys, L"Duration above which physical memory locking is flagged as high latency.");
-                add_hwnd_tool(state->h_edit_d3d12_pso, L"Duration above which runtime D3D12 pipeline state object (PSO) compilation is flagged.");
-                add_hwnd_tool(state->h_edit_vram_demoted, L"Amount of VRAM demoted to system RAM that flags a paging stall (MB).");
-                add_hwnd_tool(state->h_edit_spike_mult, L"Frame time ratio relative to rolling baseline that flags a pacing spike.");
-                add_hwnd_tool(state->h_edit_min_delta, L"Minimum absolute millisecond spike difference required above baseline.");
-                add_hwnd_tool(state->h_edit_judder_min_alt, L"Minimum consecutive short/long frame alternations to constitute a judder episode.");
-                add_hwnd_tool(state->h_chk_sound, L"Plays audible synthesized cue when capture starts or stops.");
-                add_hwnd_tool(state->h_chk_redact, L"Redacts user paths and identifiable details in exported reports.");
-                add_hwnd_tool(state->h_chk_audio, L"Enables audio buffer underrun glitch capture and correlation.");
-                add_hwnd_tool(state->h_chk_osd, L"Displays in-game toast notifications when stutters occur. May be suppressed by some games in exclusive fullscreen (borderless windowed mode ensures visibility).");
+                add_hwnd_tool(state->h_combo_buffer, i18n::t("settings.tooltip.buffer").c_str());
+                add_hwnd_tool(state->h_combo_tier, i18n::t("settings.tooltip.tier").c_str());
+                add_hwnd_tool(state->h_edit_dpc, i18n::t("settings.tooltip.dpc").c_str());
+                add_hwnd_tool(state->h_edit_isr, i18n::t("settings.tooltip.isr").c_str());
+                add_hwnd_tool(state->h_edit_disk, i18n::t("settings.tooltip.disk").c_str());
+                add_hwnd_tool(state->h_edit_cswitch, i18n::t("settings.tooltip.cswitch").c_str());
+                add_hwnd_tool(state->h_edit_smi, i18n::t("settings.tooltip.smi").c_str());
+                add_hwnd_tool(state->h_edit_mem_alloc, i18n::t("settings.tooltip.mem_alloc").c_str());
+                add_hwnd_tool(state->h_edit_mem_trim, i18n::t("settings.tooltip.mem_trim").c_str());
+                add_hwnd_tool(state->h_edit_mem_phys, i18n::t("settings.tooltip.mem_phys").c_str());
+                add_hwnd_tool(state->h_edit_d3d12_pso, i18n::t("settings.tooltip.d3d12_pso").c_str());
+                add_hwnd_tool(state->h_edit_vram_demoted, i18n::t("settings.tooltip.vram_demoted").c_str());
+                add_hwnd_tool(state->h_edit_spike_mult, i18n::t("settings.tooltip.spike_mult").c_str());
+                add_hwnd_tool(state->h_edit_min_delta, i18n::t("settings.tooltip.min_delta").c_str());
+                add_hwnd_tool(state->h_edit_judder_min_alt, i18n::t("settings.tooltip.jud_min_alt").c_str());
+                add_hwnd_tool(state->h_chk_sound, i18n::t("settings.tooltip.sound").c_str());
+                add_hwnd_tool(state->h_chk_redact, i18n::t("settings.tooltip.redact").c_str());
+                add_hwnd_tool(state->h_chk_audio, i18n::t("settings.tooltip.audio").c_str());
+                add_hwnd_tool(state->h_chk_osd, i18n::t("settings.tooltip.osd").c_str());
             }
 
             if (state && state->h_content) {
@@ -1652,7 +1666,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 // Footer: Advanced unlock label
                 SelectObject(mem_dc, state->font_ui_bold ? state->font_ui_bold : g_font_ui_bold);
                 SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-                DrawTextW(mem_dc, L"Unlock Advanced Settings", -1, &state->rc_lbl_adv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(mem_dc, i18n::t("settings.chk.advanced").c_str(), -1, &state->rc_lbl_adv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
 
             mem_dc.blit();
@@ -1918,7 +1932,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (SUCCEEDED(pFileOpen->GetOptions(&dwOptions))) {
                         pFileOpen->SetOptions(dwOptions | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
                     }
-                    pFileOpen->SetTitle(L"Select Stuttometer Auto-Save Reports Folder");
+                    pFileOpen->SetTitle(i18n::t("settings.dlg.auto_save_title").c_str());
                     if (SUCCEEDED(pFileOpen->Show(hwnd))) {
                         if (!IsWindow(hwnd)) {
                             pFileOpen->Release();
@@ -2111,13 +2125,13 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (state->current_profile == PacingProfile::CUSTOM) {
                         if (IsWindowEnabled(state->h_edit_spike_mult)) {
                             if (!parse_strict_double(state->h_edit_spike_mult, 1.2, 10.0, new_custom_spike_mult)) {
-                                show_centered_message_box(hwnd, L"Please enter a valid Spike Multiplier between 1.2 and 10.0.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                                show_centered_message_box(hwnd, i18n::t("settings.msg.invalid_spike_mult").c_str(), i18n::t("settings.msg.invalid_setting_title").c_str(), MB_OK | MB_ICONWARNING);
                                 return 0;
                             }
                         }
                         if (IsWindowEnabled(state->h_edit_min_delta)) {
                             if (!parse_strict_double(state->h_edit_min_delta, 1.0, 50.0, new_custom_min_delta)) {
-                                show_centered_message_box(hwnd, L"Please enter a valid Min Spike Delta between 1.0 and 50.0 ms.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                                show_centered_message_box(hwnd, i18n::t("settings.msg.invalid_min_delta").c_str(), i18n::t("settings.msg.invalid_setting_title").c_str(), MB_OK | MB_ICONWARNING);
                                 return 0;
                             }
                         }
@@ -2125,7 +2139,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (effective_custom_preset && IsWindowEnabled(state->h_edit_judder_min_alt)) {
                         long long parsed_alt = 0;
                         if (!parse_strict_int(state->h_edit_judder_min_alt, 1, 50, parsed_alt)) {
-                            show_centered_message_box(hwnd, L"Please enter a valid Judder Min Alternations integer between 1 and 50.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            show_centered_message_box(hwnd, i18n::t("settings.msg.invalid_judder_alt").c_str(), i18n::t("settings.msg.invalid_setting_title").c_str(), MB_OK | MB_ICONWARNING);
                             return 0;
                         }
                         new_custom_judder_alt = static_cast<uint8_t>(parsed_alt);
@@ -2262,6 +2276,13 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 int scale_sel = static_cast<int>(SendMessageW(state->h_combo_ui_scale, CB_GETCURSEL, 0, 0));
                 g_settings_config.ui_scale = (scale_sel == 2) ? 1.5 : ((scale_sel == 1) ? 1.25 : 1.0);
 
+                int lang_sel = static_cast<int>(SendMessageW(state->h_combo_ui_language, CB_GETCURSEL, 0, 0));
+                std::string new_lang = (lang_sel == 1) ? "ru" : "en";
+                if (new_lang != g_settings_config.ui_language) {
+                    g_settings_config.ui_language = new_lang;
+                    i18n::set_language(new_lang);
+                }
+
                 if (g_hwnd_main && IsWindow(g_hwnd_main)) {
                     UnregisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE);
                     if (!RegisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
@@ -2377,7 +2398,7 @@ void ShowSettingsDialog(HWND hParent) {
     HWND hSettingsDlg = CreateWindowExW(
         dwExStyle,
         L"StuttometerSettingsWindowClass",
-        L"Stuttometer Settings",
+        i18n::t("settings.dlg.title").c_str(),
         dwStyle,
         rc.left, rc.top,
         rc.right - rc.left, rc.bottom - rc.top,
@@ -2484,3 +2505,6 @@ void settings_dialog_apply_fonts(HWND hDlg) {
 }
 
 } // namespace stuttometer::gui
+
+
+

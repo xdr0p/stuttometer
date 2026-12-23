@@ -2,6 +2,7 @@
 
 // Pulls in correlator.hpp for AttributionTag and MetricSeverity; keep theme.hpp free of non-color logic to minimize coupling drift.
 #include "stuttometer/correlator.hpp"
+#include "stuttometer/internal/i18n.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -104,12 +105,13 @@ inline constexpr COLORREF COLOR_SEV_DANGER               = RGB(239, 68, 68);   /
 }
 
 [[nodiscard]] inline const wchar_t* attribution_display_label(AttributionTag tag) noexcept {
+    const bool ru = (i18n::current_language() == "ru");
     switch (tag) {
-        case AttributionTag::GAME_ENGINE:         return L"GAME ENGINE";
-        case AttributionTag::DWM_COMPOSITION:     return L"DWM COMPOSITION";
-        case AttributionTag::EXTERNAL_CONTENTION: return L"EXTERNAL CONTENTION";
+        case AttributionTag::GAME_ENGINE:         return ru ? L"ИГРОВОЙ ДВИЖОК" : L"GAME ENGINE";
+        case AttributionTag::DWM_COMPOSITION:     return ru ? L"КОМПОЗИЦИЯ DWM" : L"DWM COMPOSITION";
+        case AttributionTag::EXTERNAL_CONTENTION: return ru ? L"ВНЕШНИЕ КОНФЛИКТЫ" : L"EXTERNAL CONTENTION";
         case AttributionTag::UNKNOWN:
-        default:                                  return L"UNKNOWN";
+        default:                                  return ru ? L"НЕИЗВЕСТНО" : L"UNKNOWN";
     }
 }
 

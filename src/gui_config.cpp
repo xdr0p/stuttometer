@@ -1,4 +1,5 @@
 #include "stuttometer/gui_config.hpp"
+#include "stuttometer/internal/i18n.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/trigger_engine.hpp"
 
@@ -125,6 +126,7 @@ nlohmann::json serialize_gui_settings_to_json(
     j["last_target_process"] = last_target_process;
     j["browsed_target_process_name"] = browsed_target_process_name;
     j["ui_scale"] = config.ui_scale;
+    j["ui_language"] = config.ui_language;
 
     return j;
 }
@@ -333,6 +335,15 @@ void deserialize_gui_settings_from_json(
         } else {
             out_config.ui_scale = 1.0;
         }
+
+        out_config.ui_language = i18n::detect_system_language();
+        if (j.contains("ui_language") && j["ui_language"].is_string()) {
+            const std::string lang = j["ui_language"].get<std::string>();
+            if (i18n::set_language(lang)) {
+                out_config.ui_language = lang;
+            }
+        }
+        i18n::set_language(out_config.ui_language);
 
         // Authoritative preset evaluation and demotion
         if (version >= 2 && out_config.detection_preset != DetectionPreset::CUSTOM) {

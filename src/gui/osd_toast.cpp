@@ -4,6 +4,7 @@
 #include "gui_string_utils.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
+#include "stuttometer/internal/i18n.hpp"
 
 #include <mutex>
 #include <algorithm>
@@ -198,7 +199,7 @@ bool OsdToast::create(HINSTANCE hInst) noexcept {
         hwnd_ = CreateWindowExW(
             exStyle,
             OSD_CLASS_NAME,
-            L"StuttometerOSDToast",
+            i18n::t("osd.class_name").c_str(),
             style,
             0, 0, 0, 0,
             nullptr, nullptr, hInst, this
@@ -256,21 +257,21 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
         current_data_.trigger = report.trigger;
 
         if (report.redacted) {
-            current_data_.process_name = "Process_REDACTED";
+            current_data_.process_name = utf16_to_utf8(i18n::t("proc.redacted"));
         } else if (!report.target_process.empty()) {
             current_data_.process_name = report.target_process;
         } else if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
-            current_data_.process_name = "System Audio";
+            current_data_.process_name = utf16_to_utf8(i18n::t("proc.system_audio"));
         } else if (report.trigger.source == TriggerSource::DWM_GLITCH) {
-            current_data_.process_name = "Desktop (DWM)";
+            current_data_.process_name = utf16_to_utf8(i18n::t("proc.desktop_dwm"));
         } else {
-            current_data_.process_name = "System-Wide";
+            current_data_.process_name = utf16_to_utf8(i18n::t("proc.system_wide"));
         }
 
         if (report.redacted || report.attribution_redacted) {
             current_data_.culprit = get_redacted_module_name(report.attribution_process, true);
         } else {
-            current_data_.culprit = report.attribution_process.empty() ? "Unattributed" : report.attribution_process;
+            current_data_.culprit = report.attribution_process;
         }
 
         if (!report.diagnoses.empty()) {
@@ -283,7 +284,7 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
             current_data_.summary = std::move(sum);
         } else {
             current_data_.confidence = 0.0;
-            current_data_.summary = "No diagnosis hypothesis";
+            current_data_.summary = utf16_to_utf8(i18n::t("osd.no_hypothesis"));
         }
 
         display_duration_ms_ = duration_ms > 0 ? duration_ms : 3500;
@@ -458,11 +459,17 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         std::wstring callout_str;
         if (current_data_.source == TriggerSource::AUDIO_GLITCH) {
             uint32_t cnt = current_data_.glitch_count > 0 ? current_data_.glitch_count : 1;
-            callout_str = L"AUDIO GLITCH (x" + std::to_wstring(cnt) + L")";
+            std::wstring tpl = i18n::t("osd.audio_glitch");
+            size_t pos = tpl.find(L"{count}");
+            if (pos != std::wstring::npos) tpl.replace(pos, 7, std::to_wstring(cnt));
+            callout_str = tpl;
         } else {
-            std::wstringstream dss;
-            dss << std::fixed << std::setprecision(1) << current_data_.duration_ms << L" ms STUTTER";
-            callout_str = dss.str();
+            std::wstring tpl = i18n::t("osd.stutter_ms");
+            wchar_t ms_buf[32]{};
+            wfmt(ms_buf, L"%.1f", current_data_.duration_ms);
+            size_t pos = tpl.find(L"{ms}");
+            if (pos != std::wstring::npos) tpl.replace(pos, 4, ms_buf);
+            callout_str = tpl;
         }
 
         SetTextColor(mem_dc, col_severity);
@@ -474,8 +481,8 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         SetTextColor(mem_dc, col_text_sec);
 
         std::wstring diag_w;
-        if (!current_data_.culprit.empty() && current_data_.culprit != "Unattributed") {
-            diag_w = utf8_to_wide(current_data_.culprit) + L": ";
+        if (!current_data_.culprit.empty()) {
+            diag_w = utf8_to_wide(current_data_.culprit) + i18n::t("osd.culprit_sep");
         }
         diag_w += utf8_to_wide(current_data_.summary);
 
@@ -491,9 +498,10 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         DrawTextW(mem_dc, attr_tag.c_str(), -1, &rc_tag, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
         if (current_data_.confidence > 0.0) {
-            std::wstringstream css;
-            css << std::fixed << std::setprecision(0) << std::round(current_data_.confidence * 100.0) << L"% CONF";
-            std::wstring conf_str = css.str();
+            std::wstring tpl = i18n::t("osd.confidence");
+            size_t pos = tpl.find(L"{pct}");
+            if (pos != std::wstring::npos) tpl.replace(pos, 5, std::to_wstring(static_cast<int>(std::round(current_data_.confidence * 100.0))));
+            std::wstring conf_str = tpl;
 
             SetTextColor(mem_dc, col_text_sec);
             RECT rc_conf = { width - pad_right - conf_w, r3_top, width - pad_right, r3_bot };
