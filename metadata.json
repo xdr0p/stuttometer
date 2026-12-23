@@ -1,0 +1,5 @@
+{
+  "name": "Stuttometer",
+  "description": "Real-time micro-stutter, frame pacing, and audio-glitch diagnostic dashboard ported from the Stuttometer ETW utility.",
+  "requestFramePermissions": []
+}
