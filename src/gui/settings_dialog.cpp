@@ -1,3 +1,4 @@
+#include "gui_language.hpp"
 #include "settings_dialog.hpp"
 #include "theme.hpp"
 #include "gui_state.hpp"
@@ -86,9 +87,9 @@ static SettingsDialogFonts create_settings_dialog_fonts(UINT dpi) noexcept {
     const int scale_ui    = scale_px(14, dpi);
     const int scale_ui_sm = scale_px(12, dpi);
     SettingsDialogFonts f;
-    f.ui         = CreateFontW(scale_ui, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    f.ui_bold    = CreateFontW(scale_ui, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    f.ui_sm_bold = CreateFontW(scale_ui_sm, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    f.ui         = CreateFontW(scale_ui, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, STUTTO_TEXT(L"Segoe UI", L"Microsoft YaHei UI"));
+    f.ui_bold    = CreateFontW(scale_ui, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, STUTTO_TEXT(L"Segoe UI", L"Microsoft YaHei UI"));
+    f.ui_sm_bold = CreateFontW(scale_ui_sm, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, STUTTO_TEXT(L"Segoe UI", L"Microsoft YaHei UI"));
     return f;
 }
 
@@ -354,13 +355,13 @@ static LRESULT CALLBACK SettingsHotkeySubclassProc(HWND hwnd, UINT uMsg, WPARAM 
             bool is_f_key = (vk >= VK_F1 && vk <= VK_F24) || vk == VK_PAUSE || vk == VK_SCROLL || vk == VK_INSERT;
 
             if ((vk == VK_F1 || vk == VK_F5 || vk == VK_F10) && !ctrl_down && !alt_down && !shift_down) {
-                SetWindowTextW(hwnd, L"Ctrl/Alt + [Key]");
+                SetWindowTextW(hwnd, STUTTO_TEXT(L"Ctrl/Alt + [Key]", L"Ctrl/Alt + [按键]"));
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
 
             if (!ctrl_down && !alt_down && !is_f_key) {
-                SetWindowTextW(hwnd, L"Ctrl/Alt + [Key]");
+                SetWindowTextW(hwnd, STUTTO_TEXT(L"Ctrl/Alt + [Key]", L"Ctrl/Alt + [按键]"));
                 apply_edit_centered_padding(hwnd);
                 return 0;
             }
@@ -441,16 +442,16 @@ static void update_settings_dependencies(SettingsDialogState* state) {
     EnableWindow(state->h_edit_judder_min_alt, enable_judder_alt);
 
     if (mode == FrameTriggerMode::STATIC_ONLY) {
-        SetWindowTextW(state->h_lbl_profile_hint, L"(N/A in Static Only mode)");
+        SetWindowTextW(state->h_lbl_profile_hint, STUTTO_TEXT(L"(N/A in Static Only mode)", L"（仅固定模式下不可用）"));
     } else if (state->current_profile == PacingProfile::CUSTOM) {
         if (!state->advanced_unlocked) {
-            SetWindowTextW(state->h_lbl_profile_hint, L"Custom profile active - click 'Unlock Advanced Settings' below to edit");
+            SetWindowTextW(state->h_lbl_profile_hint, STUTTO_TEXT(L"Custom profile active - click 'Unlock Advanced Settings' below to edit", L"自定义方案已启用，点击下方“解锁高级设置”即可编辑"));
         } else {
             SetWindowTextW(state->h_lbl_profile_hint, L"");
         }
     } else {
         if (state->advanced_unlocked) {
-            SetWindowTextW(state->h_lbl_profile_hint, L"Preset locked - select Custom to edit (manual edits demote preset to Custom)");
+            SetWindowTextW(state->h_lbl_profile_hint, STUTTO_TEXT(L"Preset locked - select Custom to edit (manual edits demote preset to Custom)", L"预设已锁定，选择“自定义”即可编辑"));
         } else {
             SetWindowTextW(state->h_lbl_profile_hint, L"");
         }
@@ -467,8 +468,8 @@ static void toggle_advanced_settings(HWND hwnd, SettingsDialogState* state) {
     if (!state) return;
     if (!state->advanced_unlocked) {
         int res = show_centered_message_box(hwnd,
-            L"Modifying ETW provider tiers, buffer capacities, frame pacing triggers, or anomaly thresholds can impact diagnostic accuracy, memory consumption, or ETW tracing overhead.\n\nAre you sure you want to unlock advanced settings?",
-            L"Advanced Settings Safeguard",
+            STUTTO_TEXT(L"Modifying ETW provider tiers, buffer capacities, frame pacing triggers, or anomaly thresholds can impact diagnostic accuracy, memory consumption, or ETW tracing overhead.\n\nAre you sure you want to unlock advanced settings?", L"修改 ETW 采集级别、缓冲容量、帧间隔触发条件或异常阈值可能影响诊断准确性、内存占用和跟踪开销。\n\n确定解锁高级设置吗？"),
+            STUTTO_TEXT(L"Advanced Settings Safeguard", L"高级设置保护"),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
         if (!IsWindow(hwnd)) return;
         state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -638,14 +639,14 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     HFONT f_bold = state->font_ui_bold ? state->font_ui_bold : g_font_ui_bold;
     HFONT old_font = (HFONT)SelectObject(hdc, f_bold);
 
-    const wchar_t* txt_snd = L"Enable Sound Cues";
-    const wchar_t* txt_rd = L"Redact Personal Info (usernames & paths)";
-    const wchar_t* txt_aud = L"Enable Audio Glitch Trigger";
-    const wchar_t* txt_as = L"Auto-save Reports";
-    const wchar_t* txt_osd = L"Enable In-Game OSD Toast";
-    const wchar_t* txt_adv = L"Unlock Advanced Settings";
-    const wchar_t* txt_jud = L"Enable Presentation Judder Detection";
-    const wchar_t* txt_sal = L"Suppress Loading / Transition Stutters (OSD & Benchmark)";
+    const wchar_t* txt_snd = STUTTO_TEXT(L"Enable Sound Cues", L"启用提示音");
+    const wchar_t* txt_rd = STUTTO_TEXT(L"Redact Personal Info (usernames & paths)", L"隐藏个人信息（用户名和路径）");
+    const wchar_t* txt_aud = STUTTO_TEXT(L"Enable Audio Glitch Trigger", L"音频异常时触发采集");
+    const wchar_t* txt_as = STUTTO_TEXT(L"Auto-save Reports", L"自动保存报告");
+    const wchar_t* txt_osd = STUTTO_TEXT(L"Enable In-Game OSD Toast", L"启用游戏内浮窗提示");
+    const wchar_t* txt_adv = STUTTO_TEXT(L"Unlock Advanced Settings", L"解锁高级设置");
+    const wchar_t* txt_jud = STUTTO_TEXT(L"Enable Presentation Judder Detection", L"检测帧呈现抖动");
+    const wchar_t* txt_sal = STUTTO_TEXT(L"Suppress Loading / Transition Stutters (OSD & Benchmark)", L"浮窗和统计忽略加载及切换时的卡顿");
 
     SIZE sz_snd{}, sz_rd{}, sz_aud{}, sz_as{}, sz_osd{}, sz_adv{}, sz_jud{}, sz_sal{};
     GetTextExtentPoint32W(hdc, txt_snd, static_cast<int>(wcslen(txt_snd)), &sz_snd);
@@ -686,7 +687,7 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     MoveWindow(state->h_edit_auto_save, edit_as_x, L.r6_y - sy, edit_as_w, L.ctrl_h, TRUE);
     RECT rc_as = { scale_px(4, dpi), scale_px(3, dpi), edit_as_w - scale_px(4, dpi), L.ctrl_h };
     SendMessageW(state->h_edit_auto_save, EM_SETRECTNP, 0, (LPARAM)&rc_as);
-    SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)L"Default: %LOCALAPPDATA%\\Stuttometer\\Reports");
+    SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)STUTTO_TEXT(L"Default: %LOCALAPPDATA%\\Stuttometer\\Reports", L"默认 %LOCALAPPDATA%\\Stuttometer\\Reports"));
     MoveWindow(state->h_btn_browse_auto_save, edit_as_x + edit_as_w + scale_px(8, dpi), L.r6_y - sy, browse_w, L.ctrl_h, TRUE);
 
     MoveWindow(state->h_chk_osd, L.c1_x + scale_px(14, dpi), L.r7_osd_y - sy + (L.ctrl_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
@@ -788,8 +789,8 @@ static void apply_profile_edit_texts(SettingsDialogState* state, PacingProfile p
     if (!state) return;
     wchar_t sm_buf[32]{}, md_buf[32]{};
     if (profile == PacingProfile::AUTO_ADAPTIVE) {
-        SetWindowTextW(state->h_edit_spike_mult, L"Auto");
-        SetWindowTextW(state->h_edit_min_delta, L"Auto");
+        SetWindowTextW(state->h_edit_spike_mult, STUTTO_TEXT(L"Auto", L"自动"));
+        SetWindowTextW(state->h_edit_min_delta, STUTTO_TEXT(L"Auto", L"自动"));
     } else if (profile == PacingProfile::HIGH_REFRESH) {
         swprintf_s(sm_buf, L"%.1f", HIGH_REFRESH_SPIKE_MULTIPLIER);
         swprintf_s(md_buf, L"%.1f", HIGH_REFRESH_MIN_DELTA_MS);
@@ -829,40 +830,40 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, COLOR_TEXT_PRI);
 
     RECT t1 = { L.c1_x + scale_px(14, dpi), L.c1_y + L.scale_y(6), L.c1_x + L.c1_w, L.c1_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"General Preferences", -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"General Preferences", L"常规设置"), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT t3 = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(6), L.c3_x + L.c3_w, L.c3_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"Advanced Engine & Buffer Tuning", -1, &t3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Advanced Engine & Buffer Tuning", L"高级引擎与缓冲区设置"), -1, &t3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT t2 = { L.c2_x + scale_px(14, dpi), L.c2_y + L.scale_y(6), L.c2_x + L.c2_w, L.c2_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"Frame Pacing & Judder Triggers", -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Frame Pacing & Judder Triggers", L"帧间隔与抖动触发条件"), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT t4 = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(6), L.c4_x + L.c4_w, L.c4_y + L.scale_y(24) };
-    DrawTextW(mem_dc, L"Kernel & System Anomaly Thresholds", -1, &t4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Kernel & System Anomaly Thresholds", L"内核与系统异常阈值"), -1, &t4, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Card 1 Labels (General Preferences)
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
 
     RECT rc_lbl_hk = { L.c1_x + scale_px(14, dpi), L.r1_y, L.c1_x + scale_px(135, dpi), L.r1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Capture Hotkey:", -1, &rc_lbl_hk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Capture Hotkey:", L"采集快捷键："), -1, &rc_lbl_hk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     RECT rc_lbl_scale = { L.c1_x + scale_px(258, dpi), L.r1_y, L.c1_x + scale_px(300, dpi), L.r1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Scale:", -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Enable Sound Cues", -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Redact Personal Info (usernames & paths)", -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Enable Audio Glitch Trigger", -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    DrawTextW(mem_dc, L"Auto-save Reports", -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Scale:", L"缩放："), -1, &rc_lbl_scale, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Enable Sound Cues", L"启用提示音"), -1, &state->rc_lbl_snd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Redact Personal Info (usernames & paths)", L"隐藏个人信息（用户名和路径）"), -1, &state->rc_lbl_rd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Enable Audio Glitch Trigger", L"音频异常时触发采集"), -1, &state->rc_lbl_aud, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Auto-save Reports", L"自动保存报告"), -1, &state->rc_lbl_auto_save, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     const bool auto_save_enabled = (SendMessageW(state->h_chk_auto_save, BM_GETCHECK, 0, 0) == BST_CHECKED);
     SetTextColor(mem_dc, auto_save_enabled ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED);
     RECT rc_lbl_as_mode = { L.c1_x + scale_px(196, dpi), L.r5_y, L.c1_x + scale_px(248, dpi), L.r5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Format:", -1, &rc_lbl_as_mode, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Format:", L"格式："), -1, &rc_lbl_as_mode, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     RECT rc_lbl_as_dir = { L.c1_x + scale_px(32, dpi), L.r6_y, L.c1_x + scale_px(135, dpi), L.r6_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Output Folder:", -1, &rc_lbl_as_dir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Output Folder:", L"输出目录："), -1, &rc_lbl_as_dir, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Enable In-Game OSD Toast", -1, &state->rc_lbl_osd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Enable In-Game OSD Toast", L"启用游戏内浮窗提示"), -1, &state->rc_lbl_osd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_pos = { L.c1_x + scale_px(220, dpi), L.r7_osd_y, L.c1_x + scale_px(276, dpi), L.r7_osd_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Position:", -1, &rc_lbl_pos, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Position:", L"位置："), -1, &rc_lbl_pos, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 3 Labels (Advanced Engine & Buffer Tuning)
     COLORREF adv_lbl_color = state->advanced_unlocked ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
@@ -870,27 +871,27 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, adv_lbl_color);
 
     RECT rc_lbl_tier = { L.c3_x + scale_px(14, dpi), L.r10_y, L.c3_x + scale_px(136, dpi), L.r10_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Provider Tier:", -1, &rc_lbl_tier, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Provider Tier:", L"采集级别："), -1, &rc_lbl_tier, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_buf = { L.c3_x + scale_px(14, dpi), L.r11_y, L.c3_x + scale_px(136, dpi), L.r11_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Buffer Capacity:", -1, &rc_lbl_buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Buffer Capacity:", L"缓冲容量："), -1, &rc_lbl_buf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui_sm_bold);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
     RECT rc_sub_win = { L.c3_x + scale_px(14, dpi), L.c3_y + L.scale_y(100), L.c3_x + L.c3_w, L.c3_y + L.scale_y(116) };
-    DrawTextW(mem_dc, L"Event Capture Windows", -1, &rc_sub_win, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Event Capture Windows", L"事件采集窗口"), -1, &rc_sub_win, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
 
     RECT rc_lbl_pre = { L.c3_x + scale_px(14, dpi), L.r12_y, L.c3_x + scale_px(136, dpi), L.r12_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Pre-Event Window:", -1, &rc_lbl_pre, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Pre-Event Window:", L"事件前时长："), -1, &rc_lbl_pre, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_post = { L.c3_x + scale_px(14, dpi), L.r13_y, L.c3_x + scale_px(136, dpi), L.r13_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Post-Event Window:", -1, &rc_lbl_post, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Post-Event Window:", L"事件后时长："), -1, &rc_lbl_post, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_cd = { L.c3_x + scale_px(14, dpi), L.r14_y, L.c3_x + scale_px(136, dpi), L.r14_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Trigger Cooldown:", -1, &rc_lbl_cd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Trigger Cooldown:", L"触发冷却："), -1, &rc_lbl_cd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
@@ -908,11 +909,11 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
 
     RECT rc_lbl_preset = { L.c2_x + scale_px(14, dpi), L.p0_y, L.c2_x + scale_px(130, dpi), L.p0_y + L.ctrl_h };
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Detection Preset:", -1, &rc_lbl_preset, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Detection Preset:", L"检测预设："), -1, &rc_lbl_preset, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_tm = { L.c2_x + scale_px(14, dpi), L.p1_y, L.c2_x + scale_px(130, dpi), L.p1_y + L.ctrl_h };
     SetTextColor(mem_dc, adv_lbl_color);
-    DrawTextW(mem_dc, L"Trigger Mode:", -1, &rc_lbl_tm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Trigger Mode:", L"触发模式："), -1, &rc_lbl_tm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     int tm_sel_paint = static_cast<int>(SendMessageW(state->h_combo_trig_mode, CB_GETCURSEL, 0, 0));
     FrameTriggerMode mode_paint = (tm_sel_paint == 1) ? FrameTriggerMode::DYNAMIC_ONLY : ((tm_sel_paint == 2) ? FrameTriggerMode::STATIC_ONLY : FrameTriggerMode::HYBRID);
@@ -920,11 +921,11 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     COLORREF prof_lbl_color = (mode_paint != FrameTriggerMode::STATIC_ONLY) ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
     SetTextColor(mem_dc, prof_lbl_color);
     RECT rc_lbl_prof = { L.c2_x + scale_px(14, dpi), L.p2_y, L.c2_x + scale_px(130, dpi), L.p2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Sensitivity Profile:", -1, &rc_lbl_prof, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Sensitivity Profile:", L"灵敏度方案："), -1, &rc_lbl_prof, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SetTextColor(mem_dc, adv_lbl_color);
     RECT rc_lbl_fps = { L.c2_x + scale_px(14, dpi), L.p3_y, L.c2_x + scale_px(130, dpi), L.p3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Target FPS Floor:", -1, &rc_lbl_fps, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Target FPS Floor:", L"帧率下限："), -1, &rc_lbl_fps, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     RECT rc_lbl_fps_unit = { L.c2_x + scale_px(190, dpi), L.p3_y, L.c2_x + L.c2_w - scale_px(14, dpi), L.p3_y + L.ctrl_h };
@@ -940,7 +941,7 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
         w_fps_cur = w_fps_cur.substr(cur_start, cur_end - cur_start + 1);
     }
 
-    bool is_auto = (w_fps_cur.empty() || _wcsicmp(w_fps_cur.c_str(), L"Auto") == 0);
+    bool is_auto = (w_fps_cur.empty() || _wcsicmp(w_fps_cur.c_str(), L"Auto") == 0 || wcscmp(w_fps_cur.c_str(), STUTTO_TEXT(L"Auto", L"自动")) == 0);
     if (is_auto) {
         SetTextColor(mem_dc, COLOR_TEXT_MUTED);
         wchar_t hint_str[128]{};
@@ -948,9 +949,9 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
             ? static_cast<int>(std::round(state->detected_display.refresh_rate_hz))
             : 60;
         if (state->target_pid != 0) {
-            swprintf_s(hint_str, L"Auto (Target display: %d Hz)", hz);
+            swprintf_s(hint_str, STUTTO_TEXT(L"Auto (Target display: %d Hz)", L"自动（目标屏幕 %d Hz）"), hz);
         } else {
-            swprintf_s(hint_str, L"Auto (Primary display: %d Hz)", hz);
+            swprintf_s(hint_str, STUTTO_TEXT(L"Auto (Primary display: %d Hz)", L"自动（主屏幕 %d Hz）"), hz);
         }
         DrawTextW(mem_dc, hint_str, -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     } else {
@@ -963,10 +964,10 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
             : wcstod(w_fps_chk.c_str(), &end_chk);
         if (target_fps_val > 83.0) {
             SetTextColor(mem_dc, COLOR_TEXT_MUTED);
-            DrawTextW(mem_dc, L"10 \u2013 500 FPS (High floor: high sensitivity)", -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(mem_dc, STUTTO_TEXT(L"10 \u2013 500 FPS (High floor: high sensitivity)", L"10 至 500 FPS（越高越灵敏）"), -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         } else {
             SetTextColor(mem_dc, COLOR_TEXT_MUTED);
-            DrawTextW(mem_dc, L"10 \u2013 500 FPS (Manual floor)", -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(mem_dc, STUTTO_TEXT(L"10 \u2013 500 FPS (Manual floor)", L"10 至 500 FPS（手动）"), -1, &rc_lbl_fps_unit, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
     }
 
@@ -975,10 +976,10 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, spike_lbl_col);
 
     RECT rc_lbl_sm = { L.c2_x + scale_px(14, dpi), L.p4_y, L.sm_edit_x - scale_px(4, dpi), L.p4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Spike Multiplier:", -1, &rc_lbl_sm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Spike Multiplier:", L"峰值倍数："), -1, &rc_lbl_sm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_md = { L.c2_x + scale_px(234, dpi), L.p4_y, L.md_edit_x - scale_px(4, dpi), L.p4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Min Spike Delta:", -1, &rc_lbl_md, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Min Spike Delta:", L"最小增幅："), -1, &rc_lbl_md, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
@@ -990,14 +991,14 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
-    DrawTextW(mem_dc, L"Enable Judder Detection", -1, &state->rc_lbl_judder, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Enable Judder Detection", L"启用抖动检测"), -1, &state->rc_lbl_judder, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     COLORREF jud_lbl_col = (state->advanced_unlocked && state->current_preset == DetectionPreset::CUSTOM && (SendMessageW(state->h_chk_judder, BM_GETCHECK, 0, 0) == BST_CHECKED)) ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, jud_lbl_col);
 
     RECT rc_lbl_jalt = { L.c2_x + scale_px(234, dpi), L.p6_jud_y, L.j_edit_x - scale_px(4, dpi), L.p6_jud_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Min Alternations:", -1, &rc_lbl_jalt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Min Alternations:", L"最少交替次数："), -1, &rc_lbl_jalt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, f_ui);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
@@ -1006,17 +1007,17 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-    DrawTextW(mem_dc, L"Suppress Loading / Transition Stutters (OSD & Benchmark)", -1, &state->rc_lbl_transition_salience, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Suppress Loading / Transition Stutters (OSD & Benchmark)", L"浮窗和统计忽略加载及切换时的卡顿"), -1, &state->rc_lbl_transition_salience, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 4 Labels (Kernel & System Anomaly Thresholds)
     SelectObject(mem_dc, f_ui_sm_bold);
     SetTextColor(mem_dc, COLOR_TEXT_MUTED);
 
     RECT rc_sub_cpu = { L.c4_x + scale_px(14, dpi), L.c4_y + L.scale_y(30), L.c4_x + scale_px(220, dpi), L.c4_y + L.scale_y(46) };
-    DrawTextW(mem_dc, L"CPU & GPU Pipeline", -1, &rc_sub_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"CPU & GPU Pipeline", L"CPU 与 GPU 流水线"), -1, &rc_sub_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     RECT rc_sub_mem = { L.c4_x + scale_px(234, dpi), L.c4_y + L.scale_y(30), L.c4_x + L.c4_w - scale_px(14, dpi), L.c4_y + L.scale_y(46) };
-    DrawTextW(mem_dc, L"Memory & Storage", -1, &rc_sub_mem, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Memory & Storage", L"内存与存储"), -1, &rc_sub_mem, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(mem_dc, f_ui_bold);
     SetTextColor(mem_dc, adv_lbl_color);
@@ -1026,38 +1027,38 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     int col1_lbl_w = scale_px(116, dpi);
 
     RECT rc_lbl_dpc = { col1_lbl_x, L.k1_y, col1_lbl_x + col1_lbl_w, L.k1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Driver DPC Spike:", -1, &rc_lbl_dpc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Driver DPC Spike:", L"驱动 DPC 峰值："), -1, &rc_lbl_dpc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_isr = { col1_lbl_x, L.k2_y, col1_lbl_x + col1_lbl_w, L.k2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Driver ISR Spike:", -1, &rc_lbl_isr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Driver ISR Spike:", L"驱动 ISR 峰值："), -1, &rc_lbl_isr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_cs = { col1_lbl_x, L.k3_y, col1_lbl_x + col1_lbl_w, L.k3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"CSwitch Preempt:", -1, &rc_lbl_cs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"CSwitch Preempt:", L"线程抢占："), -1, &rc_lbl_cs, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_smi = { col1_lbl_x, L.k4_y, col1_lbl_x + col1_lbl_w, L.k4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Hardware SMI Gap:", -1, &rc_lbl_smi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Hardware SMI Gap:", L"硬件 SMI 间隔："), -1, &rc_lbl_smi, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_d3d12 = { col1_lbl_x, L.k5_y, col1_lbl_x + col1_lbl_w, L.k5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"D3D12 PSO Compile:", -1, &rc_lbl_d3d12, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"D3D12 PSO Compile:", L"D3D12 PSO 编译："), -1, &rc_lbl_d3d12, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Right Sub-Column Labels (Memory & Storage)
     int col2_lbl_x = L.c4_x + scale_px(234, dpi);
     int col2_lbl_w = scale_px(116, dpi);
 
     RECT rc_lbl_disk = { col2_lbl_x, L.k1_y, col2_lbl_x + col2_lbl_w, L.k1_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Disk Latency Stall:", -1, &rc_lbl_disk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Disk Latency Stall:", L"磁盘延迟："), -1, &rc_lbl_disk, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_mem_alloc = { col2_lbl_x, L.k2_y, col2_lbl_x + col2_lbl_w, L.k2_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"VirtualAlloc Stall:", -1, &rc_lbl_mem_alloc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"VirtualAlloc Stall:", L"虚拟内存分配："), -1, &rc_lbl_mem_alloc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_mem_trim = { col2_lbl_x, L.k3_y, col2_lbl_x + col2_lbl_w, L.k3_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"WorkingSet Trim:", -1, &rc_lbl_mem_trim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"WorkingSet Trim:", L"工作集缩减："), -1, &rc_lbl_mem_trim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_mem_phys = { col2_lbl_x, L.k4_y, col2_lbl_x + col2_lbl_w, L.k4_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"Physical MDL Stall:", -1, &rc_lbl_mem_phys, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"Physical MDL Stall:", L"物理内存锁定："), -1, &rc_lbl_mem_phys, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     RECT rc_lbl_vram = { col2_lbl_x, L.k5_y, col2_lbl_x + col2_lbl_w, L.k5_y + L.ctrl_h };
-    DrawTextW(mem_dc, L"VRAM Demoted Limit:", -1, &rc_lbl_vram, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(mem_dc, STUTTO_TEXT(L"VRAM Demoted Limit:", L"显存降级上限："), -1, &rc_lbl_vram, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Unit Labels
     SelectObject(mem_dc, f_ui);
@@ -1318,7 +1319,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             int scale_idx = (g_settings_config.ui_scale >= 1.375) ? 2 : ((g_settings_config.ui_scale >= 1.125) ? 1 : 0);
             state->h_combo_ui_scale = create_dropdown(hContent, IDC_SET_COMBO_UI_SCALE,
-                { L"Small (100%)", L"Medium (125%)", L"Large (150%)" }, scale_idx);
+                { STUTTO_TEXT(L"Small (100%)", L"小 (100%)"), STUTTO_TEXT(L"Medium (125%)", L"中 (125%)"), STUTTO_TEXT(L"Large (150%)", L"大 (150%)") }, scale_idx);
 
             state->h_chk_sound     = create_checkbox(hContent, IDC_SET_CHK_SOUND,     g_sound_cues_enabled);
             state->h_chk_redact    = create_checkbox(hContent, IDC_SET_CHK_REDACT,    g_settings_config.redact);
@@ -1327,7 +1328,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             int as_mode_idx = (g_settings_config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE) ? 1 : 0;
             state->h_combo_auto_save_mode = create_dropdown(hContent, IDC_SET_COMBO_AUTO_SAVE_MODE,
-                { L"Per-Trigger (JSON+CSV)", L"Session Bundle (JSONL)" },
+                { STUTTO_TEXT(L"Per-Trigger (JSON+CSV)", L"按事件 (JSON+CSV)"), STUTTO_TEXT(L"Session Bundle (JSONL)", L"按会话 (JSONL)") },
                 as_mode_idx);
 
             state->h_edit_auto_save = CreateWindowExW(0, L"EDIT", g_settings_config.output_dir.c_str(),
@@ -1335,15 +1336,15 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 0, 0, 0, 0, hContent, (HMENU)(INT_PTR)IDC_SET_EDIT_AUTO_SAVE, NULL, NULL);
             SendMessageW(state->h_edit_auto_save, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SetWindowSubclass(state->h_edit_auto_save, EditCenteredSubclassProc, IDC_SET_EDIT_AUTO_SAVE, 0);
-            SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)L"Default: %LOCALAPPDATA%\\Stuttometer\\Reports");
+            SendMessageW(state->h_edit_auto_save, EM_SETCUEBANNER, (WPARAM)FALSE, (LPARAM)STUTTO_TEXT(L"Default: %LOCALAPPDATA%\\Stuttometer\\Reports", L"默认 %LOCALAPPDATA%\\Stuttometer\\Reports"));
 
-            state->h_btn_browse_auto_save = create_owner_button(hContent, IDC_SET_BTN_BROWSE_AUTO_SAVE, L"Browse", BtnStyle::QuickAction, true);
+            state->h_btn_browse_auto_save = create_owner_button(hContent, IDC_SET_BTN_BROWSE_AUTO_SAVE, STUTTO_TEXT(L"Browse", L"浏览"), BtnStyle::QuickAction, true);
 
             state->h_chk_osd = create_checkbox(hContent, IDC_SET_CHK_OSD, g_settings_config.enable_osd);
 
             int osd_pos_idx = static_cast<int>(g_settings_config.osd_position);
             state->h_combo_osd_pos = create_dropdown(hContent, IDC_SET_COMBO_OSD_POS,
-                { L"Top-Right", L"Bottom-Right", L"Top-Left", L"Bottom-Left" },
+                { STUTTO_TEXT(L"Top-Right", L"右上角"), STUTTO_TEXT(L"Bottom-Right", L"右下角"), STUTTO_TEXT(L"Top-Left", L"左上角"), STUTTO_TEXT(L"Bottom-Left", L"左下角") },
                 (osd_pos_idx >= 0 && osd_pos_idx <= 3) ? osd_pos_idx : 0);
 
             state->h_chk_advanced = create_checkbox(hwnd, IDC_SET_CHK_ADVANCED, state->advanced_unlocked);
@@ -1353,9 +1354,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_tier, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SendMessageW(state->h_combo_tier, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_tier, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Standard (Recommended)");
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Full (adds Context Switch)");
-            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)L"Minimal (DXGI Present only)");
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Standard (Recommended)", L"标准（推荐）"));
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Full (adds Context Switch)", L"完整（含上下文切换）"));
+            SendMessageW(state->h_combo_tier, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Minimal (DXGI Present only)", L"精简（仅 DXGI Present）"));
             // Legacy "extended" is normalized to canonical "full" on settings load.
             int tier_sel = stuttometer::is_full_provider_tier(g_settings_config.provider_tier)
                 ? 1
@@ -1381,11 +1382,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             struct BufOption { const wchar_t* label; uint32_t slots; };
             BufOption buf_opts[] = {
-                { L"65,536 slots (~4 MB RAM)", MIN_BUFFER_SLOTS },
-                { L"131,072 slots (~8 MB RAM)", 131072 },
-                { L"262,144 slots (~16 MB RAM) [Default]", DEFAULT_BUFFER_SLOTS },
-                { L"524,288 slots (~33 MB RAM)", 524288 },
-                { L"1,048,576 slots (~67 MB RAM)", MAX_BUFFER_SLOTS }
+                { STUTTO_TEXT(L"65,536 slots (~4 MB RAM)", L"65,536 条（约 4 MB）"), MIN_BUFFER_SLOTS },
+                { STUTTO_TEXT(L"131,072 slots (~8 MB RAM)", L"131,072 条（约 8 MB）"), 131072 },
+                { STUTTO_TEXT(L"262,144 slots (~16 MB RAM) [Default]", L"262,144 条（约 16 MB）[默认]"), DEFAULT_BUFFER_SLOTS },
+                { STUTTO_TEXT(L"524,288 slots (~33 MB RAM)", L"524,288 条（约 33 MB）"), 524288 },
+                { STUTTO_TEXT(L"1,048,576 slots (~67 MB RAM)", L"1,048,576 条（约 67 MB）"), MAX_BUFFER_SLOTS }
             };
             int buf_sel_idx = 2;
             for (int i = 0; i < 5; ++i) {
@@ -1425,11 +1426,11 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_preset, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SendMessageW(state->h_combo_preset, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_preset, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Balanced (General Gaming)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Competitive (High Refresh / Esports)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Conservative (High Floor / Minimal Alerts)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Forensic (Full Micro-Stutter Analysis)");
-            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)L"Custom");
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Balanced (General Gaming)", L"均衡（普通游戏）"));
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Competitive (High Refresh / Esports)", L"竞技（高刷新率 / 电竞）"));
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Conservative (High Floor / Minimal Alerts)", L"保守（减少提醒）"));
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Forensic (Full Micro-Stutter Analysis)", L"取证（完整微卡顿分析）"));
+            SendMessageW(state->h_combo_preset, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Custom", L"自定义"));
 
             state->current_preset = g_settings_config.detection_preset;
             int preset_idx = static_cast<int>(state->current_preset);
@@ -1442,9 +1443,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_trig_mode, WM_SETFONT, (WPARAM)f_ui, TRUE);
             SendMessageW(state->h_combo_trig_mode, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_trig_mode, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
-            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)L"Hybrid (Relative + Judder) [Default]");
-            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)L"Dynamic Only (Relative & Judder)");
-            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)L"Static FPS Floor Only");
+            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Hybrid (Relative + Judder) [Default]", L"混合（相对峰值 + 抖动）[默认]"));
+            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Dynamic Only (Relative & Judder)", L"仅动态（相对峰值和抖动）"));
+            SendMessageW(state->h_combo_trig_mode, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Static FPS Floor Only", L"仅固定帧率下限"));
             int tm_sel = (g_settings_config.frame_trigger_mode == FrameTriggerMode::DYNAMIC_ONLY) ? 1 : ((g_settings_config.frame_trigger_mode == FrameTriggerMode::STATIC_ONLY) ? 2 : 0);
             SendMessageW(state->h_combo_trig_mode, CB_SETCURSEL, tm_sel, 0);
             apply_control_dark_theme(state->h_combo_trig_mode);
@@ -1455,14 +1456,14 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_combo_pacing_profile, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_px(20, state->dpi));
             SendMessageW(state->h_combo_pacing_profile, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_px(22, state->dpi));
             wchar_t hr_label[96]{}, cons_label[96]{};
-            swprintf_s(hr_label, L"High-Refresh / Low-Latency (%.1fx / %.1fms)",
+            swprintf_s(hr_label, STUTTO_TEXT(L"High-Refresh / Low-Latency (%.1fx / %.1fms)", L"高刷新率 / 低延迟（%.1fx / %.1fms）"),
                        HIGH_REFRESH_SPIKE_MULTIPLIER, HIGH_REFRESH_MIN_DELTA_MS);
-            swprintf_s(cons_label, L"Standard Presentation (Console Parity: %.1fx / %.1fms)",
+            swprintf_s(cons_label, STUTTO_TEXT(L"Standard Presentation (Console Parity: %.1fx / %.1fms)", L"标准呈现（主机模式 %.1fx / %.1fms）"),
                        CONSERVATIVE_SPIKE_MULTIPLIER, CONSERVATIVE_MIN_DELTA_MS);
-            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Auto-Adaptive (Dynamic Baseline)");
+            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Auto-Adaptive (Dynamic Baseline)", L"自动适应（动态基准）"));
             SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)hr_label);
             SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)cons_label);
-            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)L"Custom");
+            SendMessageW(state->h_combo_pacing_profile, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Custom", L"自定义"));
 
             state->current_profile = g_settings_config.pacing_profile;
             state->previous_preset = (g_settings_config.pacing_profile == PacingProfile::CUSTOM)
@@ -1478,7 +1479,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
             wchar_t num_buf[64]{};
             if (!g_settings_config.present_threshold_manual) {
-                wcscpy_s(num_buf, L"Auto");
+                wcscpy_s(num_buf, STUTTO_TEXT(L"Auto", L"自动"));
             } else {
                 double fps = (g_settings_config.present_threshold_ms > 0.0 && !std::isnan(g_settings_config.present_threshold_ms))
                     ? (1000.0 / g_settings_config.present_threshold_ms)
@@ -1494,7 +1495,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_edit_target_fps, WM_SETFONT, (WPARAM)f_ui_bold, TRUE);
 
             if (state->current_profile == PacingProfile::AUTO_ADAPTIVE) {
-                wcscpy_s(num_buf, L"Auto");
+                wcscpy_s(num_buf, STUTTO_TEXT(L"Auto", L"自动"));
             } else if (state->current_profile == PacingProfile::HIGH_REFRESH) {
                 swprintf_s(num_buf, L"%.1f", HIGH_REFRESH_SPIKE_MULTIPLIER);
             } else if (state->current_profile == PacingProfile::CONSERVATIVE) {
@@ -1507,7 +1508,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             SendMessageW(state->h_edit_spike_mult, WM_SETFONT, (WPARAM)f_ui_bold, TRUE);
 
             if (state->current_profile == PacingProfile::AUTO_ADAPTIVE) {
-                wcscpy_s(num_buf, L"Auto");
+                wcscpy_s(num_buf, STUTTO_TEXT(L"Auto", L"自动"));
             } else if (state->current_profile == PacingProfile::HIGH_REFRESH) {
                 swprintf_s(num_buf, L"%.1f", HIGH_REFRESH_MIN_DELTA_MS);
             } else if (state->current_profile == PacingProfile::CONSERVATIVE) {
@@ -1534,9 +1535,9 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
             state->custom_judder_min_alt = g_settings_config.judder_min_alternations;
 
             // 5. Action Buttons Section
-            state->h_btn_reset  = create_owner_button(hwnd, IDC_SET_BTN_RESET,  L"Reset Defaults", BtnStyle::SecondarySlate);
-            state->h_btn_cancel = create_owner_button(hwnd, IDC_SET_BTN_CANCEL, L"Cancel",         BtnStyle::SecondarySlate);
-            state->h_btn_save   = create_owner_button(hwnd, IDC_SET_BTN_SAVE,   L"Save & Apply",   BtnStyle::PrimaryEmerald);
+            state->h_btn_reset  = create_owner_button(hwnd, IDC_SET_BTN_RESET,  STUTTO_TEXT(L"Reset Defaults", L"恢复默认"), BtnStyle::SecondarySlate);
+            state->h_btn_cancel = create_owner_button(hwnd, IDC_SET_BTN_CANCEL, STUTTO_TEXT(L"Cancel", L"取消"),         BtnStyle::SecondarySlate);
+            state->h_btn_save   = create_owner_button(hwnd, IDC_SET_BTN_SAVE,   STUTTO_TEXT(L"Save & Apply", L"保存并应用"),   BtnStyle::PrimaryEmerald);
             }
 
             if (!state->h_content || !state->h_hotkey_edit || !state->h_chk_sound || !state->h_chk_redact ||
@@ -1569,25 +1570,25 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     SendMessageW(hwnd_tt, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
                 };
 
-                add_hwnd_tool(state->h_combo_buffer, L"Number of event slots in the flight recorder ring. Higher = more history retained, more RAM used.");
-                add_hwnd_tool(state->h_combo_tier, L"Standard covers DPC/ISR/Disk I/O. Full adds Context Switch. Minimal is DXGI Present only.");
-                add_hwnd_tool(state->h_edit_dpc, L"Duration above which a driver DPC routine is flagged as an anomaly.");
-                add_hwnd_tool(state->h_edit_isr, L"Duration above which a driver ISR routine is flagged as an anomaly.");
-                add_hwnd_tool(state->h_edit_disk, L"Duration above which a disk I/O request is flagged as an anomaly stall.");
-                add_hwnd_tool(state->h_edit_cswitch, L"Duration above which thread preemption is flagged as scheduling contention.");
-                add_hwnd_tool(state->h_edit_smi, L"Execution gap above which firmware System Management Interrupts (SMI) are flagged.");
-                add_hwnd_tool(state->h_edit_mem_alloc, L"Minimum VirtualAlloc size that flags an allocation stall (MB).");
-                add_hwnd_tool(state->h_edit_mem_trim, L"Minimum working set trim size that flags an OS memory pressure stall (MB).");
-                add_hwnd_tool(state->h_edit_mem_phys, L"Duration above which physical memory locking is flagged as high latency.");
-                add_hwnd_tool(state->h_edit_d3d12_pso, L"Duration above which runtime D3D12 pipeline state object (PSO) compilation is flagged.");
-                add_hwnd_tool(state->h_edit_vram_demoted, L"Amount of VRAM demoted to system RAM that flags a paging stall (MB).");
-                add_hwnd_tool(state->h_edit_spike_mult, L"Frame time ratio relative to rolling baseline that flags a pacing spike.");
-                add_hwnd_tool(state->h_edit_min_delta, L"Minimum absolute millisecond spike difference required above baseline.");
-                add_hwnd_tool(state->h_edit_judder_min_alt, L"Minimum consecutive short/long frame alternations to constitute a judder episode.");
-                add_hwnd_tool(state->h_chk_sound, L"Plays audible synthesized cue when capture starts or stops.");
-                add_hwnd_tool(state->h_chk_redact, L"Redacts user paths and identifiable details in exported reports.");
-                add_hwnd_tool(state->h_chk_audio, L"Enables audio buffer underrun glitch capture and correlation.");
-                add_hwnd_tool(state->h_chk_osd, L"Displays in-game toast notifications when stutters occur. May be suppressed by some games in exclusive fullscreen (borderless windowed mode ensures visibility).");
+                add_hwnd_tool(state->h_combo_buffer, STUTTO_TEXT(L"Number of event slots in the flight recorder ring. Higher = more history retained, more RAM used.", L"环形缓冲区可记录的事件数量。容量越大，保留的历史越长，占用内存越多。"));
+                add_hwnd_tool(state->h_combo_tier, STUTTO_TEXT(L"Standard covers DPC/ISR/Disk I/O. Full adds Context Switch. Minimal is DXGI Present only.", L"标准模式包含 DPC、ISR 和磁盘 I/O。完整模式还记录上下文切换，精简模式仅记录 DXGI Present。"));
+                add_hwnd_tool(state->h_edit_dpc, STUTTO_TEXT(L"Duration above which a driver DPC routine is flagged as an anomaly.", L"驱动 DPC 执行时间超过此值时标记为异常。"));
+                add_hwnd_tool(state->h_edit_isr, STUTTO_TEXT(L"Duration above which a driver ISR routine is flagged as an anomaly.", L"驱动 ISR 执行时间超过此值时标记为异常。"));
+                add_hwnd_tool(state->h_edit_disk, STUTTO_TEXT(L"Duration above which a disk I/O request is flagged as an anomaly stall.", L"磁盘 I/O 请求耗时超过此值时标记为卡顿。"));
+                add_hwnd_tool(state->h_edit_cswitch, STUTTO_TEXT(L"Duration above which thread preemption is flagged as scheduling contention.", L"线程被抢占时间超过此值时标记为调度争用。"));
+                add_hwnd_tool(state->h_edit_smi, STUTTO_TEXT(L"Execution gap above which firmware System Management Interrupts (SMI) are flagged.", L"执行间隔超过此值时标记为可能的固件系统管理中断（SMI）。"));
+                add_hwnd_tool(state->h_edit_mem_alloc, STUTTO_TEXT(L"Minimum VirtualAlloc size that flags an allocation stall (MB).", L"标记为分配卡顿的最小 VirtualAlloc 分配量（MB）。"));
+                add_hwnd_tool(state->h_edit_mem_trim, STUTTO_TEXT(L"Minimum working set trim size that flags an OS memory pressure stall (MB).", L"标记为内存压力卡顿的最小工作集缩减量（MB）。"));
+                add_hwnd_tool(state->h_edit_mem_phys, STUTTO_TEXT(L"Duration above which physical memory locking is flagged as high latency.", L"物理内存锁定耗时超过此值时标记为高延迟。"));
+                add_hwnd_tool(state->h_edit_d3d12_pso, STUTTO_TEXT(L"Duration above which runtime D3D12 pipeline state object (PSO) compilation is flagged.", L"运行时 D3D12 管线状态对象（PSO）编译耗时超过此值时标记为异常。"));
+                add_hwnd_tool(state->h_edit_vram_demoted, STUTTO_TEXT(L"Amount of VRAM demoted to system RAM that flags a paging stall (MB).", L"从显存转移到系统内存的数据量达到此值时标记为换页卡顿（MB）。"));
+                add_hwnd_tool(state->h_edit_spike_mult, STUTTO_TEXT(L"Frame time ratio relative to rolling baseline that flags a pacing spike.", L"帧耗时达到滚动基准的此倍数时标记为峰值。"));
+                add_hwnd_tool(state->h_edit_min_delta, STUTTO_TEXT(L"Minimum absolute millisecond spike difference required above baseline.", L"峰值超过基准所需的最小时间差（毫秒）。"));
+                add_hwnd_tool(state->h_edit_judder_min_alt, STUTTO_TEXT(L"Minimum consecutive short/long frame alternations to constitute a judder episode.", L"判定为抖动所需的最少连续长短帧交替次数。"));
+                add_hwnd_tool(state->h_chk_sound, STUTTO_TEXT(L"Plays audible synthesized cue when capture starts or stops.", L"开始和停止采集时播放提示音。"));
+                add_hwnd_tool(state->h_chk_redact, STUTTO_TEXT(L"Redacts user paths and identifiable details in exported reports.", L"在导出报告中隐藏用户路径和身份信息。"));
+                add_hwnd_tool(state->h_chk_audio, STUTTO_TEXT(L"Enables audio buffer underrun glitch capture and correlation.", L"采集音频缓冲区欠载事件并关联分析。"));
+                add_hwnd_tool(state->h_chk_osd, STUTTO_TEXT(L"Displays in-game toast notifications when stutters occur. May be suppressed by some games in exclusive fullscreen (borderless windowed mode ensures visibility).", L"卡顿时在游戏内显示提示。部分独占全屏游戏可能会遮挡提示，建议使用无边框窗口模式。"));
             }
 
             if (state && state->h_content) {
@@ -1652,7 +1653,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 // Footer: Advanced unlock label
                 SelectObject(mem_dc, state->font_ui_bold ? state->font_ui_bold : g_font_ui_bold);
                 SetTextColor(mem_dc, COLOR_TEXT_LABEL);
-                DrawTextW(mem_dc, L"Unlock Advanced Settings", -1, &state->rc_lbl_adv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DrawTextW(mem_dc, STUTTO_TEXT(L"Unlock Advanced Settings", L"解锁高级设置"), -1, &state->rc_lbl_adv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
 
             mem_dc.blit();
@@ -1818,8 +1819,8 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     const DetectionPreset prev_preset = state->current_preset;
                     if (!state->advanced_unlocked) {
                         int res = show_centered_message_box(hwnd,
-                            L"Custom profile allows modifying frame pacing multipliers and minimum spike deltas, which directly affect stutter detection sensitivity.\n\nAre you sure you want to unlock advanced settings?",
-                            L"Advanced Settings Safeguard",
+                            STUTTO_TEXT(L"Custom profile allows modifying frame pacing multipliers and minimum spike deltas, which directly affect stutter detection sensitivity.\n\nAre you sure you want to unlock advanced settings?", L"自定义方案允许修改峰值倍数和最小增幅，这些参数会直接影响卡顿检测灵敏度。\n\n确定解锁高级设置吗？"),
+                            STUTTO_TEXT(L"Advanced Settings Safeguard", L"高级设置保护"),
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                         if (!IsWindow(hwnd)) return 0;
                         state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1918,7 +1919,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (SUCCEEDED(pFileOpen->GetOptions(&dwOptions))) {
                         pFileOpen->SetOptions(dwOptions | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
                     }
-                    pFileOpen->SetTitle(L"Select Stuttometer Auto-Save Reports Folder");
+                    pFileOpen->SetTitle(STUTTO_TEXT(L"Select Stuttometer Auto-Save Reports Folder", L"选择 Stuttometer 自动保存报告的目录"));
                     if (SUCCEEDED(pFileOpen->Show(hwnd))) {
                         if (!IsWindow(hwnd)) {
                             pFileOpen->Release();
@@ -1989,7 +1990,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
 
                 SendMessageW(state->h_combo_trig_mode, CB_SETCURSEL, 0, 0);
 
-                SetWindowTextW(state->h_edit_target_fps, L"Auto");
+                SetWindowTextW(state->h_edit_target_fps, STUTTO_TEXT(L"Auto", L"自动"));
                 GuiConfig active_cfg = read_gui_config();
                 state->target_pid = active_cfg.target_pid;
                 state->detected_display = query_display_refresh_info(state->target_pid);
@@ -2010,8 +2011,8 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 state->custom_spike_mult = 2.0;
                 state->custom_min_delta = 4.0;
                 SendMessageW(state->h_combo_pacing_profile, CB_SETCURSEL, 0, 0);
-                SetWindowTextW(state->h_edit_spike_mult, L"Auto");
-                SetWindowTextW(state->h_edit_min_delta, L"Auto");
+                SetWindowTextW(state->h_edit_spike_mult, STUTTO_TEXT(L"Auto", L"自动"));
+                SetWindowTextW(state->h_edit_min_delta, STUTTO_TEXT(L"Auto", L"自动"));
                 SetWindowTextW(state->h_edit_judder_min_alt, L"5");
                 state->custom_judder_min_alt = 5;
                 SendMessageW(state->h_chk_judder, BM_SETCHECK, BST_CHECKED, 0);
@@ -2046,7 +2047,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     }
                     std::replace(w_fps_input.begin(), w_fps_input.end(), L',', L'.');
 
-                    if (w_fps_input.empty() || _wcsicmp(w_fps_input.c_str(), L"Auto") == 0) {
+                    if (w_fps_input.empty() || _wcsicmp(w_fps_input.c_str(), L"Auto") == 0 || wcscmp(w_fps_input.c_str(), STUTTO_TEXT(L"Auto", L"自动")) == 0) {
                         new_present_manual = false;
                         new_present_threshold_ms = stuttometer::DEFAULT_60HZ_VBLANK_MS;
                     } else {
@@ -2056,7 +2057,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                             ? _wcstod_l(w_fps_input.c_str(), &end_ptr, c_locale)
                             : wcstod(w_fps_input.c_str(), &end_ptr);
                         if (end_ptr == w_fps_input.c_str() || *end_ptr != L'\0' || std::isnan(v_fps) || std::isinf(v_fps) || v_fps < 10.0 || v_fps > 500.0) {
-                            show_centered_message_box(hwnd, L"Please enter a valid Target FPS Floor between 10 and 500, or 'Auto'.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            show_centered_message_box(hwnd, STUTTO_TEXT(L"Please enter a valid Target FPS Floor between 10 and 500, or 'Auto'.", L"请输入 10 至 500 之间的帧率下限，或输入“自动”。"), STUTTO_TEXT(L"Invalid Setting", L"设置无效"), MB_OK | MB_ICONWARNING);
                             return 0;
                         }
                         new_present_manual = true;
@@ -2111,13 +2112,13 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (state->current_profile == PacingProfile::CUSTOM) {
                         if (IsWindowEnabled(state->h_edit_spike_mult)) {
                             if (!parse_strict_double(state->h_edit_spike_mult, 1.2, 10.0, new_custom_spike_mult)) {
-                                show_centered_message_box(hwnd, L"Please enter a valid Spike Multiplier between 1.2 and 10.0.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                                show_centered_message_box(hwnd, STUTTO_TEXT(L"Please enter a valid Spike Multiplier between 1.2 and 10.0.", L"请输入 1.2 至 10.0 之间的峰值倍数。"), STUTTO_TEXT(L"Invalid Setting", L"设置无效"), MB_OK | MB_ICONWARNING);
                                 return 0;
                             }
                         }
                         if (IsWindowEnabled(state->h_edit_min_delta)) {
                             if (!parse_strict_double(state->h_edit_min_delta, 1.0, 50.0, new_custom_min_delta)) {
-                                show_centered_message_box(hwnd, L"Please enter a valid Min Spike Delta between 1.0 and 50.0 ms.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                                show_centered_message_box(hwnd, STUTTO_TEXT(L"Please enter a valid Min Spike Delta between 1.0 and 50.0 ms.", L"请输入 1.0 至 50.0 毫秒之间的最小增幅。"), STUTTO_TEXT(L"Invalid Setting", L"设置无效"), MB_OK | MB_ICONWARNING);
                                 return 0;
                             }
                         }
@@ -2125,7 +2126,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                     if (effective_custom_preset && IsWindowEnabled(state->h_edit_judder_min_alt)) {
                         long long parsed_alt = 0;
                         if (!parse_strict_int(state->h_edit_judder_min_alt, 1, 50, parsed_alt)) {
-                            show_centered_message_box(hwnd, L"Please enter a valid Judder Min Alternations integer between 1 and 50.", L"Invalid Setting", MB_OK | MB_ICONWARNING);
+                            show_centered_message_box(hwnd, STUTTO_TEXT(L"Please enter a valid Judder Min Alternations integer between 1 and 50.", L"请输入 1 至 50 之间的整数作为最少交替次数。"), STUTTO_TEXT(L"Invalid Setting", L"设置无效"), MB_OK | MB_ICONWARNING);
                             return 0;
                         }
                         new_custom_judder_alt = static_cast<uint8_t>(parsed_alt);
@@ -2265,8 +2266,8 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 if (g_hwnd_main && IsWindow(g_hwnd_main)) {
                     UnregisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE);
                     if (!RegisterHotKey(g_hwnd_main, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
-                        append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
-                        show_centered_message_box(hwnd, (L"Warning: The shortcut " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is currently in use by another application. Shortcut toggle capture will not be active until a different key is selected.").c_str(), L"Hotkey Conflict", MB_OK | MB_ICONWARNING);
+                        append_engine_log(STUTTO_TEXT(L"[WARN] Hotkey ", L"[警告] 快捷键 ") + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + STUTTO_TEXT(L" is in use by another application.", L" 已被其他应用占用。"));
+                        show_centered_message_box(hwnd, (STUTTO_TEXT(L"Warning: The shortcut ", L"警告：快捷键 ") + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + STUTTO_TEXT(L" is currently in use by another application. Shortcut toggle capture will not be active until a different key is selected.", L" 已被其他应用占用。请换用其他快捷键才能控制采集。")).c_str(), STUTTO_TEXT(L"Hotkey Conflict", L"快捷键冲突"), MB_OK | MB_ICONWARNING);
                         if (!IsWindow(hwnd)) return 0;
                     }
 
@@ -2377,7 +2378,7 @@ void ShowSettingsDialog(HWND hParent) {
     HWND hSettingsDlg = CreateWindowExW(
         dwExStyle,
         L"StuttometerSettingsWindowClass",
-        L"Stuttometer Settings",
+        STUTTO_TEXT(L"Stuttometer Settings", L"Stuttometer 设置"),
         dwStyle,
         rc.left, rc.top,
         rc.right - rc.left, rc.bottom - rc.top,
@@ -2386,7 +2387,7 @@ void ShowSettingsDialog(HWND hParent) {
 
     if (!hSettingsDlg) {
         if (!RegisterHotKey(hParent, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
-            append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
+            append_engine_log(STUTTO_TEXT(L"[WARN] Hotkey ", L"[警告] 快捷键 ") + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + STUTTO_TEXT(L" is in use by another application.", L" 已被其他应用占用。"));
         }
         return;
     }
@@ -2405,7 +2406,7 @@ void ShowSettingsDialog(HWND hParent) {
         if (!s_settings_saved) {
             UnregisterHotKey(hParent, ID_HOTKEY_TOGGLE_CAPTURE);
             if (!RegisterHotKey(hParent, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
-                append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
+                append_engine_log(STUTTO_TEXT(L"[WARN] Hotkey ", L"[警告] 快捷键 ") + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + STUTTO_TEXT(L" is in use by another application.", L" 已被其他应用占用。"));
             }
             update_metrics_text();
             if (g_h_list_stutters) InvalidateRect(g_h_list_stutters, NULL, TRUE);

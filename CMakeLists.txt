@@ -186,6 +186,10 @@ target_link_libraries(stuttometer_gui
 
 target_compile_features(stuttometer_gui PRIVATE cxx_std_20)
 stuttometer_apply_warnings(stuttometer_gui)
+option(STUTTO_GUI_ZH_CN "Build the Windows GUI in Simplified Chinese" OFF)
+if(STUTTO_GUI_ZH_CN)
+  target_compile_definitions(stuttometer_gui PRIVATE STUTTO_GUI_ZH_CN)
+endif()
 
 # Administrator elevation (level='requireAdministrator'), PerMonitorV2 DPI awareness,
 # and Common Controls v6 are embedded directly via src/gui/stuttometer_gui.manifest.

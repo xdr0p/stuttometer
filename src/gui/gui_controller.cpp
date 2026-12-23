@@ -1,3 +1,4 @@
+#include "gui_language.hpp"
 #include "gui_controller.hpp"
 #include "gui_state.hpp"
 #include "stuttometer/session_bundle.hpp"
@@ -460,12 +461,12 @@ void GuiController::session_worker_loop(GuiConfig config) {
         }
         if (config.present_threshold_manual && (config.present_threshold_ms > 2.0 * disp_info.vblank_interval_ms)) {
             std::wstringstream ss;
-            ss << L"[CONFIG] Notice: Configured stutter threshold (" 
-               << std::fixed << std::setprecision(1) << config.present_threshold_ms << L" ms) is >2.0x "
-               << L"the detected display refresh interval ("
+            ss << STUTTO_TEXT(L"[CONFIG] Notice: Configured stutter threshold (", L"[配置] 当前卡顿阈值（")
+               << std::fixed << std::setprecision(1) << config.present_threshold_ms << STUTTO_TEXT(L" ms) is >2.0x ", L" ms）超过")
+               << STUTTO_TEXT(L"the detected display refresh interval (", L"显示器刷新间隔的两倍（刷新间隔 ")
                << disp_info.vblank_interval_ms << L" ms, "
-               << std::setprecision(0) << disp_info.refresh_rate_hz << L" Hz). "
-               << L"Stutters under " << std::setprecision(1) << config.present_threshold_ms << L" ms will not be reported.";
+               << std::setprecision(0) << disp_info.refresh_rate_hz << STUTTO_TEXT(L" Hz). ", L" Hz）。")
+               << STUTTO_TEXT(L"Stutters under ", L"低于 ") << std::setprecision(1) << config.present_threshold_ms << STUTTO_TEXT(L" ms will not be reported.", L" ms 的卡顿不会上报。");
             append_engine_log(ss.str());
         }
 

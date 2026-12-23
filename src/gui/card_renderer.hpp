@@ -1,4 +1,5 @@
 #pragma once
+#include "gui_language.hpp"
 
 #include "stuttometer/correlator.hpp"
 
@@ -22,7 +23,7 @@ namespace detail {
     [[nodiscard]] std::wstring format_offset(double ms);
 
     [[nodiscard]] inline std::wstring format_center_label(double max_abs_offset_ms) {
-        return (max_abs_offset_ms >= 1000.0) ? L"Trigger (0.0 s)" : L"Trigger (0 ms)";
+        return (max_abs_offset_ms >= 1000.0) ? STUTTO_TEXT(L"Trigger (0.0 s)", L"触发 (0 s)") : STUTTO_TEXT(L"Trigger (0 ms)", L"触发 (0 ms)");
     }
 
     /**

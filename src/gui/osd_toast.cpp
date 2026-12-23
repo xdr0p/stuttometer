@@ -1,3 +1,4 @@
+#include "gui_language.hpp"
 #include "osd_toast.hpp"
 #include "gui_helpers.hpp"
 #include "theme.hpp"
@@ -147,13 +148,13 @@ void OsdToast::recreate_fonts(UINT dpi) noexcept {
 
         font_title_ = CreateFontW(-scale_px(13, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, STUTTO_TEXT(L"Segoe UI", L"Microsoft YaHei UI"));
         font_main_  = CreateFontW(-scale_px(11, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, STUTTO_TEXT(L"Segoe UI", L"Microsoft YaHei UI"));
         font_sub_   = CreateFontW(-scale_px(10, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, STUTTO_TEXT(L"Segoe UI", L"Microsoft YaHei UI"));
     } catch (...) {
     }
 }
@@ -260,17 +261,17 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
         } else if (!report.target_process.empty()) {
             current_data_.process_name = report.target_process;
         } else if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
-            current_data_.process_name = "System Audio";
+            current_data_.process_name = STUTTO_TEXT("System Audio", "系统音频");
         } else if (report.trigger.source == TriggerSource::DWM_GLITCH) {
-            current_data_.process_name = "Desktop (DWM)";
+            current_data_.process_name = STUTTO_TEXT("Desktop (DWM)", "桌面 (DWM)");
         } else {
-            current_data_.process_name = "System-Wide";
+            current_data_.process_name = STUTTO_TEXT("System-Wide", "全局");
         }
 
         if (report.redacted || report.attribution_redacted) {
             current_data_.culprit = get_redacted_module_name(report.attribution_process, true);
         } else {
-            current_data_.culprit = report.attribution_process.empty() ? "Unattributed" : report.attribution_process;
+            current_data_.culprit = report.attribution_process.empty() ? STUTTO_TEXT("Unattributed", "原因未明") : report.attribution_process;
         }
 
         if (!report.diagnoses.empty()) {
@@ -283,7 +284,7 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
             current_data_.summary = std::move(sum);
         } else {
             current_data_.confidence = 0.0;
-            current_data_.summary = "No diagnosis hypothesis";
+            current_data_.summary = STUTTO_TEXT("No diagnosis hypothesis", "暂无诊断推测");
         }
 
         display_duration_ms_ = duration_ms > 0 ? duration_ms : 3500;
@@ -458,10 +459,10 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         std::wstring callout_str;
         if (current_data_.source == TriggerSource::AUDIO_GLITCH) {
             uint32_t cnt = current_data_.glitch_count > 0 ? current_data_.glitch_count : 1;
-            callout_str = L"AUDIO GLITCH (x" + std::to_wstring(cnt) + L")";
+            callout_str = STUTTO_TEXT(L"AUDIO GLITCH (x", L"音频异常 (x") + std::to_wstring(cnt) + L")";
         } else {
             std::wstringstream dss;
-            dss << std::fixed << std::setprecision(1) << current_data_.duration_ms << L" ms STUTTER";
+            dss << std::fixed << std::setprecision(1) << current_data_.duration_ms << STUTTO_TEXT(L" ms STUTTER", L" ms 卡顿");
             callout_str = dss.str();
         }
 
@@ -474,7 +475,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         SetTextColor(mem_dc, col_text_sec);
 
         std::wstring diag_w;
-        if (!current_data_.culprit.empty() && current_data_.culprit != "Unattributed") {
+        if (!current_data_.culprit.empty() && current_data_.culprit != STUTTO_TEXT("Unattributed", "原因未明")) {
             diag_w = utf8_to_wide(current_data_.culprit) + L": ";
         }
         diag_w += utf8_to_wide(current_data_.summary);
@@ -492,7 +493,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
 
         if (current_data_.confidence > 0.0) {
             std::wstringstream css;
-            css << std::fixed << std::setprecision(0) << std::round(current_data_.confidence * 100.0) << L"% CONF";
+            css << std::fixed << std::setprecision(0) << std::round(current_data_.confidence * 100.0) << STUTTO_TEXT(L"% CONF", L"% 置信度");
             std::wstring conf_str = css.str();
 
             SetTextColor(mem_dc, col_text_sec);
