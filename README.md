@@ -352,6 +352,8 @@ Because games, GPUs, and monitor setups vary widely, real-world feedback bundles
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
+> **Status:** SignPath Foundation review is currently in progress; existing pre-built releases are still unsigned.
+
 - **Committers and reviewers:** [xdr0p](https://github.com/xdr0p)
 - **Approvers:** [xdr0p](https://github.com/xdr0p)
 
