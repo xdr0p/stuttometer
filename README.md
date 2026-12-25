@@ -47,6 +47,18 @@ cmake --build build --config Release
 
 ---
 
+### Simplified Chinese GUI (简体中文界面)
+
+Add `-DSTUTTO_GUI_ZH_CN=ON` to the CMake configure command above to build the GUI in Simplified Chinese. The default language is English. The CLI, report schema, engine logs and detailed diagnostic text remain in English.
+
+如需简体中文界面，请在项目根目录执行以下命令。运行生成的程序时，Windows 会请求管理员权限。
+
+```powershell
+cmake -S . -B build-zh -DSTUTTO_GUI_ZH_CN=ON
+cmake --build build-zh --config Release --target stuttometer_gui
+.\build-zh\Release\stuttometer_gui.exe
+```
+
 ## How It Works
 
 - **Zero-Allocation Flight Recorder:** Events stream into a pre-allocated lock-free ring buffer (262,144 slots × 64 bytes, one seqlock per slot). No heap allocations on the ETW hot path (`FlightRecorder::push`, `FixedInFlightTable`, `FilteredEventRing`, `SessionBenchmark::ingest_frame`). Report correlation and export occur off the hot path and may allocate.

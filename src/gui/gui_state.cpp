@@ -1,3 +1,4 @@
+#include "gui_language.hpp"
 #include "gui_state.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
@@ -47,7 +48,7 @@ std::wstring g_settings_file_path;
 std::string g_settings_last_target_process;
 std::string g_browsed_target_process_name;
 ProcessList g_cached_processes;
-std::wstring g_status_text = L"IDLE (Ready to monitor)";
+std::wstring g_status_text = STUTTO_TEXT(L"IDLE (Ready to monitor)", L"空闲（就绪）");
 
 GuiSessionState g_current_session_state = GuiSessionState::IDLE;
 uint64_t g_capture_start_tick = 0;
@@ -58,7 +59,7 @@ std::string g_armed_target_name;
 bool g_has_received_data = false;
 uint32_t g_session_stutter_count = 0;
 uint32_t g_session_audio_count = 0;
-std::wstring g_metrics_text = L"Time: 00:00  |  Stutters: 0  |  Audio: 0";
+std::wstring g_metrics_text = STUTTO_TEXT(L"Time: 00:00  |  Stutters: 0  |  Audio: 0", L"时间：00:00  |  卡顿：0  |  音频异常：0");
 bool g_degraded_banner_active = false;
 std::wstring g_degraded_banner_text;
 
@@ -116,7 +117,7 @@ std::wstring format_hotkey_display(UINT fsModifiers, UINT vk) {
         } else if (vk != 0) {
             res += L"Key" + std::to_wstring(vk);
         } else {
-            res += L"None";
+            res += STUTTO_TEXT(L"None", L"无");
         }
     }
     return res;
@@ -230,10 +231,10 @@ void update_metrics_text() {
     }
 
     std::wostringstream oss;
-    oss << L"Time: " << format_duration(elapsed_secs)
-        << L"  |  Events: " << stutters;
+    oss << STUTTO_TEXT(L"Time: ", L"时间：") << format_duration(elapsed_secs)
+        << STUTTO_TEXT(L"  |  Events: ", L"  |  事件：") << stutters;
     if (g_settings_config.enable_audio) {
-        oss << L"  |  Audio: " << g_session_audio_count;
+        oss << STUTTO_TEXT(L"  |  Audio: ", L"  |  音频异常：") << g_session_audio_count;
     }
     g_metrics_text = oss.str();
 }

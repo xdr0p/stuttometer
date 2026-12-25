@@ -1,3 +1,4 @@
+#include "gui_language.hpp"
 #include "dark_controls.hpp"
 #include "theme.hpp"
 #include "gui_state.hpp"
@@ -414,17 +415,17 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                     std::wstring subtitle_str;
 
                     if (is_capturing) {
-                        title_str = L"Actively Monitoring for Stutters...";
-                        subtitle_str = L"Trace buffers recording. Stutter events and root-cause diagnoses will appear here when detected.";
+                        title_str = STUTTO_TEXT(L"Actively Monitoring for Stutters...", L"正在监测卡顿…");
+                        subtitle_str = STUTTO_TEXT(L"Trace buffers recording. Stutter events and root-cause diagnoses will appear here when detected.", L"正在记录系统事件。检测到卡顿后，这里将显示事件和原因分析。");
                     } else if (is_starting) {
-                        title_str = L"Starting Trace Sessions...";
-                        subtitle_str = L"Initializing kernel and user ETW event providers...";
+                        title_str = STUTTO_TEXT(L"Starting Trace Sessions...", L"正在启动跟踪…");
+                        subtitle_str = STUTTO_TEXT(L"Initializing kernel and user ETW event providers...", L"正在初始化内核和用户模式 ETW 事件提供程序…");
                     } else if (is_stopping) {
-                        title_str = L"Stopping Trace Sessions...";
-                        subtitle_str = L"Flushing in-flight buffers and stopping trace sessions...";
+                        title_str = STUTTO_TEXT(L"Stopping Trace Sessions...", L"正在停止跟踪…");
+                        subtitle_str = STUTTO_TEXT(L"Flushing in-flight buffers and stopping trace sessions...", L"正在写出缓冲数据并停止跟踪…");
                     } else {
-                        title_str = L"No Stutter Events Detected";
-                        subtitle_str = L"Click 'Start' or press " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" to monitor frame drops and ETW telemetry.";
+                        title_str = STUTTO_TEXT(L"No Stutter Events Detected", L"暂未检测到卡顿");
+                        subtitle_str = STUTTO_TEXT(L"Click 'Start' or press ", L"点击“开始”或按 ") + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + STUTTO_TEXT(L" to monitor frame drops and ETW telemetry.", L" 监测掉帧和系统事件。");
                     }
 
                     // Watermark Title (centered vertically without decorative circle pip)

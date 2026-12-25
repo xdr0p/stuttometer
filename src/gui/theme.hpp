@@ -1,4 +1,5 @@
 #pragma once
+#include "gui_language.hpp"
 
 // Pulls in correlator.hpp for AttributionTag and MetricSeverity; keep theme.hpp free of non-color logic to minimize coupling drift.
 #include "stuttometer/correlator.hpp"
@@ -105,11 +106,11 @@ inline constexpr COLORREF COLOR_SEV_DANGER               = RGB(239, 68, 68);   /
 
 [[nodiscard]] inline const wchar_t* attribution_display_label(AttributionTag tag) noexcept {
     switch (tag) {
-        case AttributionTag::GAME_ENGINE:         return L"GAME ENGINE";
-        case AttributionTag::DWM_COMPOSITION:     return L"DWM COMPOSITION";
-        case AttributionTag::EXTERNAL_CONTENTION: return L"EXTERNAL CONTENTION";
+        case AttributionTag::GAME_ENGINE:         return STUTTO_TEXT(L"GAME ENGINE", L"游戏引擎");
+        case AttributionTag::DWM_COMPOSITION:     return STUTTO_TEXT(L"DWM COMPOSITION", L"DWM 合成");
+        case AttributionTag::EXTERNAL_CONTENTION: return STUTTO_TEXT(L"EXTERNAL CONTENTION", L"外部争用");
         case AttributionTag::UNKNOWN:
-        default:                                  return L"UNKNOWN";
+        default:                                  return STUTTO_TEXT(L"UNKNOWN", L"未知");
     }
 }
 

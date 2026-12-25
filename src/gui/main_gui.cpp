@@ -1,3 +1,4 @@
+#include "gui_language.hpp"
 #include "gui_controller.hpp"
 #include "card_renderer.hpp"
 #include "osd_toast.hpp"
@@ -42,17 +43,17 @@ static void update_severity_filter_tooltip() {
     const ReportSeverity active_min_sev = g_settings_config.min_report_severity;
 
     g_sev_tooltip_text =
-        L"Filters which captured reports are displayed in the list. "
-        L"Detection sensitivity and minor-event capture are controlled by the Detection Preset in Settings.";
+        STUTTO_TEXT(L"Filters which captured reports are displayed in the list. ", L"筛选列表中显示的已采集报告。")
+        STUTTO_TEXT(L"Detection sensitivity and minor-event capture are controlled by the Detection Preset in Settings.", L"检测灵敏度和轻微事件的采集由设置中的检测预设控制。");
 
     if (g_settings_config.list_severity_filter == ReportSeverity::ALL &&
         active_min_sev > ReportSeverity::ALL) {
         const wchar_t* gated_label = (active_min_sev == ReportSeverity::DANGER)
-            ? L"events below Severe"
-            : L"events below Noticeable";
-        g_sev_tooltip_text += L"\nNote: The active preset gates out ";
+            ? STUTTO_TEXT(L"events below Severe", L"低于严重级别的事件")
+            : STUTTO_TEXT(L"events below Noticeable", L"低于明显级别的事件");
+        g_sev_tooltip_text += STUTTO_TEXT(L"\nNote: The active preset gates out ", L"\n当前预设会过滤");
         g_sev_tooltip_text += gated_label;
-        g_sev_tooltip_text += L" before reporting; switch to Forensic in Settings to capture all events.";
+        g_sev_tooltip_text += STUTTO_TEXT(L" before reporting; switch to Forensic in Settings to capture all events.", L"。如需采集所有事件，请在设置中选择“取证”。");
     }
 }
 
@@ -96,13 +97,13 @@ static void invalidate_inspector_header(HWND hwnd) noexcept {
 
 // Extracts the status label for the bottom-left status bar, preserving diagnostic qualifiers
 static std::wstring get_status_bar_text() {
-    if (g_status_text.rfind(L"Starting", 0) == 0) return L"STARTING";
-    if (g_status_text.rfind(L"Stopping", 0) == 0) return L"STOPPING";
-    if (g_status_text.rfind(L"DEGRADED", 0) == 0 ||
-        g_status_text.rfind(L"WAITING", 0) == 0 ||
-        g_status_text == L"IDLE (Session Complete)" ||
-        g_status_text == L"IDLE (Session Complete - Degraded)" ||
-        g_status_text == L"IDLE (Ready - Last session degraded)") {
+    if (g_status_text.rfind(STUTTO_TEXT(L"Starting", L"正在启动"), 0) == 0) return STUTTO_TEXT(L"STARTING", L"启动中");
+    if (g_status_text.rfind(STUTTO_TEXT(L"Stopping", L"正在停止"), 0) == 0) return STUTTO_TEXT(L"STOPPING", L"停止中");
+    if (g_status_text.rfind(STUTTO_TEXT(L"DEGRADED", L"采集受限"), 0) == 0 ||
+        g_status_text.rfind(STUTTO_TEXT(L"WAITING", L"等待中"), 0) == 0 ||
+        g_status_text == STUTTO_TEXT(L"IDLE (Session Complete)", L"空闲（会话已结束）") ||
+        g_status_text == STUTTO_TEXT(L"IDLE (Session Complete - Degraded)", L"空闲（会话已结束，采集受限）") ||
+        g_status_text == STUTTO_TEXT(L"IDLE (Ready - Last session degraded)", L"就绪（上次采集受限）")) {
         return g_status_text;
     }
     size_t sp = g_status_text.find(L' ');
@@ -112,24 +113,24 @@ static std::wstring get_status_bar_text() {
 static std::wstring get_trigger_mode_text() {
     if (g_settings_config.frame_trigger_mode == FrameTriggerMode::STATIC_ONLY) {
         if (!g_settings_config.present_threshold_manual) {
-            return L"Trigger Mode: Static (Auto Floor)";
+            return STUTTO_TEXT(L"Trigger Mode: Static (Auto Floor)", L"触发模式：固定（自动下限）");
         }
         int fps_val = static_cast<int>(std::round((g_settings_config.present_threshold_ms > 0.0) ? (1000.0 / g_settings_config.present_threshold_ms) : 60.0));
-        return L"Trigger Mode: Static (" + std::to_wstring(fps_val) + L" FPS Floor)";
+        return STUTTO_TEXT(L"Trigger Mode: Static (", L"触发模式：固定（") + std::to_wstring(fps_val) + STUTTO_TEXT(L" FPS Floor)", L" FPS 下限）");
     }
     switch (g_settings_config.detection_preset) {
         case DetectionPreset::BALANCED:
-            return L"Detection: Balanced";
+            return STUTTO_TEXT(L"Detection: Balanced", L"检测：均衡");
         case DetectionPreset::COMPETITIVE:
-            return L"Detection: Competitive";
+            return STUTTO_TEXT(L"Detection: Competitive", L"检测：竞技");
         case DetectionPreset::CONSERVATIVE:
-            return L"Detection: Conservative";
+            return STUTTO_TEXT(L"Detection: Conservative", L"检测：保守");
         case DetectionPreset::FORENSIC:
-            return L"Detection: Forensic";
+            return STUTTO_TEXT(L"Detection: Forensic", L"检测：取证");
         case DetectionPreset::CUSTOM:
-            return L"Detection: Custom";
+            return STUTTO_TEXT(L"Detection: Custom", L"检测：自定义");
         default:
-            return L"Detection: Custom";
+            return STUTTO_TEXT(L"Detection: Custom", L"检测：自定义");
     }
 }
 
@@ -207,8 +208,8 @@ static void update_inspector(int selected_index) {
         const int prev_first_line = static_cast<int>(SendMessageW(g_h_edit_inspector, EM_GETFIRSTVISIBLELINE, 0, 0));
 
         std::wostringstream oss;
-        oss << L"\r\n  No stutter event selected.\r\n\r\n";
-        oss << L"  Select an entry from the list above to inspect root-cause analysis, confidence factors, and supporting evidence timeline.\r\n";
+        oss << STUTTO_TEXT(L"\r\n  No stutter event selected.\r\n\r\n", L"\r\n  尚未选择卡顿事件。\r\n\r\n");
+        oss << STUTTO_TEXT(L"  Select an entry from the list above to inspect root-cause analysis, confidence factors, and supporting evidence timeline.\r\n", L"  在上方列表中选择事件，查看原因分析、置信度和证据时间线。\r\n");
         std::deque<std::wstring> logs_copy;
         {
             std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
@@ -216,7 +217,7 @@ static void update_inspector(int selected_index) {
         }
         if (!logs_copy.empty()) {
             oss << L"\r\n  ------------------------------------------------------------------------------\r\n";
-            oss << L"   ENGINE LOGS & DIAGNOSTIC MESSAGES:\r\n";
+            oss << STUTTO_TEXT(L"   ENGINE LOGS & DIAGNOSTIC MESSAGES:\r\n", L"   引擎日志与诊断消息\r\n");
             oss << L"  ------------------------------------------------------------------------------\r\n";
             for (const auto& log : logs_copy) {
                 oss << L"   " << log << L"\r\n";
@@ -243,72 +244,72 @@ static void update_inspector(int selected_index) {
     std::wostringstream oss;
     oss << L"\r\n";
     oss << L"  ==============================================================================\r\n";
-    oss << L"   [DIAGNOSTIC REPORT INSPECTOR] Event #" << item.id << L" | " << utf8_to_wstring(r.timestamp_utc) << L"\r\n";
+    oss << STUTTO_TEXT(L"   [DIAGNOSTIC REPORT INSPECTOR] Event #", L"   [诊断报告] 事件 #") << item.id << L" | " << utf8_to_wstring(r.timestamp_utc) << L"\r\n";
     oss << L"  ==============================================================================\r\n\r\n";
 
     if (effective_redact) {
-        oss << L"  TARGET PROCESS:      [REDACTED] (PID: 0, TID: 0)\r\n";
+        oss << STUTTO_TEXT(L"  TARGET PROCESS:      [REDACTED] (PID: 0, TID: 0)\r\n", L"  目标进程：    [已隐藏] (PID: 0, TID: 0)\r\n");
     } else if (r.target_process.empty() && r.trigger.target_pid == 0) {
-        oss << L"  TARGET PROCESS:      System-Wide (Monitor All)\r\n";
+        oss << STUTTO_TEXT(L"  TARGET PROCESS:      System-Wide (Monitor All)\r\n", L"  目标进程：    全局监测（所有进程）\r\n");
     } else {
-        oss << L"  TARGET PROCESS:      " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
+        oss << STUTTO_TEXT(L"  TARGET PROCESS:      ", L"  目标进程：    ") << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
     }
     if (!effective_redact && r.trigger.source == TriggerSource::AUDIO_GLITCH && r.trigger.audio_origin_pid != 0) {
-        oss << L"  AUDIO ORIGIN:        PID " << r.trigger.audio_origin_pid << L"\r\n";
+        oss << STUTTO_TEXT(L"  AUDIO ORIGIN:        PID ", L"  音频来源：    PID ") << r.trigger.audio_origin_pid << L"\r\n";
     }
-    oss << L"  ATTRIBUTION:         " << utf8_to_wstring(attribution_to_string(r.attribution));
+    oss << STUTTO_TEXT(L"  ATTRIBUTION:         ", L"  归因：        ") << utf8_to_wstring(stuttometer::gui_display::category(attribution_to_string(r.attribution)));
     if (effective_redact || r.attribution_redacted) {
-        oss << L" (REDACTED)\r\n";
+        oss << STUTTO_TEXT(L" (REDACTED)\r\n", L" (已隐藏)\r\n");
     } else if (r.attribution_pid != 0) {
         oss << L" (" << utf8_to_wstring(r.attribution_process) << L" PID " << r.attribution_pid << L")\r\n";
     } else {
         oss << L" (" << utf8_to_wstring(r.attribution_process) << L")\r\n";
     }
     if (!r.frame_timeline.empty()) {
-        oss << L"  RETAINED FRAMES:     " << r.frame_timeline.size() << L"\r\n";
+        oss << STUTTO_TEXT(L"  RETAINED FRAMES:     ", L"  保留帧数：    ") << r.frame_timeline.size() << L"\r\n";
     }
-    oss << L"  TRIGGER CAUSE:       " << utf8_to_wide(display::trigger_source_display(trigger_source_to_string(r.trigger.source)))
-        << L" (" << utf8_to_wide(display::trigger_reason_display(trigger_reason_to_string(r.trigger.reason))) << L")\r\n";
+    oss << STUTTO_TEXT(L"  TRIGGER CAUSE:       ", L"  触发原因：    ") << utf8_to_wide(stuttometer::gui_display::trigger_source_display(trigger_source_to_string(r.trigger.source)))
+        << L" (" << utf8_to_wide(stuttometer::gui_display::trigger_reason_display(trigger_reason_to_string(r.trigger.reason))) << L")\r\n";
     if (r.trigger.baseline_avg_ms > 0.0) {
-        oss << L"  BASELINE DELIVERY:   " << std::fixed << std::setprecision(1) << r.trigger.baseline_fps << L" FPS (" 
-            << r.trigger.baseline_avg_ms << L" ms/frame, " << r.trigger.spike_ratio << L"x spike)\r\n";
+        oss << STUTTO_TEXT(L"  BASELINE DELIVERY:   ", L"  基准帧率：    ") << std::fixed << std::setprecision(1) << r.trigger.baseline_fps << L" FPS ("
+            << r.trigger.baseline_avg_ms << STUTTO_TEXT(L" ms/frame, ", L" ms/帧，") << r.trigger.spike_ratio << STUTTO_TEXT(L"x spike)\r\n", L" 倍峰值)\r\n");
     }
     if (r.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
         r.trigger.reason == TriggerReason::CADENCE_JUDDER) {
-        oss << L"  JUDDER EPISODE SPAN: " << std::fixed << std::setprecision(2)
+        oss << STUTTO_TEXT(L"  JUDDER EPISODE SPAN: ", L"  抖动时长：    ") << std::fixed << std::setprecision(2)
             << r.trigger.duration_ms << L" ms";
         if (r.trigger.judder_alternations > 0) {
-            oss << L" (" << r.trigger.judder_alternations << L" alternations";
+            oss << L" (" << r.trigger.judder_alternations << STUTTO_TEXT(L" alternations", L" 次交替");
             if (r.trigger.judder_max_swing_q100 > 0) {
-                oss << L", peak swing " << r.trigger.judder_max_swing_q100 << L"%";
+                oss << STUTTO_TEXT(L", peak swing ", L"，最大波动 ") << r.trigger.judder_max_swing_q100 << L"%";
             }
             oss << L")";
         }
         oss << L"\r\n";
     } else if (r.trigger.source == TriggerSource::AUDIO_GLITCH) {
         const uint32_t gc = r.trigger.glitch_count > 0 ? r.trigger.glitch_count : 1;
-        oss << L"  AUDIO GLITCH:        x" << gc << L" buffer underrun(s)\r\n";
+        oss << STUTTO_TEXT(L"  AUDIO GLITCH:        x", L"  音频异常：    x") << gc << STUTTO_TEXT(L" buffer underrun(s)\r\n", L" 次缓冲区欠载\r\n");
     } else {
         const double eff_thresh =
             r.present_threshold_ms + std::max(0.5, r.present_threshold_ms * 0.05);
-        oss << L"  STUTTER DURATION:    " << std::fixed << std::setprecision(2)
-            << r.trigger.duration_ms << L" ms (Nominal: " << r.present_threshold_ms
-            << L" ms, Effective: " << eff_thresh << L" ms)\r\n";
+        oss << STUTTO_TEXT(L"  STUTTER DURATION:    ", L"  卡顿时长：    ") << std::fixed << std::setprecision(2)
+            << r.trigger.duration_ms << STUTTO_TEXT(L" ms (Nominal: ", L" ms (标称 ") << r.present_threshold_ms
+            << STUTTO_TEXT(L" ms, Effective: ", L" ms，实际 ") << eff_thresh << L" ms)\r\n";
     }
-    oss << L"  CAPTURE WINDOW:      " << r.window_pre_ms << L" ms pre-trigger / " << r.window_post_ms << L" ms post-trigger\r\n";
+    oss << STUTTO_TEXT(L"  CAPTURE WINDOW:      ", L"  采集窗口：   触发前 ") << r.window_pre_ms << STUTTO_TEXT(L" ms pre-trigger / ", L" ms / 触发后 ") << r.window_post_ms << STUTTO_TEXT(L" ms post-trigger\r\n", L" ms\r\n");
     const bool report_kernel_degraded = stuttometer::is_kernel_etw_degraded(r);
 
-    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier)
-        << (report_kernel_degraded ? L" [DEGRADED: Kernel ETW inactive]" : L"")
-        << (effective_redact ? L" [REDACTED]" : L"") << L"\r\n";
-    oss << L"  EVENT CONTEXT:       " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
+    oss << STUTTO_TEXT(L"  PROVIDER TIER:       ", L"  采集级别：    ") << utf8_to_wstring(r.provider_tier)
+        << (report_kernel_degraded ? STUTTO_TEXT(L" [DEGRADED: Kernel ETW inactive]", L" [受限，内核 ETW 未启用]") : L"")
+        << (effective_redact ? STUTTO_TEXT(L" [REDACTED]", L" [已隐藏]") : L"") << L"\r\n";
+    oss << STUTTO_TEXT(L"  EVENT CONTEXT:       ", L"  事件上下文：  ") << utf8_to_wstring(stuttometer::gui_display::category(event_context_class_to_string(r.event_context.classification)));
     if (r.event_context.classification != EventContextClass::UNCLASSIFIED) {
-        oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << L"% conf";
+        oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << STUTTO_TEXT(L"% conf", L"% 置信度");
         if (r.event_context.present_mode_changed) {
-            oss << L", present-mode shift";
+            oss << STUTTO_TEXT(L", present-mode shift", L"，呈现模式变化");
         }
         if (stuttometer::should_suppress_event_context(r.event_context)) {
-            oss << L", suppressed";
+            oss << STUTTO_TEXT(L", suppressed", L"，已抑制");
         }
         oss << L")";
     }
@@ -316,36 +317,36 @@ static void update_inspector(int selected_index) {
 
     if (r.diagnoses.empty()) {
         oss << L"  ------------------------------------------------------------------------------\r\n";
-        oss << L"   ROOT-CAUSE DIAGNOSIS: No anomalies detected exceeding thresholds.\r\n";
+        oss << STUTTO_TEXT(L"   ROOT-CAUSE DIAGNOSIS: No anomalies detected exceeding thresholds.\r\n", L"   原因分析：未检测到超过阈值的异常。\r\n");
         oss << L"  ------------------------------------------------------------------------------\r\n";
     } else {
         oss << L"  ------------------------------------------------------------------------------\r\n";
-        oss << L"   RANKED ROOT-CAUSE DIAGNOSES:\r\n";
+        oss << STUTTO_TEXT(L"   RANKED ROOT-CAUSE DIAGNOSES:\r\n", L"   可能原因排名\r\n");
         oss << L"  ------------------------------------------------------------------------------\r\n";
 
         const bool redact_details = effective_redact || r.attribution_redacted;
 
         for (const auto& diag : r.diagnoses) {
-            oss << L"   Rank #" << diag.rank << L": " << utf8_to_wide(display::hypothesis_display(diag.hypothesis)) << L"\r\n";
-            oss << L"   Confidence: " << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
+            oss << STUTTO_TEXT(L"   Rank #", L"   排名 #") << diag.rank << L": " << utf8_to_wide(stuttometer::gui_display::hypothesis_display(diag.hypothesis)) << L"\r\n";
+            oss << STUTTO_TEXT(L"   Confidence: ", L"   置信度：") << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
             const std::string diag_summary = redact_details
                 ? redact_diagnosis_summary(r, diag, report_ids)
                 : diag.summary;
-            oss << L"   Summary:    " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
+            oss << STUTTO_TEXT(L"   Summary:    ", L"   摘要：  ") << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
 
             if (!diag.evidence.empty()) {
-                oss << L"     Supporting Evidence Timeline (" << diag.evidence.size() << L" items):\r\n";
+                oss << STUTTO_TEXT(L"     Supporting Evidence Timeline (", L"     证据时间线（") << diag.evidence.size() << STUTTO_TEXT(L" items):\r\n", L" 项）\r\n");
                 for (size_t i = 0; i < diag.evidence.size(); ++i) {
                     const auto& ev = diag.evidence[i];
                     const std::string mod_name = redact_details
                         ? get_redacted_module_name(ev.driver_module, true)
                         : ev.driver_module;
-                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | Module: " << utf8_to_wstring(mod_name);
+                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << STUTTO_TEXT(L" | Module: ", L" | 模块：") << utf8_to_wstring(mod_name);
                     if (ev.duration_us > 0) {
-                        oss << L" | Duration: " << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
+                        oss << STUTTO_TEXT(L" | Duration: ", L" | 时长：") << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
                     }
-                    oss << L" | Core: " << static_cast<int>(ev.cpu_core);
-                    oss << L" | Offset: " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
+                    oss << STUTTO_TEXT(L" | Core: ", L" | 核心：") << static_cast<int>(ev.cpu_core);
+                    oss << STUTTO_TEXT(L" | Offset: ", L" | 偏移：") << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
                     if (!ev.extra_info.empty()) {
                         const std::string extra = redact_details
                             ? mask_sys_tokens_in_text(redact_text_with_ids(ev.extra_info, report_ids))
@@ -360,19 +361,19 @@ static void update_inspector(int selected_index) {
     }
 
     oss << L"  ------------------------------------------------------------------------------\r\n";
-    oss << L"   FLIGHT RECORDER METRICS:\r\n";
+    oss << STUTTO_TEXT(L"   FLIGHT RECORDER METRICS:\r\n", L"   环形记录器统计\r\n");
     oss << L"  ------------------------------------------------------------------------------\r\n";
-    oss << L"   Total Events: " << r.total_events << L"\r\n";
+    oss << STUTTO_TEXT(L"   Total Events: ", L"   事件总数：") << r.total_events << L"\r\n";
     auto fmt_kcount = [](bool active, uint64_t count) -> std::wstring {
-        return active ? std::to_wstring(count) : L"(inactive)";
+        return active ? std::to_wstring(count) : STUTTO_TEXT(L"(inactive)", L"(未启用)");
     };
     oss << L"   DPC: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.dpc)
         << L" | ISR: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.isr)
-        << L" | Disk I/O: " << fmt_kcount(r.provider_context.kernel_disk_active, r.event_counts.disk)
-        << L" | CSwitch: " << fmt_kcount(r.provider_context.kernel_cswitch_active, r.event_counts.cswitch) << L"\r\n";
-    oss << L"   DXGI Present: " << r.event_counts.dxgi << L" | Audio: " << r.event_counts.audio << L"\r\n";
-    oss << L"   Buffer Drops: " << r.dropped_events << L" | Upstream Lost: " << r.etw_events_lost << L"\r\n";
-    oss << L"   Evictions: " << r.unpaired_evictions << L" | Ins Failures: " << r.insertion_failures << L"\r\n";
+        << STUTTO_TEXT(L" | Disk I/O: ", L" | 磁盘 I/O：") << fmt_kcount(r.provider_context.kernel_disk_active, r.event_counts.disk)
+        << STUTTO_TEXT(L" | CSwitch: ", L" | 上下文切换：") << fmt_kcount(r.provider_context.kernel_cswitch_active, r.event_counts.cswitch) << L"\r\n";
+    oss << L"   DXGI Present: " << r.event_counts.dxgi << STUTTO_TEXT(L" | Audio: ", L" | 音频：") << r.event_counts.audio << L"\r\n";
+    oss << STUTTO_TEXT(L"   Buffer Drops: ", L"   缓冲区丢弃：") << r.dropped_events << STUTTO_TEXT(L" | Upstream Lost: ", L" | 上游丢失：") << r.etw_events_lost << L"\r\n";
+    oss << STUTTO_TEXT(L"   Evictions: ", L"   淘汰：") << r.unpaired_evictions << STUTTO_TEXT(L" | Ins Failures: ", L" | 插入失败：") << r.insertion_failures << L"\r\n";
 
     SetWindowTextW(g_h_edit_inspector, oss.str().c_str());
     sync_inspector_scrollbar(g_h_edit_inspector);
@@ -400,19 +401,19 @@ static void insert_record_into_listview(const StutterRecord& rec, int item_index
         w_time.pop_back();
     }
     const bool effective_redact = g_settings_config.redact || (rec.report && rec.report->redacted);
-    std::wstring w_proc = effective_redact ? L"[REDACTED]" : utf8_to_wstring(rec.process_name);
+    std::wstring w_proc = effective_redact ? STUTTO_TEXT(L"[REDACTED]", L"[已隐藏]") : utf8_to_wstring(rec.process_name);
     std::wstring w_trig = utf8_to_wstring(rec.trigger_reason);
 
     std::wstring w_dur;
     if (rec.report && rec.report->trigger.source == TriggerSource::AUDIO_GLITCH) {
-        w_dur = L"Glitch (x" + std::to_wstring(rec.report->trigger.glitch_count) + L")";
+        w_dur = STUTTO_TEXT(L"Glitch (x", L"音频异常 (x") + std::to_wstring(rec.report->trigger.glitch_count) + L")";
     } else {
         std::wostringstream oss_dur;
         oss_dur << std::fixed << std::setprecision(1) << rec.duration_ms << L" ms";
         w_dur = oss_dur.str();
     }
 
-    std::wstring w_diag = utf8_to_wide(display::hypothesis_display(rec.top_hypothesis));
+    std::wstring w_diag = utf8_to_wide(stuttometer::gui_display::hypothesis_display(rec.top_hypothesis));
     std::wstring w_conf = std::to_wstring(static_cast<int>(rec.confidence * 100.0 + 0.5)) + L"%";
 
     ListView_SetItemText(g_h_list_stutters, item_index, 1, w_time.data());
@@ -484,20 +485,20 @@ static void handle_new_report(
     } else if (report->trigger.target_pid != 0) {
         rec.process_name = "PID:" + std::to_string(report->trigger.target_pid);
     } else if (report->trigger.source == TriggerSource::AUDIO_GLITCH) {
-        rec.process_name = "System Audio";
+        rec.process_name = STUTTO_TEXT("System Audio", "系统音频");
     } else if (report->trigger.source == TriggerSource::DWM_GLITCH) {
-        rec.process_name = "Desktop (DWM)";
+        rec.process_name = STUTTO_TEXT("Desktop (DWM)", "桌面 (DWM)");
     } else {
-        rec.process_name = "System-Wide";
+        rec.process_name = STUTTO_TEXT("System-Wide", "全局");
     }
-    std::string trig_str = std::string(display::trigger_source_display(trigger_source_to_string(report->trigger.source)));
+    std::string trig_str = std::string(stuttometer::gui_display::trigger_source_display(trigger_source_to_string(report->trigger.source)));
     if (report->trigger.reason != TriggerReason::NONE && report->trigger.reason != TriggerReason::STATIC_THRESHOLD) {
-        trig_str += " (" + std::string(display::trigger_reason_display(trigger_reason_to_string(report->trigger.reason))) + ")";
+        trig_str += " (" + std::string(stuttometer::gui_display::trigger_reason_display(trigger_reason_to_string(report->trigger.reason))) + ")";
     }
     if (report->event_context.classification == EventContextClass::LOADING_SCREEN) {
-        trig_str += " [Loading]";
+        trig_str += STUTTO_TEXT(" [Loading]", " [加载]");
     } else if (report->event_context.classification == EventContextClass::STATE_TRANSITION) {
-        trig_str += " [Transition]";
+        trig_str += STUTTO_TEXT(" [Transition]", " [切换]");
     }
     rec.trigger_reason = trig_str;
     rec.duration_ms = report->trigger.duration_ms;
@@ -630,7 +631,7 @@ static void clear_stutter_history() {
     reset_osd_aggregation_state();
     g_osd_toast.hide();
     if (g_current_session_state == GuiSessionState::IDLE) {
-        g_status_text = L"IDLE (Ready to monitor)";
+        g_status_text = STUTTO_TEXT(L"IDLE (Ready to monitor)", L"空闲（就绪）");
     }
     if (had_degraded_banner && g_hwnd_main) {
         relayout_main_window();
@@ -716,7 +717,7 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
     g_cached_processes = *procs;
 
     SendMessageW(g_h_combo_process, CB_RESETCONTENT, 0, 0);
-    int all_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"All Processes (System-Wide)")));
+    int all_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(STUTTO_TEXT(L"All Processes (System-Wide)", L"所有进程（全局监测）"))));
     SendMessageW(g_h_combo_process, CB_SETITEMDATA, all_idx, static_cast<LPARAM>(-1));
 
     // Synthetic entry insertion if browsed target is set and not currently running
@@ -796,13 +797,13 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
 static std::wstring format_etw_banner_reason(uint32_t win32_err) {
     switch (win32_err) {
         case ERROR_ACCESS_DENIED:
-            return L"Error 5: Access denied - run as Administrator";
+            return STUTTO_TEXT(L"Error 5: Access denied - run as Administrator", L"错误 5：访问被拒绝，请以管理员身份运行");
         case ERROR_ALREADY_EXISTS:
-            return L"Error 183: Session owned by another tool, e.g. WPA/PresentMon/AV";
+            return STUTTO_TEXT(L"Error 183: Session owned by another tool, e.g. WPA/PresentMon/AV", L"错误 183：会话已被 WPA、PresentMon 或杀毒软件等工具占用");
         case ERROR_NO_SYSTEM_RESOURCES:
-            return L"Error 1450: ETW session or system logger slot limit reached";
+            return STUTTO_TEXT(L"Error 1450: ETW session or system logger slot limit reached", L"错误 1450：ETW 会话或系统记录器已达上限");
         case ERROR_NOT_FOUND:
-            return L"Error 1168: Required ETW provider or schema not found";
+            return STUTTO_TEXT(L"Error 1168: Required ETW provider or schema not found", L"错误 1168：找不到所需的 ETW 提供程序或架构");
         default:
             return utf8_to_wstring(format_etw_start_error(win32_err));
     }
@@ -825,23 +826,23 @@ static void sync_degraded_banner_from_controller(GuiSessionState state) {
     if (show_kernel_deg) {
         const uint32_t kerr = g_controller ? g_controller->last_kernel_start_error() : 0;
         const wchar_t* disabled_list = stuttometer::is_full_provider_tier(g_settings_config.provider_tier)
-            ? L"DPC/ISR, Disk, CSwitch, Page Fault disabled."
-            : L"DPC/ISR, Disk, Page Fault disabled.";
+            ? STUTTO_TEXT(L"DPC/ISR, Disk, CSwitch, Page Fault disabled.", L"DPC/ISR、磁盘、上下文切换和缺页监测已禁用。")
+            : STUTTO_TEXT(L"DPC/ISR, Disk, Page Fault disabled.", L"DPC/ISR、磁盘和缺页监测已禁用。");
         g_degraded_banner_active = true;
         if (kerr != 0) {
-            g_degraded_banner_text = L"Kernel ETW inactive (" + format_etw_banner_reason(kerr) +
+            g_degraded_banner_text = STUTTO_TEXT(L"Kernel ETW inactive (", L"内核 ETW 未启用 (") + format_etw_banner_reason(kerr) +
                 L") - " + disabled_list;
         } else {
-            g_degraded_banner_text = L"Kernel ETW consumer stopped unexpectedly - " + std::wstring(disabled_list);
+            g_degraded_banner_text = STUTTO_TEXT(L"Kernel ETW consumer stopped unexpectedly - ", L"内核 ETW 消费线程意外停止 - ") + std::wstring(disabled_list);
         }
     } else if (show_user_deg) {
         const uint32_t uerr = g_controller ? g_controller->last_user_start_error() : 0;
         g_degraded_banner_active = true;
         if (uerr != 0) {
-            g_degraded_banner_text = L"User ETW inactive (" + format_etw_banner_reason(uerr) +
-                L") - DXGI Present, Audio, DxgKrnl, DWM disabled.";
+            g_degraded_banner_text = STUTTO_TEXT(L"User ETW inactive (", L"用户 ETW 未启用 (") + format_etw_banner_reason(uerr) +
+                STUTTO_TEXT(L") - DXGI Present, Audio, DxgKrnl, DWM disabled.", L") - DXGI Present、音频、DxgKrnl 和 DWM 已禁用。");
         } else {
-            g_degraded_banner_text = L"User ETW consumer stopped unexpectedly - DXGI Present, Audio, DxgKrnl, DWM disabled.";
+            g_degraded_banner_text = STUTTO_TEXT(L"User ETW consumer stopped unexpectedly - DXGI Present, Audio, DxgKrnl, DWM disabled.", L"用户 ETW 消费线程意外停止，DXGI Present、音频、DxgKrnl 和 DWM 已禁用。");
         }
     } else {
         g_degraded_banner_active = false;
@@ -909,12 +910,12 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_browse_target, TRUE);
             if (!g_stutters.empty() || g_capture_elapsed_seconds > 0) {
                 g_status_text = g_degraded_banner_active
-                    ? L"IDLE (Session Complete - Degraded)"
-                    : L"IDLE (Session Complete)";
+                    ? STUTTO_TEXT(L"IDLE (Session Complete - Degraded)", L"空闲（会话已结束，采集受限）")
+                    : STUTTO_TEXT(L"IDLE (Session Complete)", L"空闲（会话已结束）");
             } else {
                 g_status_text = g_degraded_banner_active
-                    ? L"IDLE (Ready - Last session degraded)"
-                    : L"IDLE (Ready to monitor)";
+                    ? STUTTO_TEXT(L"IDLE (Ready - Last session degraded)", L"就绪（上次采集受限）")
+                    : STUTTO_TEXT(L"IDLE (Ready to monitor)", L"空闲（就绪）");
             }
             break;
 
@@ -924,7 +925,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"Starting Trace Sessions...";
+            g_status_text = STUTTO_TEXT(L"Starting Trace Sessions...", L"正在启动跟踪…");
             break;
 
         case GuiSessionState::RUNNING:
@@ -933,7 +934,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"CAPTURING (Kernel + User Active)";
+            g_status_text = STUTTO_TEXT(L"CAPTURING (Kernel + User Active)", L"采集中（内核和用户）");
             break;
 
         case GuiSessionState::DEGRADED_USER_ONLY: {
@@ -942,7 +943,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (User-Only - No Kernel ETW)";
+            g_status_text = STUTTO_TEXT(L"DEGRADED (User-Only - No Kernel ETW)", L"采集受限（仅用户模式）");
             break;
         }
 
@@ -952,7 +953,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (Kernel-Only - No User ETW)";
+            g_status_text = STUTTO_TEXT(L"DEGRADED (Kernel-Only - No User ETW)", L"采集受限（仅内核模式）");
             break;
         }
 
@@ -962,15 +963,15 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"Stopping Trace Sessions...";
+            g_status_text = STUTTO_TEXT(L"Stopping Trace Sessions...", L"正在停止跟踪…");
             break;
     }
 
     if (g_is_target_waiting && state != GuiSessionState::STOPPING) {
         std::wstring armed_w = !g_armed_target_name.empty()
             ? utf8_to_wstring(g_armed_target_name)
-            : (!g_browsed_target_process_name.empty() ? utf8_to_wstring(g_browsed_target_process_name) : L"target");
-        g_status_text = L"WAITING (Armed for " + armed_w + L")" + (g_degraded_banner_active ? L" [DEGRADED]" : L"");
+            : (!g_browsed_target_process_name.empty() ? utf8_to_wstring(g_browsed_target_process_name) : STUTTO_TEXT(L"target", L"目标进程"));
+        g_status_text = STUTTO_TEXT(L"WAITING (Armed for ", L"等待中 (目标：") + armed_w + L")" + (g_degraded_banner_active ? STUTTO_TEXT(L" [DEGRADED]", L" [采集受限]") : L"");
     }
 
     if (prev_banner_active != g_degraded_banner_active && g_hwnd_main) {
@@ -1164,21 +1165,21 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             g_controller = std::make_unique<GuiController>(hwnd);
 
             // Header Settings Button
-            g_h_btn_settings = CreateWindowExW(0, L"BUTTON", L"Settings", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
+            g_h_btn_settings = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Settings", L"设置"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
             SetPropW(g_h_btn_settings, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SendMessageW(g_h_btn_settings, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetPropW(g_h_btn_settings, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SetWindowSubclass(g_h_btn_settings, DarkButtonSubclassProc, IDC_BTN_SETTINGS, 0);
 
             // Header Session Summary Button
-            g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", L"Session Summary", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
+            g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Session Summary", L"会话统计"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
             SetPropW(g_h_btn_session_summary, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SetPropW(g_h_btn_session_summary, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_session_summary, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_session_summary, DarkButtonSubclassProc, IDC_BTN_SESSION_SUMMARY, 0);
 
             // Configuration Controls
-            g_h_lbl_target = CreateWindowExW(0, L"STATIC", L"Target:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_target = CreateWindowExW(0, L"STATIC", STUTTO_TEXT(L"Target:", L"目标："), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_target);
 
@@ -1192,26 +1193,26 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SetWindowSubclass(g_h_combo_process, DarkComboSubclassProc, 0, 0);
 
             // Browse Target Button
-            g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", L"Browse", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
+            g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Browse", L"浏览"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
             SetPropW(g_h_btn_browse_target, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SetPropW(g_h_btn_browse_target, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_browse_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_browse_target, DarkButtonSubclassProc, IDC_BTN_BROWSE_TARGET, 0);
 
             // Action Buttons
-            g_h_btn_start = CreateWindowExW(0, L"BUTTON", L"Start", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_START, NULL, NULL);
+            g_h_btn_start = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Start", L"开始"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_START, NULL, NULL);
             SetPropW(g_h_btn_start, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::PrimaryEmerald));
 
-            g_h_btn_stop = CreateWindowExW(0, L"BUTTON", L"Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_STOP, NULL, NULL);
+            g_h_btn_stop = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Stop", L"停止"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_STOP, NULL, NULL);
             SetPropW(g_h_btn_stop, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::DangerRed));
             EnableWindow(g_h_btn_stop, FALSE);
 
-            g_h_btn_clear = CreateWindowExW(0, L"BUTTON", L"Clear", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLEAR, NULL, NULL);
+            g_h_btn_clear = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Clear", L"清空"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLEAR, NULL, NULL);
             SetPropW(g_h_btn_clear, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             EnableWindow(g_h_btn_clear, FALSE);
 
             // Severity Filter Combobox (Positioned on Configuration Card)
-            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", L"Show:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", STUTTO_TEXT(L"Show:", L"显示："), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_sev_filter, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_sev_filter);
 
@@ -1219,9 +1220,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SendMessageW(g_h_combo_sev_filter, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_dpi(20));
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_dpi(22));
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"All Events");
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"Noticeable & Severe");
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"Severe Only");
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"All Events", L"全部事件"));
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Noticeable & Severe", L"明显和严重"));
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)STUTTO_TEXT(L"Severe Only", L"仅严重"));
             int sev_idx = 1;
             if (g_settings_config.list_severity_filter == ReportSeverity::ALL) sev_idx = 0;
             else if (g_settings_config.list_severity_filter == ReportSeverity::DANGER) sev_idx = 2;
@@ -1246,22 +1247,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             }
 
             // Inspector Header Action Buttons
-            g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", L"Copy Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
+            g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Copy Card", L"复制卡片"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
             SetPropW(g_h_btn_copy_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_copy_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy_card, FALSE);
 
-            g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", L"Export Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
+            g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Export Card", L"导出卡片"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
             SetPropW(g_h_btn_export_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_export_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export_card, FALSE);
 
-            g_h_btn_copy = CreateWindowExW(0, L"BUTTON", L"Copy JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
+            g_h_btn_copy = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Copy JSON", L"复制 JSON"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
             SetPropW(g_h_btn_copy, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_copy, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy, FALSE);
 
-            g_h_btn_export = CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
+            g_h_btn_export = CreateWindowExW(0, L"BUTTON", STUTTO_TEXT(L"Export JSON", L"导出 JSON"), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
             SetPropW(g_h_btn_export, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_export, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export, FALSE);
@@ -1303,12 +1304,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             };
             ColumnDef cols[] = {
                 { LVCFMT_CENTER, scale_dpi(42),  L"#" },
-                { LVCFMT_LEFT,   scale_dpi(105), L"Time (UTC)" },
-                { LVCFMT_LEFT,   scale_dpi(145), L"Target Process" },
-                { LVCFMT_LEFT,   scale_dpi(175), L"Trigger Reason" },
-                { LVCFMT_LEFT,   scale_dpi(105), L"Duration" },
-                { LVCFMT_LEFT,   scale_dpi(280), L"Primary Culprit / Hypothesis" },
-                { LVCFMT_LEFT,   scale_dpi(90),  L"Confidence" }
+                { LVCFMT_LEFT,   scale_dpi(105), STUTTO_TEXT(L"Time (UTC)", L"时间 (UTC)") },
+                { LVCFMT_LEFT,   scale_dpi(145), STUTTO_TEXT(L"Target Process", L"目标进程") },
+                { LVCFMT_LEFT,   scale_dpi(175), STUTTO_TEXT(L"Trigger Reason", L"触发原因") },
+                { LVCFMT_LEFT,   scale_dpi(105), STUTTO_TEXT(L"Duration", L"时长") },
+                { LVCFMT_LEFT,   scale_dpi(280), STUTTO_TEXT(L"Primary Culprit / Hypothesis", L"主要原因推测") },
+                { LVCFMT_LEFT,   scale_dpi(90),  STUTTO_TEXT(L"Confidence", L"置信度") }
             };
 
             for (size_t i = 0; i < std::size(cols); ++i) {
@@ -1334,7 +1335,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             // Register Hotkey with loaded configuration
             UnregisterHotKey(hwnd, ID_HOTKEY_TOGGLE_CAPTURE);
             if (!RegisterHotKey(hwnd, ID_HOTKEY_TOGGLE_CAPTURE, g_hotkey_mods | MOD_NOREPEAT, g_hotkey_vk)) {
-                append_engine_log(L"[WARN] Hotkey " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" is in use by another application.");
+                append_engine_log(STUTTO_TEXT(L"[WARN] Hotkey ", L"[警告] 快捷键 ") + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + STUTTO_TEXT(L" is in use by another application.", L" 已被其他应用占用。"));
             }
 
             RECT init_rc{};
@@ -1454,12 +1455,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 SetBkMode(mem_dc, TRANSPARENT);
                 SelectObject(mem_dc, g_font_ui_bold);
 
-                std::wstring insp_label = L"Diagnostic Report Inspector";
+                std::wstring insp_label = STUTTO_TEXT(L"Diagnostic Report Inspector", L"诊断报告详情");
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
                     const auto& hdr_rec = g_stutters[g_selected_stutter_index];
                     const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
                     const std::string& hdr_proc = hdr_redacted ? std::string("Process_REDACTED") : hdr_rec.process_name;
-                    insp_label = L"Event #" + std::to_wstring(hdr_rec.id) + L" - " + utf8_to_wstring(hdr_proc);
+                    insp_label = STUTTO_TEXT(L"Event #", L"事件 #") + std::to_wstring(hdr_rec.id) + L" - " + utf8_to_wstring(hdr_proc);
                 }
 
                 // Calculate action buttons start boundary matching layout_controls (4 buttons x 96px + gaps)
@@ -1469,14 +1470,14 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
                     const auto& rec = g_stutters[g_selected_stutter_index];
-                    std::wstring tag_text = utf8_to_wstring(attribution_to_string(rec.report ? rec.report->attribution : AttributionTag::UNKNOWN));
+                    std::wstring tag_text = utf8_to_wstring(stuttometer::gui_display::category(attribution_to_string(rec.report ? rec.report->attribution : AttributionTag::UNKNOWN)));
                     COLORREF tag_color = get_attribution_color(rec.report ? rec.report->attribution : AttributionTag::UNKNOWN);
 
                     wchar_t conf_text[32];
-                    swprintf_s(conf_text, L"%.1f%% Conf", rec.confidence * 100.0);
+                    swprintf_s(conf_text, STUTTO_TEXT(L"%.1f%% Conf", L"置信度 %.1f%%"), rec.confidence * 100.0);
                     COLORREF conf_color = COLOR_TEXT_LABEL;
 
-                    std::wstring frames_text = std::to_wstring(rec.report ? rec.report->frame_timeline.size() : 0) + L" Frames";
+                    std::wstring frames_text = std::to_wstring(rec.report ? rec.report->frame_timeline.size() : 0) + STUTTO_TEXT(L" Frames", L" 帧");
 
                     RECT rc_calc{};
                     DrawTextW(mem_dc, tag_text.c_str(), -1, &rc_calc, DT_CALCRECT | DT_SINGLELINE);
@@ -1633,7 +1634,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     auto cfg = read_gui_config();
                     latch_armed_target(cfg);
                     if (!g_controller->start_session_async(cfg)) {
-                        MessageBoxW(hwnd, L"Capture session is already active or starting.", L"Capture Notice", MB_OK | MB_ICONINFORMATION);
+                        MessageBoxW(hwnd, STUTTO_TEXT(L"Capture session is already active or starting.", L"采集已在运行或正在启动。"), STUTTO_TEXT(L"Capture Notice", L"采集提示"), MB_OK | MB_ICONINFORMATION);
                     }
                     break;
                 }
@@ -1678,11 +1679,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                             pDlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
                         }
                         COMDLG_FILTERSPEC filters[] = {
-                            { L"Executable files (*.exe)", L"*.exe" },
-                            { L"All files (*.*)", L"*.*" }
+                            { STUTTO_TEXT(L"Executable files (*.exe)", L"可执行文件 (*.exe)"), L"*.exe" },
+                            { STUTTO_TEXT(L"All files (*.*)", L"所有文件 (*.*)"), L"*.*" }
                         };
                         pDlg->SetFileTypes(ARRAYSIZE(filters), filters);
-                        pDlg->SetTitle(L"Select Target Executable");
+                        pDlg->SetTitle(STUTTO_TEXT(L"Select Target Executable", L"选择目标程序"));
 
                         struct BrowseDialogGuard {
                             bool& flag;
@@ -1898,22 +1899,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_TIMER: {
             if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_copy)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_copy, L"Copy JSON");
+                SetWindowTextW(g_h_btn_copy, STUTTO_TEXT(L"Copy JSON", L"复制 JSON"));
                 InvalidateRect(g_h_btn_copy, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_copy_card)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_copy_card, L"Copy Card");
+                SetWindowTextW(g_h_btn_copy_card, STUTTO_TEXT(L"Copy Card", L"复制卡片"));
                 InvalidateRect(g_h_btn_copy_card, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_export)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_export, L"Export JSON");
+                SetWindowTextW(g_h_btn_export, STUTTO_TEXT(L"Export JSON", L"导出 JSON"));
                 InvalidateRect(g_h_btn_export, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_export_card)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_export_card, L"Export Card");
+                SetWindowTextW(g_h_btn_export_card, STUTTO_TEXT(L"Export Card", L"导出卡片"));
                 InvalidateRect(g_h_btn_export_card, NULL, TRUE);
                 return 0;
             }
@@ -2257,7 +2258,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     wc.hIconSm = hIconSmall ? hIconSmall : wc.hIcon;
 
     if (!RegisterClassExW(&wc)) {
-        MessageBoxW(NULL, L"Failed to register window class.", L"Error", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, STUTTO_TEXT(L"Failed to register window class.", L"注册窗口类失败。"), STUTTO_TEXT(L"Error", L"错误"), MB_OK | MB_ICONERROR);
         stuttometer::gui::stop_capture_sound();
     stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
@@ -2307,7 +2308,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     HWND hwnd = CreateWindowExW(
         0,
         L"StuttometerMainWindowClass",
-        L"Stuttometer - Real-Time ETW Stutter & Glitch Diagnostic Utility",
+        STUTTO_TEXT(L"Stuttometer - Real-Time ETW Stutter & Glitch Diagnostic Utility", L"Stuttometer - 实时卡顿与音频异常诊断（简体中文）"),
         dwStyle,
         pos_x, pos_y,
         win_w, win_h,
@@ -2315,7 +2316,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     );
 
     if (!hwnd) {
-        MessageBoxW(NULL, L"Failed to create main application window.", L"Error", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, STUTTO_TEXT(L"Failed to create main application window.", L"创建主窗口失败。"), STUTTO_TEXT(L"Error", L"错误"), MB_OK | MB_ICONERROR);
         stuttometer::gui::stop_capture_sound();
     stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
