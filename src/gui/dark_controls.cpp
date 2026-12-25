@@ -2,6 +2,7 @@
 #include "theme.hpp"
 #include "gui_state.hpp"
 #include "gui_helpers.hpp"
+#include "stuttometer/internal/i18n.hpp"
 
 #include <algorithm>
 #include <string>
@@ -414,17 +415,22 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                     std::wstring subtitle_str;
 
                     if (is_capturing) {
-                        title_str = L"Actively Monitoring for Stutters...";
-                        subtitle_str = L"Trace buffers recording. Stutter events and root-cause diagnoses will appear here when detected.";
+                        title_str = i18n::t("card.title.monitoring");
+                        subtitle_str = i18n::t("card.subtitle.monitoring");
                     } else if (is_starting) {
-                        title_str = L"Starting Trace Sessions...";
-                        subtitle_str = L"Initializing kernel and user ETW event providers...";
+                        title_str = i18n::t("card.title.starting");
+                        subtitle_str = i18n::t("card.subtitle.starting");
                     } else if (is_stopping) {
-                        title_str = L"Stopping Trace Sessions...";
-                        subtitle_str = L"Flushing in-flight buffers and stopping trace sessions...";
+                        title_str = i18n::t("card.title.stopping");
+                        subtitle_str = i18n::t("card.subtitle.stopping");
                     } else {
-                        title_str = L"No Stutter Events Detected";
-                        subtitle_str = L"Click 'Start' or press " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" to monitor frame drops and ETW telemetry.";
+                        title_str = i18n::t("card.title.no_events");
+                        std::wstring sub = i18n::t("card.subtitle.no_events");
+                        size_t pos = sub.find(L"{hotkey}");
+                        if (pos != std::wstring::npos) {
+                            sub.replace(pos, 8, format_hotkey_display(g_hotkey_mods, g_hotkey_vk));
+                        }
+                        subtitle_str = sub;
                     }
 
                     // Watermark Title (centered vertically without decorative circle pip)

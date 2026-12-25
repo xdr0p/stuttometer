@@ -95,6 +95,7 @@ add_library(stuttometer_core STATIC
   src/process_watcher.cpp
   src/detection_presets.cpp
   src/display_strings.cpp
+  src/i18n.cpp
 )
 
 target_include_directories(stuttometer_core

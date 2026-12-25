@@ -3,6 +3,7 @@
 #include "theme.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/internal/display_strings.hpp"
+#include "stuttometer/internal/i18n.hpp"
 #include "stuttometer/version.hpp"
 
 #include <objidl.h>
@@ -74,9 +75,9 @@ std::wstring format_offset(double ms) {
     std::wstringstream ss;
     ss << std::showpos;
     if (std::abs(ms) >= 1000.0) {
-        ss << std::fixed << std::setprecision(1) << (ms / 1000.0) << L" s";
+        ss << std::fixed << std::setprecision(1) << (ms / 1000.0) << i18n::t("fmt.seconds");
     } else {
-        ss << std::fixed << std::setprecision(0) << ms << L" ms";
+        ss << std::fixed << std::setprecision(0) << ms << i18n::t("fmt.milliseconds");
     }
     return ss.str();
 }
@@ -287,13 +288,13 @@ static std::wstring format_trigger_source_label(TriggerSource s) {
 // -----------------------------------------------------------------------------
 // Main rendering
 // -----------------------------------------------------------------------------
-static const wchar_t* attribution_title_label(AttributionTag tag) noexcept {
+static std::wstring attribution_title_label(AttributionTag tag) noexcept {
     switch (tag) {
-        case AttributionTag::GAME_ENGINE:         return L"Game Engine";
-        case AttributionTag::DWM_COMPOSITION:     return L"DWM Composition";
-        case AttributionTag::EXTERNAL_CONTENTION: return L"External Contention";
+        case AttributionTag::GAME_ENGINE:         return i18n::t("attr.game_engine");
+        case AttributionTag::DWM_COMPOSITION:     return i18n::t("attr.dwm_composition");
+        case AttributionTag::EXTERNAL_CONTENTION: return i18n::t("attr.external_contention");
         case AttributionTag::UNKNOWN:
-        default:                                  return L"Unknown";
+        default:                                  return i18n::t("attr.unknown");
     }
 }
 
@@ -301,9 +302,19 @@ static std::wstring format_span_label(double ms) {
     wchar_t buf[32]{};
     const double abs_ms = std::abs(ms);
     if (abs_ms >= 1000.0) {
-        wfmt(buf, L"%.1f s", abs_ms / 1000.0);
+        int n = wfmt(buf, L"%.1f", abs_ms / 1000.0);
+        if (n > 0) {
+            std::wstring result = buf;
+            result += i18n::t("fmt.seconds");
+            return result;
+        }
     } else {
-        wfmt(buf, L"%.0f ms", abs_ms);
+        int n = wfmt(buf, L"%.0f", abs_ms);
+        if (n > 0) {
+            std::wstring result = buf;
+            result += i18n::t("fmt.milliseconds");
+            return result;
+        }
     }
     return buf;
 }
@@ -465,15 +476,15 @@ static void draw_card(
     const bool is_unconfirmed = report.diagnoses.empty() || report.diagnoses[0].confidence <= 0.0;
     std::wstring conf_str;
     if (is_unconfirmed) {
-        conf_str = L"Unconfirmed";
+        conf_str = i18n::t("conf.unconfirmed");
     } else {
         double top_confidence = report.diagnoses[0].confidence;
-        wchar_t conf_buf[32]{};
-        if (wfmt(conf_buf, L"%lld%% Confidence", static_cast<long long>(std::lround(top_confidence * 100.0))) <= 0) {
-            conf_str = L"0% Confidence";
-        } else {
-            conf_str = conf_buf;
+        std::wstring conf_tpl = i18n::t("conf.pct");
+        size_t pct_pos = conf_tpl.find(L"{pct}");
+        if (pct_pos != std::wstring::npos) {
+            conf_tpl.replace(pct_pos, 5, std::to_wstring(static_cast<long long>(std::lround(top_confidence * 100.0))));
         }
+        conf_str = conf_tpl;
     }
 
     // Row 1 Right: 6px colored dot + WCAG-safe neutral inline "<Category> · <Confidence>"
@@ -513,7 +524,7 @@ static void draw_card(
         if (effective_redact || report.attribution_redacted) {
             culprit = get_redacted_module_name(culprit, true);
         }
-        if (culprit.empty()) culprit = "Unattributed Anomaly";
+        if (culprit.empty()) culprit = utf16_to_utf8(i18n::t("diag.unattributed"));
         std::wstring culprit_w = utf8_to_wide(culprit);
 
         const float culprit_x = side_margin + 16.0f * s;
@@ -525,7 +536,7 @@ static void draw_card(
     // Row 2: Diagnosis Summary
     {
         std::string summary = report.diagnoses.empty()
-            ? "No conclusive diagnosis available for this event."
+            ? utf16_to_utf8(i18n::t("diag.no_conclusive"))
             : report.diagnoses[0].summary;
         if (!report.diagnoses.empty() && (effective_redact || report.attribution_redacted)) {
             const auto ids = collect_report_ids(report);
@@ -541,15 +552,15 @@ static void draw_card(
         wchar_t warn_buf[192]{};
         int warn_len = 0;
         if (total_loss > 0 && kernel_degraded) {
-            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive | Telemetry Loss: %llu event(s)",
+            warn_len = wfmt(warn_buf, i18n::t("warn.degraded_kernel_loss").c_str(),
                             static_cast<unsigned long long>(total_loss));
         } else if (total_loss > 0) {
-            warn_len = wfmt(warn_buf, L"[!] Telemetry Loss: %llu event(s) dropped upstream",
+            warn_len = wfmt(warn_buf, i18n::t("warn.degraded_telemetry_loss").c_str(),
                             static_cast<unsigned long long>(total_loss));
         } else if (stuttometer::is_full_provider_tier(report.provider_tier)) {
-            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive (DPC/ISR, Disk, CSwitch, Page Fault unavailable)");
+            warn_len = wfmt(warn_buf, i18n::t("warn.degraded_kernel_full").c_str());
         } else {
-            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive (DPC/ISR, Disk, Page Fault unavailable)");
+            warn_len = wfmt(warn_buf, i18n::t("warn.degraded_kernel_partial").c_str());
         }
         if (warn_len > 0) {
             RectF rc_loss(side_margin + 16.0f * s, row3_top_y, content_w - 32.0f * s, 16.0f * s);
@@ -598,27 +609,31 @@ static void draw_card(
 
     // Col 1: Stall Duration / Judder Span
     {
-        const wchar_t* kpi1_title = is_judder ? L"Judder Span" : L"Stall Duration";
+        const std::wstring kpi1_title = is_judder ? i18n::t("kpi.judder_span") : i18n::t("kpi.stall_duration");
         std::wstring dur_main;
         std::wstring dur_sub;
         if (is_audio_event) {
             uint32_t gc = report.trigger.glitch_count > 0 ? report.trigger.glitch_count : 1;
-            dur_main = L"Glitch (x" + std::to_wstring(gc) + L")";
-            dur_sub  = L"Audio buffer underrun";
+            std::wstring ag_tpl = i18n::t("audio.glitch_x");
+            size_t ag_pos = ag_tpl.find(L"{count}");
+            if (ag_pos != std::wstring::npos) ag_tpl.replace(ag_pos, 7, std::to_wstring(gc));
+            dur_main = ag_tpl;
+            dur_sub  = i18n::t("audio.buffer_underrun");
         } else if (is_judder) {
             wchar_t dur_buf[32]{};
-            wfmt(dur_buf, L"%.1f ms", detail::sanitize_ms(report.trigger.duration_ms));
+            wfmt(dur_buf, L"%.1f%s", detail::sanitize_ms(report.trigger.duration_ms), i18n::t("fmt.milliseconds").c_str());
             dur_main = dur_buf;
 
-            wchar_t j_buf[64]{};
-            wfmt(j_buf, L"%u alternations \u00B7 %u%% swing",
-                 report.trigger.judder_alternations,
-                 report.trigger.judder_max_swing_q100);
-            dur_sub = j_buf;
+            std::wstring j_tpl = i18n::t("judder.alternations");
+            size_t alt_pos = j_tpl.find(L"{alt}");
+            if (alt_pos != std::wstring::npos) j_tpl.replace(alt_pos, 5, std::to_wstring(report.trigger.judder_alternations));
+            size_t swing_pos = j_tpl.find(L"{swing}");
+            if (swing_pos != std::wstring::npos) j_tpl.replace(swing_pos, 7, std::to_wstring(report.trigger.judder_max_swing_q100));
+            dur_sub = j_tpl;
         } else {
             const double dur_ms = detail::sanitize_ms(report.trigger.duration_ms);
             wchar_t dur_buf[32]{};
-            wfmt(dur_buf, L"%.1f ms", dur_ms);
+            wfmt(dur_buf, L"%.1f%s", dur_ms, i18n::t("fmt.milliseconds").c_str());
             dur_main = dur_buf;
 
             const double base_ms = detail::sanitize_ms(report.trigger.baseline_avg_ms);
@@ -628,14 +643,14 @@ static void draw_card(
 
             if (ratio > 0.0 && base_ms > 0.0) {
                 wchar_t ratio_buf[64]{};
-                wfmt(ratio_buf, L"%.2fx over %.1f ms baseline", ratio, base_ms);
+                wfmt(ratio_buf, i18n::t("ratio.over_baseline").c_str(), ratio, base_ms);
                 dur_sub = ratio_buf;
             } else if (ratio > 0.0) {
                 wchar_t ratio_buf[32]{};
-                wfmt(ratio_buf, L"%.2fx spike ratio", ratio);
+                wfmt(ratio_buf, i18n::t("ratio.spike").c_str(), ratio);
                 dur_sub = ratio_buf;
             } else {
-                dur_sub = L"Single-frame stall";
+                dur_sub = i18n::t("fps.single_frame_stall");
             }
         }
 
@@ -644,7 +659,7 @@ static void draw_card(
             : report.present_threshold_ms;
         MetricSeverity sev = stuttometer::classify_severity(report.trigger, vblank_ref);
         Color val_color = to_gdiplus_color(get_severity_color(sev));
-        draw_kpi_col(0, kpi1_title, dur_main, dur_sub, val_color);
+        draw_kpi_col(0, kpi1_title.c_str(), dur_main, dur_sub, val_color);
     }
 
     // Col 2: Effective Framerate
@@ -657,34 +672,42 @@ static void draw_card(
             : detail::sanitize_ms(report.trigger.duration_ms);
 
         if (is_audio_event || ref_dur_ms <= 0.0) {
-            fps_main = L"N/A";
+            fps_main = i18n::t("fps.n_a");
             fps_sub  = is_audio_event
-                ? L"Audio-only event"
-                : (is_judder ? L"No frame timeline samples" : L"Zero frame duration");
+                ? i18n::t("fps.audio_only")
+                : (is_judder ? i18n::t("fps.no_samples") : i18n::t("fps.zero_duration"));
             val_color = color_text_muted;
         } else if (!std::isfinite(report.trigger.baseline_fps) || report.trigger.baseline_fps <= 0.0) {
             const double stall_fps = 1000.0 / ref_dur_ms;
-            wchar_t fps_buf[48]{};
-            wfmt(fps_buf, L"N/A \u2192 %.1f FPS", stall_fps);
-            fps_main = fps_buf;
-            fps_sub  = L"Baseline framerate unavailable";
+            wchar_t fps_num[32]{};
+            wfmt(fps_num, L"%.1f", stall_fps);
+            fps_main = i18n::t("fps.na_arrow");
+            size_t fpos = fps_main.find(L"{fps}");
+            if (fpos != std::wstring::npos) fps_main.replace(fpos, 5, fps_num);
+            fps_sub  = i18n::t("fps.baseline_unavailable");
         } else {
             const double base_fps = report.trigger.baseline_fps;
             const double stall_fps = 1000.0 / ref_dur_ms;
-            wchar_t fps_buf[48]{};
-            wfmt(fps_buf, L"%.1f \u2192 %.1f FPS", base_fps, stall_fps);
-            fps_main = fps_buf;
+            wchar_t base_num[32]{};
+            wchar_t stall_num[32]{};
+            wfmt(base_num, L"%.1f", base_fps);
+            wfmt(stall_num, L"%.1f", stall_fps);
+            fps_main = i18n::t("fps.arrow");
+            size_t bpos = fps_main.find(L"{base}");
+            if (bpos != std::wstring::npos) fps_main.replace(bpos, 6, base_num);
+            size_t spos = fps_main.find(L"{stall}");
+            if (spos != std::wstring::npos) fps_main.replace(spos, 7, stall_num);
 
             if (stall_fps < base_fps) {
                 const double drop_pct = ((base_fps - stall_fps) / base_fps) * 100.0;
                 wchar_t drop_buf[48]{};
-                wfmt(drop_buf, L"-%.1f%% drop during stall", drop_pct);
+                wfmt(drop_buf, i18n::t("fps.drop_pct").c_str(), drop_pct);
                 fps_sub = drop_buf;
             } else {
-                fps_sub = L"Within baseline";
+                fps_sub = i18n::t("fps.within_baseline");
             }
         }
-        draw_kpi_col(1, L"Effective Framerate", fps_main, fps_sub, val_color);
+        draw_kpi_col(1, i18n::t("kpi.effective_framerate").c_str(), fps_main, fps_sub, val_color);
     }
 
     // Col 3: Trigger
@@ -692,25 +715,29 @@ static void draw_card(
         std::wstring src_main = format_trigger_reason_label(report.trigger.reason);
         std::wstring src_sub  = format_trigger_source_label(report.trigger.source);
         if (report.event_context.classification == EventContextClass::LOADING_SCREEN) {
-            src_sub += L" \u00B7 Loading Screen";
+            src_sub += L" \u00B7 " + i18n::t("ctx.loading_screen");
         } else if (report.event_context.classification == EventContextClass::STATE_TRANSITION) {
-            src_sub += L" \u00B7 State Transition";
+            src_sub += L" \u00B7 " + i18n::t("ctx.state_transition");
         }
-        draw_kpi_col(2, L"Trigger", src_main, src_sub, color_text_label);
+        draw_kpi_col(2, i18n::t("kpi.trigger").c_str(), src_main, src_sub, color_text_label);
     }
 
     // Col 4: Execution Thread
     {
-        std::wstring core_main = L"CPU Core " + std::to_wstring(static_cast<int>(report.trigger.cpu_index));
+        std::wstring core_main = i18n::t("cpu.core");
+        size_t cpu_pos = core_main.find(L"{index}");
+        if (cpu_pos != std::wstring::npos) core_main.replace(cpu_pos, 7, std::to_wstring(static_cast<int>(report.trigger.cpu_index)));
         std::wstring tid_sub;
         if (effective_redact) {
-            tid_sub = L"TID [REDACTED]";
+            tid_sub = i18n::t("tid.redacted");
         } else if (report.trigger.target_tid == 0) {
-            tid_sub = L"TID N/A";
+            tid_sub = i18n::t("tid.na");
         } else {
-            tid_sub = L"TID " + std::to_wstring(report.trigger.target_tid);
+            tid_sub = i18n::t("tid.tid");
+            size_t tid_pos = tid_sub.find(L"{tid}");
+            if (tid_pos != std::wstring::npos) tid_sub.replace(tid_pos, 5, std::to_wstring(report.trigger.target_tid));
         }
-        draw_kpi_col(3, L"Execution Thread", core_main, tid_sub, color_text_label);
+        draw_kpi_col(3, i18n::t("kpi.execution_thread").c_str(), core_main, tid_sub, color_text_label);
     }
 
     // =========================================================================
@@ -725,39 +752,43 @@ static void draw_card(
     // Graph Header (left title + right truthful metadata)
     {
         RectF rc_gh(side_margin + 16.0f * s, pg.graph_y + 10.0f * s, 260.0f * s, 20.0f * s);
-        const wchar_t* hdr = is_audio_event
-            ? L"Audio Underrun Timeline"
-            : L"Frame Pacing Timeline";
+        const std::wstring hdr = is_audio_event
+            ? i18n::t("card.graph.audio_timeline")
+            : i18n::t("card.graph.frame_pacing_timeline");
         auto old_hint = g.GetTextRenderingHint();
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        g.DrawString(hdr, -1, &font_small_bold, rc_gh, &fmt_left, &br_label);
+        g.DrawString(hdr.c_str(), -1, &font_small_bold, rc_gh, &fmt_left, &br_label);
         g.SetTextRenderingHint(old_hint);
 
         if (!is_audio_event && !report.frame_timeline.empty()) {
             const size_t n_frames = report.frame_timeline.size();
             std::wstringstream meta_ss;
-            meta_ss << n_frames << (n_frames == 1 ? L" frame" : L" frames");
+            std::wstring frame_unit = (n_frames == 1) ? i18n::t("frame.singular") : i18n::t("frame.plural");
+            size_t fpos = frame_unit.find(L"{count}");
+            if (fpos != std::wstring::npos) frame_unit.replace(fpos, 7, std::to_wstring(n_frames));
+            meta_ss << frame_unit;
 
             const double span_ms = std::abs(
                 report.frame_timeline.back().offset_from_trigger_ms -
                 report.frame_timeline.front().offset_from_trigger_ms
             );
             if (std::isfinite(span_ms) && span_ms > 0.0) {
-                meta_ss << L" \u00B7 " << format_span_label(span_ms) << L" window";
+                std::wstring span_tpl = i18n::t("timeline.window");
+                size_t span_pos = span_tpl.find(L"{span}");
+                if (span_pos != std::wstring::npos) span_tpl.replace(span_pos, 6, format_span_label(span_ms));
+                meta_ss << span_tpl;
             }
             const double base_ms = detail::sanitize_ms(report.trigger.baseline_avg_ms);
             if (base_ms > 0.0) {
-                wchar_t avg_buf[32]{};
-                wfmt(avg_buf, L" \u00B7 avg %.1f ms", base_ms);
-                meta_ss << avg_buf;
+                std::wstring avg_tpl = i18n::t("timeline.avg_ms");
+                size_t ms_pos = avg_tpl.find(L"{ms}");
+                if (ms_pos != std::wstring::npos) avg_tpl.replace(ms_pos, 4, std::to_wstring(static_cast<int>(base_ms)));
+                meta_ss << avg_tpl;
             }
-            wchar_t max_buf[32]{};
-            if (scale.max_ms >= 100.0) {
-                wfmt(max_buf, L" \u00B7 0\u2013%.0f ms", scale.max_ms);
-            } else {
-                wfmt(max_buf, L" \u00B7 0\u2013%.1f ms", scale.max_ms);
-            }
-            meta_ss << max_buf;
+            std::wstring range_tpl = i18n::t("timeline.range_ms");
+            size_t max_pos = range_tpl.find(L"{max}");
+            if (max_pos != std::wstring::npos) range_tpl.replace(max_pos, 5, std::to_wstring(static_cast<int>(scale.max_ms)));
+            meta_ss << range_tpl;
 
             std::wstring meta_str = meta_ss.str();
             RectF rc_meta(side_margin + 280.0f * s, pg.graph_y + 10.0f * s, pg.content_w - 296.0f * s, 20.0f * s);
@@ -785,7 +816,7 @@ static void draw_card(
         fill_rounded_rect(g, rc_pulse, 3.0f * s, &spike_br, nullptr);
 
         RectF rc_msg(pg.plot_x, pg.plot_y + pg.plot_h + 4.0f * s, pg.plot_w, 16.0f * s);
-        std::wstring msg = L"Audio buffer underrun captured via Microsoft-Windows-Audio";
+        std::wstring msg = i18n::t("card.audio_msg");
         g.DrawString(msg.c_str(), -1, &font_regular, rc_msg, &fmt_center, &br_muted);
     } else {
         // ---- Normal frametime timeline ----
@@ -809,8 +840,8 @@ static void draw_card(
 
             wchar_t ms_buf[32]{};
             int ms_len = (ms_val >= 100.0)
-                ? wfmt(ms_buf, L"%.0f ms", ms_val)
-                : wfmt(ms_buf, L"%.1f ms", ms_val);
+                ? wfmt(ms_buf, L"%.0f%s", ms_val, i18n::t("fmt.milliseconds").c_str())
+                : wfmt(ms_buf, L"%.1f%s", ms_val, i18n::t("fmt.milliseconds").c_str());
             RectF rc_lbl(side_margin + 2.0f * s, y_pos - 8.0f * s, 54.0f * s, 16.0f * s);
             g.DrawString(ms_buf, ms_len, &font_mono, rc_lbl, &fmt_right, &br_dim);
         }
@@ -836,7 +867,7 @@ static void draw_card(
 
         if (report.frame_timeline.empty()) {
             RectF rc_empty(pg.plot_x, pg.plot_y, pg.plot_w, pg.plot_h);
-            g.DrawString(L"No frame timeline points recorded in retained window",
+            g.DrawString(i18n::t("card.graph.no_frames").c_str(),
                          -1, &font_regular, rc_empty, &fmt_center, &br_muted);
         } else {
             const size_t pt_count = report.frame_timeline.size();
@@ -964,7 +995,7 @@ static void draw_card(
             {
                 const double peak_dur = detail::compute_peak_duration(report);
                 wchar_t peak_buf[32]{};
-                int peak_len = wfmt(peak_buf, L"%.1f ms", peak_dur);
+                int peak_len = wfmt(peak_buf, L"%.1f%s", peak_dur, i18n::t("fmt.milliseconds").c_str());
 
                 const float callout_w = 72.0f * s;
                 const float callout_h = 22.0f * s;
@@ -1065,11 +1096,11 @@ static void draw_card(
         const float footer_y = 636.0f * s;
         RectF rc_fl(side_margin, footer_y, 600.0f * s, 24.0f * s);
         g.DrawString(
-            L"Stuttometer - Real-Time Windows ETW Stutter & Glitch Diagnostic Utility",
+            i18n::t("card.footer.stuttometer").c_str(),
             -1, &font_small, rc_fl, &fmt_left, &br_dim);
 
         RectF rc_fr(static_cast<float>(width) - side_margin - 300.0f * s, footer_y, 300.0f * s, 24.0f * s);
-        g.DrawString(L"github.com/xdr0p/stuttometer",
+        g.DrawString(i18n::t("card.footer.github").c_str(),
                      -1, &font_small, rc_fr, &fmt_right, &br_dim);
     }
 }

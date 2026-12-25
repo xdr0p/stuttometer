@@ -1,4 +1,5 @@
 #include "gui_state.hpp"
+#include "stuttometer/internal/i18n.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 
@@ -47,7 +48,7 @@ std::wstring g_settings_file_path;
 std::string g_settings_last_target_process;
 std::string g_browsed_target_process_name;
 ProcessList g_cached_processes;
-std::wstring g_status_text = L"IDLE (Ready to monitor)";
+std::wstring g_status_text;
 
 GuiSessionState g_current_session_state = GuiSessionState::IDLE;
 uint64_t g_capture_start_tick = 0;
@@ -58,7 +59,7 @@ std::string g_armed_target_name;
 bool g_has_received_data = false;
 uint32_t g_session_stutter_count = 0;
 uint32_t g_session_audio_count = 0;
-std::wstring g_metrics_text = L"Time: 00:00  |  Stutters: 0  |  Audio: 0";
+std::wstring g_metrics_text;
 bool g_degraded_banner_active = false;
 std::wstring g_degraded_banner_text;
 
@@ -83,40 +84,43 @@ std::string wstring_to_utf8(const std::wstring& wstr) {
 
 std::wstring format_hotkey_display(UINT fsModifiers, UINT vk) {
     std::wstring res;
-    if (fsModifiers & MOD_CONTROL) res += L"Ctrl+";
-    if (fsModifiers & MOD_SHIFT)   res += L"Shift+";
-    if (fsModifiers & MOD_ALT)     res += L"Alt+";
-    if (fsModifiers & MOD_WIN)     res += L"Win+";
+    if (fsModifiers & MOD_CONTROL) res += i18n::t("hk.ctrl");
+    if (fsModifiers & MOD_SHIFT)   res += i18n::t("hk.shift");
+    if (fsModifiers & MOD_ALT)     res += i18n::t("hk.alt");
+    if (fsModifiers & MOD_WIN)     res += i18n::t("hk.win");
 
     if (vk >= VK_F1 && vk <= VK_F24) {
         res += L"F" + std::to_wstring(vk - VK_F1 + 1);
     } else if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
         res += static_cast<wchar_t>(vk);
     } else if (vk == VK_PAUSE) {
-        res += L"Pause";
+        res += i18n::t("hk.pause");
     } else if (vk == VK_SCROLL) {
-        res += L"ScrollLock";
+        res += i18n::t("hk.scrolllock");
     } else if (vk == VK_INSERT) {
-        res += L"Insert";
+        res += i18n::t("hk.insert");
     } else if (vk == VK_DELETE) {
-        res += L"Delete";
+        res += i18n::t("hk.delete");
     } else if (vk == VK_HOME) {
-        res += L"Home";
+        res += i18n::t("hk.home");
     } else if (vk == VK_END) {
-        res += L"End";
+        res += i18n::t("hk.end");
     } else if (vk == VK_PRIOR) {
-        res += L"PageUp";
+        res += i18n::t("hk.pageup");
     } else if (vk == VK_NEXT) {
-        res += L"PageDown";
+        res += i18n::t("hk.pagedown");
     } else {
         wchar_t key_name[64]{};
         UINT scan_code = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
         if (GetKeyNameTextW(scan_code << 16, key_name, 64) > 0) {
             res += key_name;
         } else if (vk != 0) {
-            res += L"Key" + std::to_wstring(vk);
+            std::wstring key_tpl = i18n::t("hk.key");
+            size_t kpos = key_tpl.find(L"{key}");
+            if (kpos != std::wstring::npos) key_tpl.replace(kpos, 5, std::to_wstring(vk));
+            res += key_tpl;
         } else {
-            res += L"None";
+            res += i18n::t("hk.none");
         }
     }
     return res;
@@ -145,6 +149,7 @@ void init_settings_path() {
 }
 
 void load_user_settings() {
+    if (g_status_text.empty()) g_status_text = i18n::t("status.idle");
     init_settings_path();
     if (g_settings_file_path.empty()) return;
     try {
@@ -211,6 +216,14 @@ void clear_browsed_target() {
     save_user_settings();
 }
 
+static std::wstring format_template(std::wstring tpl, std::wstring_view placeholder, const std::wstring& value) {
+    size_t pos = tpl.find(placeholder);
+    if (pos != std::wstring::npos) {
+        tpl.replace(pos, placeholder.size(), value);
+    }
+    return tpl;
+}
+
 void update_metrics_text() {
     uint64_t elapsed_secs = 0;
     uint32_t stutters = g_session_stutter_count;
@@ -229,13 +242,13 @@ void update_metrics_text() {
         elapsed_secs = g_capture_elapsed_seconds;
     }
 
-    std::wostringstream oss;
-    oss << L"Time: " << format_duration(elapsed_secs)
-        << L"  |  Events: " << stutters;
+    std::wstring result = i18n::t(g_settings_config.enable_audio ? "metrics.time" : "metrics.time_no_audio");
+    result = format_template(std::move(result), L"{time}", format_duration(elapsed_secs));
+    result = format_template(std::move(result), L"{stutters}", std::to_wstring(stutters));
     if (g_settings_config.enable_audio) {
-        oss << L"  |  Audio: " << g_session_audio_count;
+        result = format_template(std::move(result), L"{audio}", std::to_wstring(g_session_audio_count));
     }
-    g_metrics_text = oss.str();
+    g_metrics_text = std::move(result);
 }
 
 GuiConfig read_gui_config() {

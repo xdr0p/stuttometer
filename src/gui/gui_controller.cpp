@@ -5,6 +5,7 @@
 #include "stuttometer/internal/gui_constants.hpp"
 #include "stuttometer/internal/session_helpers.hpp"
 #include "stuttometer/internal/async_report_writer.hpp"
+#include "stuttometer/internal/i18n.hpp"
 #include <algorithm>
 #include <iomanip>
 #include <set>
@@ -459,14 +460,24 @@ void GuiController::session_worker_loop(GuiConfig config) {
             trig_config.present_threshold_ms = disp_info.vblank_interval_ms;
         }
         if (config.present_threshold_manual && (config.present_threshold_ms > 2.0 * disp_info.vblank_interval_ms)) {
-            std::wstringstream ss;
-            ss << L"[CONFIG] Notice: Configured stutter threshold (" 
-               << std::fixed << std::setprecision(1) << config.present_threshold_ms << L" ms) is >2.0x "
-               << L"the detected display refresh interval ("
-               << disp_info.vblank_interval_ms << L" ms, "
-               << std::setprecision(0) << disp_info.refresh_rate_hz << L" Hz). "
-               << L"Stutters under " << std::setprecision(1) << config.present_threshold_ms << L" ms will not be reported.";
-            append_engine_log(ss.str());
+            auto fmt_num = [](double value, int precision) {
+                std::wostringstream s;
+                s << std::fixed << std::setprecision(precision) << value;
+                return s.str();
+            };
+            auto replace_all = [](std::wstring& text, std::wstring_view token, const std::wstring& value) {
+                size_t pos = 0;
+                while ((pos = text.find(token, pos)) != std::wstring::npos) {
+                    text.replace(pos, token.size(), value);
+                    pos += value.size();
+                }
+            };
+            std::wstring notice = i18n::t("config.threshold_notice");
+            const std::wstring threshold_str = fmt_num(config.present_threshold_ms, 1);
+            replace_all(notice, L"{threshold}", threshold_str);
+            replace_all(notice, L"{interval}", fmt_num(disp_info.vblank_interval_ms, 1));
+            replace_all(notice, L"{hz}", fmt_num(disp_info.refresh_rate_hz, 0));
+            append_engine_log(notice);
         }
 
         auto trigger_engine = std::make_unique<TriggerEngine>(trig_config, qpc_freq);
