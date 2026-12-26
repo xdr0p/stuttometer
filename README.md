@@ -174,6 +174,8 @@ Fine-tune buffer capacity, pre/post capture windows, trigger modes (hybrid/dynam
 
 ![Stuttometer Settings Dialog](assets/settings_dialog.png)
 
+**UI Language:** The main window follows the Windows UI language: Simplified Chinese systems get a Chinese main window (controls, list headers, status, and diagnosis headings), other systems get English. To override, set `"language"` in `%LOCALAPPDATA%\Stuttometer\settings.json` to `"zh-CN"`, `"en"`, or `"auto"` (default) and restart the GUI. The Settings dialog, Session Summary, and exported JSON remain English for now.
+
 ---
 
 ## CLI Usage

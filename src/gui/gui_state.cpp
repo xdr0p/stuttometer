@@ -1,4 +1,5 @@
 #include "gui_state.hpp"
+#include "stuttometer/i18n.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 
@@ -230,10 +231,10 @@ void update_metrics_text() {
     }
 
     std::wostringstream oss;
-    oss << L"Time: " << format_duration(elapsed_secs)
-        << L"  |  Events: " << stutters;
+    oss << i18n::tr(i18n::StringId::MetricsTime) << format_duration(elapsed_secs)
+        << i18n::tr(i18n::StringId::MetricsEvents) << stutters;
     if (g_settings_config.enable_audio) {
-        oss << L"  |  Audio: " << g_session_audio_count;
+        oss << i18n::tr(i18n::StringId::MetricsAudio) << g_session_audio_count;
     }
     g_metrics_text = oss.str();
 }
