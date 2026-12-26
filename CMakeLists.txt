@@ -95,6 +95,7 @@ add_library(stuttometer_core STATIC
   src/process_watcher.cpp
   src/detection_presets.cpp
   src/display_strings.cpp
+  src/i18n.cpp
 )
 
 target_include_directories(stuttometer_core
@@ -424,3 +425,11 @@ set_tests_properties(test_gui_helpers PROPERTIES TIMEOUT 30)
 
 
 
+
+add_executable(test_i18n
+  tests/test_i18n.cpp
+)
+target_link_libraries(test_i18n PRIVATE stuttometer_core)
+stuttometer_apply_warnings(test_i18n)
+add_test(NAME test_i18n COMMAND test_i18n)
+set_tests_properties(test_i18n PROPERTIES TIMEOUT 30)

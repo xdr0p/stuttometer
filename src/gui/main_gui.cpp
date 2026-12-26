@@ -10,6 +10,7 @@
 #include "export_utils.hpp"
 #include "settings_dialog.hpp"
 #include "gui_string_utils.hpp"
+#include "stuttometer/i18n.hpp"
 #include "stuttometer/internal/display_strings.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
@@ -34,6 +35,9 @@
 
 namespace stuttometer::gui {
 
+using i18n::StringId;
+using i18n::tr;
+
 static HWND g_h_sev_tooltip = nullptr;
 static std::wstring g_sev_tooltip_text;
 static bool g_browse_dialog_open = false;
@@ -41,18 +45,16 @@ static bool g_browse_dialog_open = false;
 static void update_severity_filter_tooltip() {
     const ReportSeverity active_min_sev = g_settings_config.min_report_severity;
 
-    g_sev_tooltip_text =
-        L"Filters which captured reports are displayed in the list. "
-        L"Detection sensitivity and minor-event capture are controlled by the Detection Preset in Settings.";
+    g_sev_tooltip_text = tr(StringId::SevFilterTooltip);
 
     if (g_settings_config.list_severity_filter == ReportSeverity::ALL &&
         active_min_sev > ReportSeverity::ALL) {
         const wchar_t* gated_label = (active_min_sev == ReportSeverity::DANGER)
-            ? L"events below Severe"
-            : L"events below Noticeable";
-        g_sev_tooltip_text += L"\nNote: The active preset gates out ";
+            ? tr(StringId::SevFilterTooltipGatedSevere)
+            : tr(StringId::SevFilterTooltipGatedNoticeable);
+        g_sev_tooltip_text += L"\n";
         g_sev_tooltip_text += gated_label;
-        g_sev_tooltip_text += L" before reporting; switch to Forensic in Settings to capture all events.";
+        g_sev_tooltip_text += tr(StringId::SevFilterTooltipGatedSuffix);
     }
 }
 
@@ -96,13 +98,14 @@ static void invalidate_inspector_header(HWND hwnd) noexcept {
 
 // Extracts the status label for the bottom-left status bar, preserving diagnostic qualifiers
 static std::wstring get_status_bar_text() {
-    if (g_status_text.rfind(L"Starting", 0) == 0) return L"STARTING";
-    if (g_status_text.rfind(L"Stopping", 0) == 0) return L"STOPPING";
-    if (g_status_text.rfind(L"DEGRADED", 0) == 0 ||
-        g_status_text.rfind(L"WAITING", 0) == 0 ||
-        g_status_text == L"IDLE (Session Complete)" ||
-        g_status_text == L"IDLE (Session Complete - Degraded)" ||
-        g_status_text == L"IDLE (Ready - Last session degraded)") {
+    if (g_status_text == tr(StringId::StatusStarting) ||
+        g_status_text == tr(StringId::StatusStopping) ||
+        g_status_text.rfind(tr(StringId::StatusDegradedUserOnly), 0) == 0 ||
+        g_status_text.rfind(tr(StringId::StatusDegradedKernelOnly), 0) == 0 ||
+        g_status_text.rfind(tr(StringId::StatusWaitingPrefix), 0) == 0 ||
+        g_status_text == tr(StringId::StatusIdleComplete) ||
+        g_status_text == tr(StringId::StatusIdleCompleteDegraded) ||
+        g_status_text == tr(StringId::StatusIdleReadyDegraded)) {
         return g_status_text;
     }
     size_t sp = g_status_text.find(L' ');
@@ -112,24 +115,24 @@ static std::wstring get_status_bar_text() {
 static std::wstring get_trigger_mode_text() {
     if (g_settings_config.frame_trigger_mode == FrameTriggerMode::STATIC_ONLY) {
         if (!g_settings_config.present_threshold_manual) {
-            return L"Trigger Mode: Static (Auto Floor)";
+            return tr(StringId::TriggerStaticAutoFloor);
         }
         int fps_val = static_cast<int>(std::round((g_settings_config.present_threshold_ms > 0.0) ? (1000.0 / g_settings_config.present_threshold_ms) : 60.0));
-        return L"Trigger Mode: Static (" + std::to_wstring(fps_val) + L" FPS Floor)";
+        return std::wstring(tr(StringId::TriggerStaticFpsFloorPrefix)) + std::to_wstring(fps_val) + tr(StringId::TriggerStaticFpsFloorSuffix);
     }
     switch (g_settings_config.detection_preset) {
         case DetectionPreset::BALANCED:
-            return L"Detection: Balanced";
+            return tr(StringId::DetectionBalanced);
         case DetectionPreset::COMPETITIVE:
-            return L"Detection: Competitive";
+            return tr(StringId::DetectionCompetitive);
         case DetectionPreset::CONSERVATIVE:
-            return L"Detection: Conservative";
+            return tr(StringId::DetectionConservative);
         case DetectionPreset::FORENSIC:
-            return L"Detection: Forensic";
+            return tr(StringId::DetectionForensic);
         case DetectionPreset::CUSTOM:
-            return L"Detection: Custom";
+            return tr(StringId::DetectionCustom);
         default:
-            return L"Detection: Custom";
+            return tr(StringId::DetectionCustom);
     }
 }
 
@@ -207,8 +210,8 @@ static void update_inspector(int selected_index) {
         const int prev_first_line = static_cast<int>(SendMessageW(g_h_edit_inspector, EM_GETFIRSTVISIBLELINE, 0, 0));
 
         std::wostringstream oss;
-        oss << L"\r\n  No stutter event selected.\r\n\r\n";
-        oss << L"  Select an entry from the list above to inspect root-cause analysis, confidence factors, and supporting evidence timeline.\r\n";
+        oss << L"\r\n  " << tr(StringId::NoEventSelected) << L"\r\n\r\n";
+        oss << L"  " << tr(StringId::NoEventHint) << L"\r\n";
         std::deque<std::wstring> logs_copy;
         {
             std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
@@ -216,7 +219,7 @@ static void update_inspector(int selected_index) {
         }
         if (!logs_copy.empty()) {
             oss << L"\r\n  ------------------------------------------------------------------------------\r\n";
-            oss << L"   ENGINE LOGS & DIAGNOSTIC MESSAGES:\r\n";
+            oss << L"   " << tr(StringId::EngineLogsHeading) << L"\r\n";
             oss << L"  ------------------------------------------------------------------------------\r\n";
             for (const auto& log : logs_copy) {
                 oss << L"   " << log << L"\r\n";
@@ -243,20 +246,20 @@ static void update_inspector(int selected_index) {
     std::wostringstream oss;
     oss << L"\r\n";
     oss << L"  ==============================================================================\r\n";
-    oss << L"   [DIAGNOSTIC REPORT INSPECTOR] Event #" << item.id << L" | " << utf8_to_wstring(r.timestamp_utc) << L"\r\n";
+    oss << L"   " << tr(StringId::InspectorHeading) << item.id << L" | " << utf8_to_wstring(r.timestamp_utc) << L"\r\n";
     oss << L"  ==============================================================================\r\n\r\n";
 
     if (effective_redact) {
-        oss << L"  TARGET PROCESS:      [REDACTED] (PID: 0, TID: 0)\r\n";
+        oss << L"  " << tr(StringId::FieldTargetProcess) << L" " << tr(StringId::RedactedTag) << L" (PID: 0, TID: 0)\r\n";
     } else if (r.target_process.empty() && r.trigger.target_pid == 0) {
-        oss << L"  TARGET PROCESS:      System-Wide (Monitor All)\r\n";
+        oss << L"  " << tr(StringId::FieldTargetProcess) << L" " << tr(StringId::SystemWideMonitorAll) << L"\r\n";
     } else {
-        oss << L"  TARGET PROCESS:      " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
+        oss << L"  " << tr(StringId::FieldTargetProcess) << L" " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
     }
     if (!effective_redact && r.trigger.source == TriggerSource::AUDIO_GLITCH && r.trigger.audio_origin_pid != 0) {
-        oss << L"  AUDIO ORIGIN:        PID " << r.trigger.audio_origin_pid << L"\r\n";
+        oss << L"  " << tr(StringId::FieldAudioOrigin) << L" PID " << r.trigger.audio_origin_pid << L"\r\n";
     }
-    oss << L"  ATTRIBUTION:         " << utf8_to_wstring(attribution_to_string(r.attribution));
+    oss << L"  " << tr(StringId::FieldAttribution) << L" " << utf8_to_wstring(attribution_to_string(r.attribution));
     if (effective_redact || r.attribution_redacted) {
         oss << L" (REDACTED)\r\n";
     } else if (r.attribution_pid != 0) {
@@ -265,17 +268,17 @@ static void update_inspector(int selected_index) {
         oss << L" (" << utf8_to_wstring(r.attribution_process) << L")\r\n";
     }
     if (!r.frame_timeline.empty()) {
-        oss << L"  RETAINED FRAMES:     " << r.frame_timeline.size() << L"\r\n";
+        oss << L"  " << tr(StringId::FieldRetainedFrames) << L" " << r.frame_timeline.size() << L"\r\n";
     }
-    oss << L"  TRIGGER CAUSE:       " << utf8_to_wide(display::trigger_source_display(trigger_source_to_string(r.trigger.source)))
-        << L" (" << utf8_to_wide(display::trigger_reason_display(trigger_reason_to_string(r.trigger.reason))) << L")\r\n";
+    oss << L"  " << tr(StringId::FieldTriggerCause) << L" " << utf8_to_wide(i18n::trigger_source_display_localized(trigger_source_to_string(r.trigger.source)))
+        << L" (" << utf8_to_wide(i18n::trigger_reason_display_localized(trigger_reason_to_string(r.trigger.reason))) << L")\r\n";
     if (r.trigger.baseline_avg_ms > 0.0) {
-        oss << L"  BASELINE DELIVERY:   " << std::fixed << std::setprecision(1) << r.trigger.baseline_fps << L" FPS (" 
+        oss << L"  " << tr(StringId::FieldBaselineDelivery) << L" " << std::fixed << std::setprecision(1) << r.trigger.baseline_fps << L" FPS ("
             << r.trigger.baseline_avg_ms << L" ms/frame, " << r.trigger.spike_ratio << L"x spike)\r\n";
     }
     if (r.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
         r.trigger.reason == TriggerReason::CADENCE_JUDDER) {
-        oss << L"  JUDDER EPISODE SPAN: " << std::fixed << std::setprecision(2)
+        oss << L"  " << tr(StringId::FieldJudderSpan) << L" " << std::fixed << std::setprecision(2)
             << r.trigger.duration_ms << L" ms";
         if (r.trigger.judder_alternations > 0) {
             oss << L" (" << r.trigger.judder_alternations << L" alternations";
@@ -287,21 +290,21 @@ static void update_inspector(int selected_index) {
         oss << L"\r\n";
     } else if (r.trigger.source == TriggerSource::AUDIO_GLITCH) {
         const uint32_t gc = r.trigger.glitch_count > 0 ? r.trigger.glitch_count : 1;
-        oss << L"  AUDIO GLITCH:        x" << gc << L" buffer underrun(s)\r\n";
+        oss << L"  " << tr(StringId::FieldAudioGlitch) << L" x" << gc << L" buffer underrun(s)\r\n";
     } else {
         const double eff_thresh =
             r.present_threshold_ms + std::max(0.5, r.present_threshold_ms * 0.05);
-        oss << L"  STUTTER DURATION:    " << std::fixed << std::setprecision(2)
+        oss << L"  " << tr(StringId::FieldStutterDuration) << L" " << std::fixed << std::setprecision(2)
             << r.trigger.duration_ms << L" ms (Nominal: " << r.present_threshold_ms
             << L" ms, Effective: " << eff_thresh << L" ms)\r\n";
     }
-    oss << L"  CAPTURE WINDOW:      " << r.window_pre_ms << L" ms pre-trigger / " << r.window_post_ms << L" ms post-trigger\r\n";
+    oss << L"  " << tr(StringId::FieldCaptureWindow) << L" " << r.window_pre_ms << L" ms pre-trigger / " << r.window_post_ms << L" ms post-trigger\r\n";
     const bool report_kernel_degraded = stuttometer::is_kernel_etw_degraded(r);
 
-    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier)
-        << (report_kernel_degraded ? L" [DEGRADED: Kernel ETW inactive]" : L"")
+    oss << L"  " << tr(StringId::FieldProviderTier) << L" " << utf8_to_wstring(r.provider_tier)
+        << (report_kernel_degraded ? tr(StringId::DegradedKernelInactive) : L"")
         << (effective_redact ? L" [REDACTED]" : L"") << L"\r\n";
-    oss << L"  EVENT CONTEXT:       " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
+    oss << L"  " << tr(StringId::FieldEventContext) << L" " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
     if (r.event_context.classification != EventContextClass::UNCLASSIFIED) {
         oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << L"% conf";
         if (r.event_context.present_mode_changed) {
@@ -316,36 +319,36 @@ static void update_inspector(int selected_index) {
 
     if (r.diagnoses.empty()) {
         oss << L"  ------------------------------------------------------------------------------\r\n";
-        oss << L"   ROOT-CAUSE DIAGNOSIS: No anomalies detected exceeding thresholds.\r\n";
+        oss << L"   " << tr(StringId::DiagnosisNone) << L"\r\n";
         oss << L"  ------------------------------------------------------------------------------\r\n";
     } else {
         oss << L"  ------------------------------------------------------------------------------\r\n";
-        oss << L"   RANKED ROOT-CAUSE DIAGNOSES:\r\n";
+        oss << L"   " << tr(StringId::DiagnosisRankedHeading) << L"\r\n";
         oss << L"  ------------------------------------------------------------------------------\r\n";
 
         const bool redact_details = effective_redact || r.attribution_redacted;
 
         for (const auto& diag : r.diagnoses) {
-            oss << L"   Rank #" << diag.rank << L": " << utf8_to_wide(display::hypothesis_display(diag.hypothesis)) << L"\r\n";
-            oss << L"   Confidence: " << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
+            oss << L"   " << tr(StringId::RankPrefix) << diag.rank << L": " << utf8_to_wide(i18n::hypothesis_display_localized(diag.hypothesis)) << L"\r\n";
+            oss << L"   " << tr(StringId::ConfidenceLabel) << L" " << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
             const std::string diag_summary = redact_details
                 ? redact_diagnosis_summary(r, diag, report_ids)
                 : diag.summary;
-            oss << L"   Summary:    " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
+            oss << L"   " << tr(StringId::SummaryLabel) << L" " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
 
             if (!diag.evidence.empty()) {
-                oss << L"     Supporting Evidence Timeline (" << diag.evidence.size() << L" items):\r\n";
+                oss << L"     " << tr(StringId::EvidenceTimelinePrefix) << diag.evidence.size() << tr(StringId::EvidenceItemsSuffix) << L"\r\n";
                 for (size_t i = 0; i < diag.evidence.size(); ++i) {
                     const auto& ev = diag.evidence[i];
                     const std::string mod_name = redact_details
                         ? get_redacted_module_name(ev.driver_module, true)
                         : ev.driver_module;
-                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | Module: " << utf8_to_wstring(mod_name);
+                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | " << tr(StringId::EvidenceModule) << L" " << utf8_to_wstring(mod_name);
                     if (ev.duration_us > 0) {
-                        oss << L" | Duration: " << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
+                        oss << L" | " << tr(StringId::EvidenceDuration) << L" " << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
                     }
-                    oss << L" | Core: " << static_cast<int>(ev.cpu_core);
-                    oss << L" | Offset: " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
+                    oss << L" | " << tr(StringId::EvidenceCore) << L" " << static_cast<int>(ev.cpu_core);
+                    oss << L" | " << tr(StringId::EvidenceOffset) << L" " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
                     if (!ev.extra_info.empty()) {
                         const std::string extra = redact_details
                             ? mask_sys_tokens_in_text(redact_text_with_ids(ev.extra_info, report_ids))
@@ -360,19 +363,19 @@ static void update_inspector(int selected_index) {
     }
 
     oss << L"  ------------------------------------------------------------------------------\r\n";
-    oss << L"   FLIGHT RECORDER METRICS:\r\n";
+    oss << L"   " << tr(StringId::FlightRecorderHeading) << L"\r\n";
     oss << L"  ------------------------------------------------------------------------------\r\n";
-    oss << L"   Total Events: " << r.total_events << L"\r\n";
+    oss << L"   " << tr(StringId::TotalEventsLabel) << L" " << r.total_events << L"\r\n";
     auto fmt_kcount = [](bool active, uint64_t count) -> std::wstring {
-        return active ? std::to_wstring(count) : L"(inactive)";
+        return active ? std::to_wstring(count) : std::wstring(tr(StringId::InactiveTag));
     };
     oss << L"   DPC: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.dpc)
         << L" | ISR: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.isr)
         << L" | Disk I/O: " << fmt_kcount(r.provider_context.kernel_disk_active, r.event_counts.disk)
         << L" | CSwitch: " << fmt_kcount(r.provider_context.kernel_cswitch_active, r.event_counts.cswitch) << L"\r\n";
     oss << L"   DXGI Present: " << r.event_counts.dxgi << L" | Audio: " << r.event_counts.audio << L"\r\n";
-    oss << L"   Buffer Drops: " << r.dropped_events << L" | Upstream Lost: " << r.etw_events_lost << L"\r\n";
-    oss << L"   Evictions: " << r.unpaired_evictions << L" | Ins Failures: " << r.insertion_failures << L"\r\n";
+    oss << L"   " << tr(StringId::BufferDropsLabel) << L" " << r.dropped_events << L" | " << tr(StringId::UpstreamLostLabel) << L" " << r.etw_events_lost << L"\r\n";
+    oss << L"   " << tr(StringId::EvictionsLabel) << L" " << r.unpaired_evictions << L" | " << tr(StringId::InsFailuresLabel) << L" " << r.insertion_failures << L"\r\n";
 
     SetWindowTextW(g_h_edit_inspector, oss.str().c_str());
     sync_inspector_scrollbar(g_h_edit_inspector);
@@ -405,14 +408,14 @@ static void insert_record_into_listview(const StutterRecord& rec, int item_index
 
     std::wstring w_dur;
     if (rec.report && rec.report->trigger.source == TriggerSource::AUDIO_GLITCH) {
-        w_dur = L"Glitch (x" + std::to_wstring(rec.report->trigger.glitch_count) + L")";
+        w_dur = std::wstring(tr(StringId::GlitchPrefix)) + std::to_wstring(rec.report->trigger.glitch_count) + L")";
     } else {
         std::wostringstream oss_dur;
         oss_dur << std::fixed << std::setprecision(1) << rec.duration_ms << L" ms";
         w_dur = oss_dur.str();
     }
 
-    std::wstring w_diag = utf8_to_wide(display::hypothesis_display(rec.top_hypothesis));
+    std::wstring w_diag = utf8_to_wide(i18n::hypothesis_display_localized(rec.top_hypothesis));
     std::wstring w_conf = std::to_wstring(static_cast<int>(rec.confidence * 100.0 + 0.5)) + L"%";
 
     ListView_SetItemText(g_h_list_stutters, item_index, 1, w_time.data());
@@ -630,7 +633,7 @@ static void clear_stutter_history() {
     reset_osd_aggregation_state();
     g_osd_toast.hide();
     if (g_current_session_state == GuiSessionState::IDLE) {
-        g_status_text = L"IDLE (Ready to monitor)";
+        g_status_text = tr(StringId::StatusIdleReady);
     }
     if (had_degraded_banner && g_hwnd_main) {
         relayout_main_window();
@@ -716,7 +719,7 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
     g_cached_processes = *procs;
 
     SendMessageW(g_h_combo_process, CB_RESETCONTENT, 0, 0);
-    int all_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"All Processes (System-Wide)")));
+    int all_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tr(StringId::AllProcesses))));
     SendMessageW(g_h_combo_process, CB_SETITEMDATA, all_idx, static_cast<LPARAM>(-1));
 
     // Synthetic entry insertion if browsed target is set and not currently running
@@ -909,12 +912,12 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_browse_target, TRUE);
             if (!g_stutters.empty() || g_capture_elapsed_seconds > 0) {
                 g_status_text = g_degraded_banner_active
-                    ? L"IDLE (Session Complete - Degraded)"
-                    : L"IDLE (Session Complete)";
+                    ? tr(StringId::StatusIdleCompleteDegraded)
+                    : tr(StringId::StatusIdleComplete);
             } else {
                 g_status_text = g_degraded_banner_active
-                    ? L"IDLE (Ready - Last session degraded)"
-                    : L"IDLE (Ready to monitor)";
+                    ? tr(StringId::StatusIdleReadyDegraded)
+                    : tr(StringId::StatusIdleReady);
             }
             break;
 
@@ -924,7 +927,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"Starting Trace Sessions...";
+            g_status_text = tr(StringId::StatusStarting);
             break;
 
         case GuiSessionState::RUNNING:
@@ -933,7 +936,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"CAPTURING (Kernel + User Active)";
+            g_status_text = tr(StringId::StatusCapturing);
             break;
 
         case GuiSessionState::DEGRADED_USER_ONLY: {
@@ -942,7 +945,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (User-Only - No Kernel ETW)";
+            g_status_text = tr(StringId::StatusDegradedUserOnly);
             break;
         }
 
@@ -952,7 +955,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (Kernel-Only - No User ETW)";
+            g_status_text = tr(StringId::StatusDegradedKernelOnly);
             break;
         }
 
@@ -962,7 +965,7 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"Stopping Trace Sessions...";
+            g_status_text = tr(StringId::StatusStopping);
             break;
     }
 
@@ -970,7 +973,7 @@ static void update_session_ui_state(GuiSessionState state) {
         std::wstring armed_w = !g_armed_target_name.empty()
             ? utf8_to_wstring(g_armed_target_name)
             : (!g_browsed_target_process_name.empty() ? utf8_to_wstring(g_browsed_target_process_name) : L"target");
-        g_status_text = L"WAITING (Armed for " + armed_w + L")" + (g_degraded_banner_active ? L" [DEGRADED]" : L"");
+        g_status_text = std::wstring(tr(StringId::StatusWaitingPrefix)) + armed_w + tr(StringId::StatusWaitingSuffix) + (g_degraded_banner_active ? tr(StringId::StatusDegradedTag) : L"");
     }
 
     if (prev_banner_active != g_degraded_banner_active && g_hwnd_main) {
@@ -1164,21 +1167,21 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             g_controller = std::make_unique<GuiController>(hwnd);
 
             // Header Settings Button
-            g_h_btn_settings = CreateWindowExW(0, L"BUTTON", L"Settings", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
+            g_h_btn_settings = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnSettings), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
             SetPropW(g_h_btn_settings, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SendMessageW(g_h_btn_settings, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetPropW(g_h_btn_settings, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SetWindowSubclass(g_h_btn_settings, DarkButtonSubclassProc, IDC_BTN_SETTINGS, 0);
 
             // Header Session Summary Button
-            g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", L"Session Summary", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
+            g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnSessionSummary), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
             SetPropW(g_h_btn_session_summary, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SetPropW(g_h_btn_session_summary, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_session_summary, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_session_summary, DarkButtonSubclassProc, IDC_BTN_SESSION_SUMMARY, 0);
 
             // Configuration Controls
-            g_h_lbl_target = CreateWindowExW(0, L"STATIC", L"Target:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_target = CreateWindowExW(0, L"STATIC", tr(StringId::LblTarget), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_target);
 
@@ -1192,26 +1195,26 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SetWindowSubclass(g_h_combo_process, DarkComboSubclassProc, 0, 0);
 
             // Browse Target Button
-            g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", L"Browse", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
+            g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnBrowse), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
             SetPropW(g_h_btn_browse_target, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SetPropW(g_h_btn_browse_target, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_browse_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_browse_target, DarkButtonSubclassProc, IDC_BTN_BROWSE_TARGET, 0);
 
             // Action Buttons
-            g_h_btn_start = CreateWindowExW(0, L"BUTTON", L"Start", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_START, NULL, NULL);
+            g_h_btn_start = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnStart), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_START, NULL, NULL);
             SetPropW(g_h_btn_start, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::PrimaryEmerald));
 
-            g_h_btn_stop = CreateWindowExW(0, L"BUTTON", L"Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_STOP, NULL, NULL);
+            g_h_btn_stop = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnStop), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_STOP, NULL, NULL);
             SetPropW(g_h_btn_stop, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::DangerRed));
             EnableWindow(g_h_btn_stop, FALSE);
 
-            g_h_btn_clear = CreateWindowExW(0, L"BUTTON", L"Clear", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLEAR, NULL, NULL);
+            g_h_btn_clear = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnClear), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLEAR, NULL, NULL);
             SetPropW(g_h_btn_clear, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             EnableWindow(g_h_btn_clear, FALSE);
 
             // Severity Filter Combobox (Positioned on Configuration Card)
-            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", L"Show:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", tr(StringId::LblShow), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_sev_filter, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_sev_filter);
 
@@ -1219,9 +1222,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SendMessageW(g_h_combo_sev_filter, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_dpi(20));
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_dpi(22));
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"All Events");
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"Noticeable & Severe");
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"Severe Only");
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)tr(StringId::FilterAllEvents));
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)tr(StringId::FilterNoticeableSevere));
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)tr(StringId::FilterSevereOnly));
             int sev_idx = 1;
             if (g_settings_config.list_severity_filter == ReportSeverity::ALL) sev_idx = 0;
             else if (g_settings_config.list_severity_filter == ReportSeverity::DANGER) sev_idx = 2;
@@ -1246,22 +1249,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             }
 
             // Inspector Header Action Buttons
-            g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", L"Copy Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
+            g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnCopyCard), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
             SetPropW(g_h_btn_copy_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_copy_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy_card, FALSE);
 
-            g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", L"Export Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
+            g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnExportCard), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
             SetPropW(g_h_btn_export_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_export_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export_card, FALSE);
 
-            g_h_btn_copy = CreateWindowExW(0, L"BUTTON", L"Copy JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
+            g_h_btn_copy = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnCopyJson), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
             SetPropW(g_h_btn_copy, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_copy, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy, FALSE);
 
-            g_h_btn_export = CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
+            g_h_btn_export = CreateWindowExW(0, L"BUTTON", tr(StringId::BtnExportJson), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
             SetPropW(g_h_btn_export, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_export, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export, FALSE);
@@ -1299,16 +1302,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             struct ColumnDef {
                 int fmt;
                 int width_px;
-                wchar_t title[32]; // Fixed stack buffer bounds column names at compile time with zero heap allocation
+                const wchar_t* title; // Localized string-table pointer, no allocation
             };
             ColumnDef cols[] = {
                 { LVCFMT_CENTER, scale_dpi(42),  L"#" },
-                { LVCFMT_LEFT,   scale_dpi(105), L"Time (UTC)" },
-                { LVCFMT_LEFT,   scale_dpi(145), L"Target Process" },
-                { LVCFMT_LEFT,   scale_dpi(175), L"Trigger Reason" },
-                { LVCFMT_LEFT,   scale_dpi(105), L"Duration" },
-                { LVCFMT_LEFT,   scale_dpi(280), L"Primary Culprit / Hypothesis" },
-                { LVCFMT_LEFT,   scale_dpi(90),  L"Confidence" }
+                { LVCFMT_LEFT,   scale_dpi(105), tr(StringId::ColTimeUtc) },
+                { LVCFMT_LEFT,   scale_dpi(145), tr(StringId::ColTargetProcess) },
+                { LVCFMT_LEFT,   scale_dpi(175), tr(StringId::ColTriggerReason) },
+                { LVCFMT_LEFT,   scale_dpi(105), tr(StringId::ColDuration) },
+                { LVCFMT_LEFT,   scale_dpi(280), tr(StringId::ColPrimaryCulprit) },
+                { LVCFMT_LEFT,   scale_dpi(90),  tr(StringId::ColConfidence) }
             };
 
             for (size_t i = 0; i < std::size(cols); ++i) {
@@ -1316,7 +1319,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
                 col.fmt = cols[i].fmt;
                 col.cx = cols[i].width_px;
-                col.pszText = cols[i].title; // Stack-local wchar_t[] matches LPWSTR directly with zero casts
+                col.pszText = const_cast<LPWSTR>(cols[i].title); // ListView does not modify pszText on insert
                 ListView_InsertColumn(g_h_list_stutters, static_cast<int>(i), &col);
             }
 
@@ -1454,12 +1457,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 SetBkMode(mem_dc, TRANSPARENT);
                 SelectObject(mem_dc, g_font_ui_bold);
 
-                std::wstring insp_label = L"Diagnostic Report Inspector";
+                std::wstring insp_label = tr(StringId::InspectorTitle);
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
                     const auto& hdr_rec = g_stutters[g_selected_stutter_index];
                     const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
                     const std::string& hdr_proc = hdr_redacted ? std::string("Process_REDACTED") : hdr_rec.process_name;
-                    insp_label = L"Event #" + std::to_wstring(hdr_rec.id) + L" - " + utf8_to_wstring(hdr_proc);
+                    insp_label = std::wstring(tr(StringId::EventPrefix)) + std::to_wstring(hdr_rec.id) + L" - " + utf8_to_wstring(hdr_proc);
                 }
 
                 // Calculate action buttons start boundary matching layout_controls (4 buttons x 96px + gaps)
@@ -1473,10 +1476,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     COLORREF tag_color = get_attribution_color(rec.report ? rec.report->attribution : AttributionTag::UNKNOWN);
 
                     wchar_t conf_text[32];
-                    swprintf_s(conf_text, L"%.1f%% Conf", rec.confidence * 100.0);
+                    swprintf_s(conf_text, L"%.1f%% %s", rec.confidence * 100.0, tr(StringId::ConfSuffix));
                     COLORREF conf_color = COLOR_TEXT_LABEL;
 
-                    std::wstring frames_text = std::to_wstring(rec.report ? rec.report->frame_timeline.size() : 0) + L" Frames";
+                    std::wstring frames_text = std::to_wstring(rec.report ? rec.report->frame_timeline.size() : 0) + L" " + tr(StringId::FramesSuffix);
 
                     RECT rc_calc{};
                     DrawTextW(mem_dc, tag_text.c_str(), -1, &rc_calc, DT_CALCRECT | DT_SINGLELINE);
@@ -1633,7 +1636,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     auto cfg = read_gui_config();
                     latch_armed_target(cfg);
                     if (!g_controller->start_session_async(cfg)) {
-                        MessageBoxW(hwnd, L"Capture session is already active or starting.", L"Capture Notice", MB_OK | MB_ICONINFORMATION);
+                        MessageBoxW(hwnd, tr(StringId::CaptureAlreadyActive), tr(StringId::CaptureNoticeTitle), MB_OK | MB_ICONINFORMATION);
                     }
                     break;
                 }
@@ -1678,11 +1681,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                             pDlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
                         }
                         COMDLG_FILTERSPEC filters[] = {
-                            { L"Executable files (*.exe)", L"*.exe" },
-                            { L"All files (*.*)", L"*.*" }
+                            { tr(StringId::ExeFilesFilter), L"*.exe" },
+                            { tr(StringId::AllFilesFilter), L"*.*" }
                         };
                         pDlg->SetFileTypes(ARRAYSIZE(filters), filters);
-                        pDlg->SetTitle(L"Select Target Executable");
+                        pDlg->SetTitle(tr(StringId::SelectTargetExecutable));
 
                         struct BrowseDialogGuard {
                             bool& flag;
@@ -1898,22 +1901,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_TIMER: {
             if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_copy)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_copy, L"Copy JSON");
+                SetWindowTextW(g_h_btn_copy, tr(StringId::BtnCopyJson));
                 InvalidateRect(g_h_btn_copy, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_copy_card)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_copy_card, L"Copy Card");
+                SetWindowTextW(g_h_btn_copy_card, tr(StringId::BtnCopyCard));
                 InvalidateRect(g_h_btn_copy_card, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_export)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_export, L"Export JSON");
+                SetWindowTextW(g_h_btn_export, tr(StringId::BtnExportJson));
                 InvalidateRect(g_h_btn_export, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_export_card)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_export_card, L"Export Card");
+                SetWindowTextW(g_h_btn_export_card, tr(StringId::BtnExportCard));
                 InvalidateRect(g_h_btn_export_card, NULL, TRUE);
                 return 0;
             }
@@ -2257,7 +2260,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     wc.hIconSm = hIconSmall ? hIconSmall : wc.hIcon;
 
     if (!RegisterClassExW(&wc)) {
-        MessageBoxW(NULL, L"Failed to register window class.", L"Error", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, stuttometer::i18n::tr(stuttometer::i18n::StringId::FailedRegisterClass), stuttometer::i18n::tr(stuttometer::i18n::StringId::ErrorTitle), MB_OK | MB_ICONERROR);
         stuttometer::gui::stop_capture_sound();
     stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
@@ -2266,6 +2269,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     // Load user settings before initial window sizing so persisted ui_scale applies on first paint
     stuttometer::gui::load_user_settings();
+    stuttometer::i18n::set_ui_language(stuttometer::i18n::resolve_language(
+        stuttometer::i18n::language_preference_from_string(
+            stuttometer::gui::g_settings_config.language)));
+    stuttometer::gui::g_status_text = stuttometer::i18n::tr(stuttometer::i18n::StringId::StatusIdleReady);
+    stuttometer::gui::update_metrics_text();
 
     UINT init_dpi = GetDpiForSystem();
     if (init_dpi == 0) {
@@ -2307,7 +2315,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     HWND hwnd = CreateWindowExW(
         0,
         L"StuttometerMainWindowClass",
-        L"Stuttometer - Real-Time ETW Stutter & Glitch Diagnostic Utility",
+        stuttometer::i18n::tr(stuttometer::i18n::StringId::WindowTitle),
         dwStyle,
         pos_x, pos_y,
         win_w, win_h,
@@ -2315,7 +2323,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     );
 
     if (!hwnd) {
-        MessageBoxW(NULL, L"Failed to create main application window.", L"Error", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, stuttometer::i18n::tr(stuttometer::i18n::StringId::FailedCreateWindow), stuttometer::i18n::tr(stuttometer::i18n::StringId::ErrorTitle), MB_OK | MB_ICONERROR);
         stuttometer::gui::stop_capture_sound();
     stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();

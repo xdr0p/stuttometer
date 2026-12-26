@@ -110,6 +110,9 @@ struct GuiConfig {
     // Global UI Scale Factor (1.0 = Small, 1.25 = Medium, 1.5 = Large)
     double ui_scale{1.0};
 
+    // UI language preference: "auto" (follow Windows), "en", or "zh-CN"
+    std::string language{"auto"};
+
     bool operator==(const GuiConfig& other) const = default;
 };
 
