@@ -2288,8 +2288,8 @@ static void test_phase2_process_watcher_hardening() {
 
     // A-07: try_detach(A)==true + confirm_attach(B)==false must NOT double-detach A
     {
-        constexpr uint32_t kPidA = 60001;
-        constexpr uint32_t kPidB = 60002;
+        static constexpr uint32_t kPidA = 60001;
+        static constexpr uint32_t kPidB = 60002;
         struct Ctx {
             std::atomic<uint32_t> active_pid{kPidB};
             std::atomic<uint64_t> epoch{1};
@@ -2313,8 +2313,10 @@ static void test_phase2_process_watcher_hardening() {
             }
             return false;
         };
-        cb.confirm_attach = [](uint32_t, void* ud) -> bool {
-            static_cast<Ctx*>(ud)->confirm_count.fetch_add(1, std::memory_order_relaxed);
+        cb.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+            if (pid == kPidB) {
+                static_cast<Ctx*>(ud)->confirm_count.fetch_add(1, std::memory_order_relaxed);
+            }
             return false; // Simulate B exiting before confirm
         };
 
