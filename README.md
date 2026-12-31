@@ -174,7 +174,7 @@ Click **Session Summary** in the top header to inspect real-time, session-wide f
 
 ### Settings & Configuration
 
-Fine-tune buffer capacity, pre/post capture windows, trigger modes (hybrid/dynamic/static) plus a separate judder detection toggle, audio glitch detection, and per-subsystem anomaly thresholds directly from the UI:
+Fine-tune interface language and scale, capture hotkey, pre-warmed ETW sessions, buffer capacity, pre/post capture windows, detection presets, trigger modes (hybrid/dynamic/static) with separate judder detection and loading/transition suppression toggles, audio glitch detection, and per-subsystem anomaly thresholds directly from the UI:
 
 ![Stuttometer Settings Dialog](assets/settings_dialog.png)
 

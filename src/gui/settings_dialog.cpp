@@ -761,7 +761,7 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     MoveWindow(state->h_chk_advanced, chk_adv_x, L.f_y + (L.f_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
     state->rc_lbl_adv = { chk_adv_x + scale_px(20, dpi), L.f_y, chk_adv_x + scale_px(20, dpi) + static_cast<int>(sz_adv.cx) + scale_px(8, dpi), L.f_y + L.f_h };
 
-    int save_w = scale_px(125, dpi);
+    int save_w = scale_px(100, dpi);
     int cancel_w = scale_px(100, dpi);
     int btn_gap = scale_px(10, dpi);
     int save_x = L.width - L.margin - save_w;
