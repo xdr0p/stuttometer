@@ -6,6 +6,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <syncstream>
 #include <thread>
 #include <vector>
 
@@ -120,7 +121,7 @@ inline void capture_trigger_snapshot(
     flight_recorder.snapshot(from_qpc, to_qpc, snapshot_buffer, &out_drops);
 }
 
-inline void save_per_trigger_reports(
+inline bool save_per_trigger_reports(
     const DiagnosticReport& report,
     const std::filesystem::path& dir,
     uint32_t report_count,
@@ -130,16 +131,22 @@ inline void save_per_trigger_reports(
     std::string_view log_prefix,
     IdRemapper* remapper = nullptr)
 {
+    bool ok = true;
     const std::string json_name = "stutto_report_" + std::to_string(report_count + 1) + "_" + std::to_string(current_qpc) + ".json";
     if (reporter.save_to_file(report, dir / json_name, redact, remapper)) {
         rotate_directory_by_prefix(dir, "stutto_report_", ".json", 100);
     } else {
-        std::cerr << log_prefix << "Failed to write report to '" << utf16_to_utf8((dir / json_name).native()) << "'\n";
+        std::osyncstream(std::cerr) << log_prefix << "Failed to write report to '" << utf16_to_utf8((dir / json_name).native()) << "'\n";
+        ok = false;
     }
     const std::string csv_name = "stutto_pacing_" + std::to_string(report_count + 1) + "_" + std::to_string(current_qpc) + ".csv";
     if (csv::export_to_file(report, dir / csv_name)) {
         rotate_directory_by_prefix(dir, "stutto_pacing_", ".csv", 100);
+    } else {
+        std::osyncstream(std::cerr) << log_prefix << "Failed to export pacing CSV to '" << utf16_to_utf8((dir / csv_name).native()) << "'\n";
+        ok = false;
     }
+    return ok;
 }
 
 inline void drain_filtered_events(TriggerEngine& engine, NdjsonWriter& writer, int max_count = -1) {

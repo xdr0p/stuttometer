@@ -7,6 +7,7 @@
 #include "frame_pacing_tracker.hpp"
 #include "constants.hpp"
 #include "fixed_table.hpp"
+#include "internal/set_associative_cache.hpp"
 #include "filtered_event_ring.hpp"
 #include "stuttometer/internal/transition_thresholds.hpp"
 
@@ -155,6 +156,9 @@ public:
         const uint64_t val = (static_cast<uint64_t>(pid) << 32) | (waiting_for_process ? 1ULL : 0ULL);
         target_state_.store(val, std::memory_order_release);
         has_target_name_.store(waiting_for_process || pid != 0, std::memory_order_release);
+        if (val != prev) {
+            target_transition_epoch_.fetch_add(1, std::memory_order_release);
+        }
 
         if (!prev_waiting && prev_pid != 0 && (waiting_for_process || prev_pid != pid)) {
             record_recent_detached_locked(prev_pid);
@@ -170,15 +174,37 @@ public:
         target_transition_lock_.clear(std::memory_order_release);
     }
 
+    // Atomically update target PID and target process name (precomputes UTF-16 name before locking)
+    void update_target_pid_and_name(
+        uint32_t pid,
+        std::string_view process_name,
+        bool waiting_for_process = false
+    ) noexcept;
+
     // Synchronized target state transitions (bounded leaf spinlock; readers remain lock-free)
     bool try_attach_pid(uint32_t pid) noexcept;
     bool try_detach_pid(uint32_t pid) noexcept;
     bool on_process_launched(uint32_t pid, std::string_view process_name) noexcept;
+    bool on_process_launched_utf16(uint32_t pid, std::wstring_view basename, uint64_t event_qpc = 0) noexcept;
     void on_process_terminated(uint32_t pid) noexcept;
 
     uint32_t active_target_pid() const noexcept {
         const uint64_t state = target_state_.load(std::memory_order_acquire);
         return static_cast<uint32_t>(state >> 32);
+    }
+
+    uint64_t target_transition_epoch() const noexcept {
+        return target_transition_epoch_.load(std::memory_order_acquire);
+    }
+
+    // Confirm-only reconciliation check: returns true strictly when engine is already attached to `pid`.
+    // Never mutates waiting -> attached state (prevents dead-PID resurrection).
+    bool confirm_attached_pid(uint32_t pid) const noexcept {
+        if (pid == 0) return false;
+        const uint64_t state = target_state_.load(std::memory_order_acquire);
+        const uint32_t cur_pid = static_cast<uint32_t>(state >> 32);
+        const bool waiting = (state & 1ULL) != 0;
+        return !waiting && cur_pid == pid;
     }
 
     bool is_target_waiting() const noexcept {
@@ -221,20 +247,31 @@ public:
     bool enable_dwm_glitch() const noexcept { return config_.enable_dwm_glitch; }
 
     void evict_stale_pacing_entries(uint64_t current_qpc, uint64_t max_age_qpc) noexcept {
-        pacing_table_.evict_stale(current_qpc, max_age_qpc, [](const RollingFrameStats& s) {
-            if (s.judder_episode_active == 1) {
-                // Age from episode start. Live episodes are bounded at
-                // JUDDER_EPISODE_DURATION_CAP_MS (5s) in evaluate_frame_pacing, which only
-                // runs on frame arrival — a stalled stream does not close its episode.
-                // Aging from start ensures a stalled entry still ages out at max_age_qpc.
-                return s.judder_episode_start_qpc;
-            }
-            return s.last_frame_timestamp_qpc;
+        pacing_table_.erase_if([current_qpc, max_age_qpc](const RollingFrameStats& s) noexcept {
+            // Age active episodes from episode start so a stalled stream still ages out at max_age_qpc.
+            const uint64_t ts = (s.judder_episode_active == 1)
+                ? s.judder_episode_start_qpc
+                : s.last_frame_timestamp_qpc;
+            return current_qpc > ts && (current_qpc - ts) > max_age_qpc;
         });
-        dxgi_pid_timestamps_.evict_stale(current_qpc, max_age_qpc, [](const uint64_t& ts) {
-            return ts;
+        dxgi_pid_timestamps_.erase_if([current_qpc, max_age_qpc](const uint64_t& ts) noexcept {
+            return current_qpc > ts && (current_qpc - ts) > max_age_qpc;
         });
     }
+
+    // Post-quiescence flush of any qualified open judder episodes remaining in pacing_table_.
+    // STRICT INVARIANT: Invoke ONLY after session_mgr->stop() / end_capture() has joined or
+    // drained user_consumer_thread_. Never call from ProcessWatcher or GUI threads while live.
+    struct FlushedTrigger {
+        TriggerInfo info{};
+        uint64_t    from_qpc{0};
+        uint64_t    to_qpc{0};
+    };
+    size_t flush_pending_judder_episodes(uint64_t end_qpc = 0) noexcept;
+    size_t flush_pending_judder_episodes(
+        uint64_t end_qpc,
+        std::vector<FlushedTrigger>& out_triggers
+    );
 
     // Test-only seam: must call reset_test_seams() prior to test scenarios that rely on these hooks
     void set_pause_after_claim_for_test(bool p) noexcept {
@@ -286,7 +323,7 @@ public:
 
     bool has_pacing_entry_for_test(uint64_t key) const noexcept {
         RollingFrameStats s{};
-        return pacing_table_.lookup(key, s);
+        return pacing_table_.peek(key, s);
     }
 
 private:
@@ -384,7 +421,7 @@ private:
         uint16_t judder_max_swing_q100 = 0
     ) noexcept;
 
-    void on_target_changed(uint32_t new_pid) noexcept;
+    void on_target_changed(uint32_t new_pid, uint64_t attach_qpc = 0) noexcept;
     void reset_to_completed_locked(uint64_t current_qpc, bool skip_cooldown) noexcept;
     void record_recent_detached_locked(uint32_t pid) noexcept;
     void remove_recent_detached_locked(uint32_t pid) noexcept;
@@ -408,6 +445,12 @@ private:
     std::atomic<uint64_t> target_attach_qpc_{0};
     std::atomic<uint32_t> last_target_pid_{0};
     std::atomic<bool> has_target_name_{false};
+    // Precomputed UTF-16 target process name buffers guarded by target_transition_lock_
+    // (zero heap alloc, zero Win32 conversion on ETW hot path).
+    wchar_t target_name_w_[260]{};
+    size_t target_name_w_len_{0};
+    wchar_t target_name_exe_w_[264]{};
+    size_t target_name_exe_w_len_{0};
     // Idempotent detach history ring guarded by target_transition_lock_.
     // Allows ProcessWatcher reconciliation to succeed for recently detached PIDs even across Stop(A)->Start(B).
     uint32_t recent_detached_pids_[8]{};
@@ -422,6 +465,8 @@ private:
 
     // Indivisible 64-bit atomic target state: High 32-bits = target_pid, Low 32-bits = waiting_for_process flag
     std::atomic<uint64_t> target_state_{0};
+    // Monotonic counter incremented on every attach/detach/retarget transition under target_transition_lock_.
+    std::atomic<uint64_t> target_transition_epoch_{0};
     std::atomic<TriggerState> state_{TriggerState::ARMED};
     std::atomic<TriggerSource> active_source_{TriggerSource::NONE};
     std::atomic<uint64_t> suppressed_triggers_{0};
@@ -464,11 +509,13 @@ private:
     std::atomic<uint32_t> active_trigger_pid_{0};
     std::atomic<bool> report_consumed_{false};
 
-    // Stream-level lock-free rolling statistics table
-    FixedInFlightTable<RollingFrameStats, 256> pacing_table_;
+    // Stream-level single-threaded LRU set-associative pacing table (user_consumer_thread_ only)
+    internal::SetAssociativeCache<RollingFrameStats, 256, 8> pacing_table_;
     // Per-PID last DXGI presentation QPC for Monitor-All mode staleness & benchmark gating.
-    // Populated in on_dxgi_present (pid != 0), evicted in evict_stale_pacing_entries(), never clear()ed live.
-    FixedInFlightTable<uint64_t, 256> dxgi_pid_timestamps_;
+    // Populated in on_dxgi_present (pid != 0), lazily evicted on user_consumer_thread_.
+    internal::SetAssociativeCache<uint64_t, 256, 8> dxgi_pid_timestamps_;
+    uint64_t pacing_max_age_qpc_{0};
+    uint32_t pacing_evict_frame_counter_{0};
 
     std::atomic<ReportSeverity> min_report_severity_{ReportSeverity::ALL};
     std::atomic<double> vblank_override_ms_{0.0};

@@ -103,6 +103,97 @@ public:
         return false;
     }
 
+    // Const read-only lookup without mutating LRU timestamps (for test inspectors).
+    bool peek(uint64_t key, Value& out_val) const noexcept {
+        if (key == 0) {
+            return false;
+        }
+
+        const Bucket& bucket = buckets_[hash_key(key) & BUCKET_MASK];
+        for (size_t w = 0; w < Ways; ++w) {
+            if (bucket.keys[w] == key) {
+                out_val = bucket.values[w];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Single-threaded in-place update or insert with LRU eviction on miss (bounded by Ways).
+    template <typename UpdaterFn>
+    bool upsert(uint64_t key, const Value& default_val, UpdaterFn&& updater) noexcept {
+        if (key == 0) {
+            insertion_failures_.store(
+                insertion_failures_.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+            return false;
+        }
+
+        Bucket& bucket = buckets_[hash_key(key) & BUCKET_MASK];
+        size_t empty_way = Ways;
+        size_t oldest_way = 0;
+        uint64_t oldest_stamp = std::numeric_limits<uint64_t>::max();
+
+        for (size_t w = 0; w < Ways; ++w) {
+            const uint64_t k = bucket.keys[w];
+            if (k == key) {
+                updater(bucket.values[w]);
+                bucket.stamps[w] = ++clock_;
+                return true;
+            }
+            if (k == 0) {
+                if (empty_way == Ways) {
+                    empty_way = w;
+                }
+            } else if (bucket.stamps[w] < oldest_stamp) {
+                oldest_stamp = bucket.stamps[w];
+                oldest_way = w;
+            }
+        }
+
+        const size_t target_way = (empty_way < Ways) ? empty_way : oldest_way;
+        if (empty_way == Ways && bucket.keys[target_way] != 0) {
+            lru_evictions_.store(
+                lru_evictions_.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+        }
+        bucket.keys[target_way] = key;
+        bucket.values[target_way] = default_val;
+        updater(bucket.values[target_way]);
+        bucket.stamps[target_way] = ++clock_;
+        return true;
+    }
+
+    // Single-threaded predicate-based erasure (returns number of entries erased).
+    template <typename PredFn>
+    size_t erase_if(PredFn&& pred) noexcept {
+        size_t erased = 0;
+        for (size_t b = 0; b < NUM_BUCKETS; ++b) {
+            Bucket& bucket = buckets_[b];
+            for (size_t w = 0; w < Ways; ++w) {
+                if (bucket.keys[w] != 0 && pred(bucket.values[w])) {
+                    bucket.keys[w] = 0;
+                    bucket.stamps[w] = 0;
+                    ++erased;
+                }
+            }
+        }
+        return erased;
+    }
+
+    // Single-threaded / post-quiescence visitor over all occupied entries: fn(uint64_t key, Value& val).
+    template <typename Fn>
+    void for_each(Fn&& fn) noexcept {
+        for (size_t b = 0; b < NUM_BUCKETS; ++b) {
+            Bucket& bucket = buckets_[b];
+            for (size_t w = 0; w < Ways; ++w) {
+                if (bucket.keys[w] != 0) {
+                    fn(bucket.keys[w], bucket.values[w]);
+                }
+            }
+        }
+    }
+
     bool find_and_erase(uint64_t key, Value& out_val) noexcept {
         if (key == 0) {
             return false;

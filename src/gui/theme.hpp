@@ -2,6 +2,7 @@
 
 // Pulls in correlator.hpp for AttributionTag and MetricSeverity; keep theme.hpp free of non-color logic to minimize coupling drift.
 #include "stuttometer/correlator.hpp"
+#include "gui_i18n.hpp"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -103,14 +104,13 @@ inline constexpr COLORREF COLOR_SEV_DANGER               = RGB(239, 68, 68);   /
     }
 }
 
+static_assert(static_cast<std::uint8_t>(AttributionTag::GAME_ENGINE) == 0);
+static_assert(static_cast<std::uint8_t>(AttributionTag::DWM_COMPOSITION) == 1);
+static_assert(static_cast<std::uint8_t>(AttributionTag::EXTERNAL_CONTENTION) == 2);
+static_assert(static_cast<std::uint8_t>(AttributionTag::UNKNOWN) == 3);
+
 [[nodiscard]] inline const wchar_t* attribution_display_label(AttributionTag tag) noexcept {
-    switch (tag) {
-        case AttributionTag::GAME_ENGINE:         return L"GAME ENGINE";
-        case AttributionTag::DWM_COMPOSITION:     return L"DWM COMPOSITION";
-        case AttributionTag::EXTERNAL_CONTENTION: return L"EXTERNAL CONTENTION";
-        case AttributionTag::UNKNOWN:
-        default:                                  return L"UNKNOWN";
-    }
+    return i18n::tr_attribution(static_cast<std::uint8_t>(tag)).data();
 }
 
 [[nodiscard]] inline constexpr COLORREF get_severity_color(MetricSeverity sev) noexcept {

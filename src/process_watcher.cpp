@@ -3,6 +3,7 @@
 #include <tlhelp32.h>
 #include <cwctype>
 #include <chrono>
+#include <climits>
 
 namespace stuttometer {
 
@@ -29,7 +30,15 @@ bool ProcessWatcher::prepare_target(std::string_view target_process) {
         return false;
     }
 
-    int needed = MultiByteToWideChar(CP_UTF8, 0, clean_name.data(), static_cast<int>(clean_name.size()), nullptr, 0);
+    if (clean_name.size() > static_cast<size_t>(INT_MAX)) {
+        target_wide_.clear();
+        target_wide_exe_.clear();
+        target_wide_lower_.clear();
+        target_has_exe_ = false;
+        return false;
+    }
+
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, clean_name.data(), static_cast<int>(clean_name.size()), nullptr, 0);
     if (needed <= 0) {
         target_wide_.clear();
         target_wide_exe_.clear();
@@ -39,7 +48,15 @@ bool ProcessWatcher::prepare_target(std::string_view target_process) {
     }
 
     target_wide_.resize(needed);
-    MultiByteToWideChar(CP_UTF8, 0, clean_name.data(), static_cast<int>(clean_name.size()), target_wide_.data(), needed);
+    int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, clean_name.data(), static_cast<int>(clean_name.size()), target_wide_.data(), needed);
+    if (written <= 0) {
+        target_wide_.clear();
+        target_wide_exe_.clear();
+        target_wide_lower_.clear();
+        target_has_exe_ = false;
+        return false;
+    }
+    target_wide_.resize(written);
 
     if (target_wide_.length() >= 4 && _wcsicmp(target_wide_.c_str() + target_wide_.length() - 4, L".exe") == 0) {
         target_has_exe_ = true;
@@ -67,6 +84,7 @@ void ProcessWatcher::start(std::string target_process, WatcherCallbacks callback
     target_process_ = std::move(target_process);
     exact_match_only_ = exact_match_only;
     attached_pid_.store(initial_attached_pid, std::memory_order_release);
+    attached_epoch_ = callbacks.get_transition_epoch ? callbacks.get_transition_epoch(callbacks.user_data) : 0;
     stop_flag_.store(false, std::memory_order_release);
     is_running_.store(true, std::memory_order_release);
     worker_thread_ = std::thread(&ProcessWatcher::worker_loop, this, callbacks);
@@ -91,6 +109,7 @@ void ProcessWatcher::stop_locked() {
         worker_thread_.join();
     }
     attached_pid_.store(0, std::memory_order_release);
+    attached_epoch_ = 0;
     is_running_.store(false, std::memory_order_release);
 }
 
@@ -131,8 +150,9 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot(uint32_t pr
     uint32_t best_substr_pid = 0;
     size_t best_substr_len = static_cast<size_t>(-1);
 
+    bool broke_early = false;
     do {
-        if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) {
+        if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4 || pe.cntThreads == 0) {
             continue;
         }
 
@@ -148,6 +168,7 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot(uint32_t pr
                 first_exact_pid = pe.th32ProcessID;
             }
             if (preferred_pid == 0) {
+                broke_early = true;
                 break;
             }
             continue;
@@ -160,7 +181,11 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot(uint32_t pr
         // Pass 2: Prefix match (only when !target_has_exe_)
         if (!target_has_exe_) {
             if (_wcsnicmp(pe.szExeFile, target_wide_.c_str(), target_wide_.length()) == 0) {
-                if (exe_len < best_prefix_len || (exe_len == best_prefix_len && pe.th32ProcessID < best_prefix_pid)) {
+                const bool is_better = (exe_len < best_prefix_len) ||
+                    (exe_len == best_prefix_len &&
+                     ((preferred_pid != 0 && pe.th32ProcessID == preferred_pid) ||
+                      ((preferred_pid == 0 || best_prefix_pid != preferred_pid) && pe.th32ProcessID < best_prefix_pid)));
+                if (is_better) {
                     best_prefix_len = exe_len;
                     best_prefix_pid = pe.th32ProcessID;
                 }
@@ -180,7 +205,11 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot(uint32_t pr
                     }
                 }
                 if (match) {
-                    if (exe_len < best_substr_len || (exe_len == best_substr_len && pe.th32ProcessID < best_substr_pid)) {
+                    const bool is_better = (exe_len < best_substr_len) ||
+                        (exe_len == best_substr_len &&
+                         ((preferred_pid != 0 && pe.th32ProcessID == preferred_pid) ||
+                          ((preferred_pid == 0 || best_substr_pid != preferred_pid) && pe.th32ProcessID < best_substr_pid)));
+                    if (is_better) {
                         best_substr_len = exe_len;
                         best_substr_pid = pe.th32ProcessID;
                     }
@@ -189,6 +218,10 @@ std::optional<uint32_t> ProcessWatcher::try_find_target_pid_snapshot(uint32_t pr
             }
         }
     } while (Process32NextW(raw_snapshot, &pe));
+
+    if (!broke_early && GetLastError() != ERROR_NO_MORE_FILES) {
+        return std::nullopt;
+    }
 
     if (first_exact_pid != 0) return first_exact_pid;
     if (exact_match_only_) return 0;
@@ -214,28 +247,58 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
     while (!stop_flag_.load(std::memory_order_relaxed)) {
         // Reconcile local attached_pid_ against TriggerEngine's live active PID on every poll,
         // routing ETW-won transitions through the idempotent transition callbacks.
+        uint32_t just_detached_pid = 0;
         if (callbacks.get_active_pid) {
             const uint32_t engine_pid = callbacks.get_active_pid(callbacks.user_data);
+            const uint64_t engine_epoch = callbacks.get_transition_epoch
+                ? callbacks.get_transition_epoch(callbacks.user_data)
+                : 0;
             const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
-            if (engine_pid != current_attached) {
+            const bool has_epoch = (callbacks.get_transition_epoch != nullptr);
+            const bool epoch_changed = has_epoch && (engine_epoch != attached_epoch_);
+
+            if (engine_pid != current_attached || (current_attached != 0 && epoch_changed)) {
                 bool detached_ok = (current_attached == 0);
                 if (current_attached != 0) {
-                    detached_ok = callbacks.try_detach &&
-                                  callbacks.try_detach(current_attached, callbacks.user_data);
-                    if (detached_ok && callbacks.on_detach_success) {
-                        callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                    if (engine_pid == current_attached && epoch_changed) {
+                        // Same-PID Stop(P)->Start(P) detected via transition epoch:
+                        // notify detach without tearing down the live new instance of P.
+                        detached_ok = true;
+                    } else {
+                        detached_ok = callbacks.try_detach &&
+                                      callbacks.try_detach(current_attached, callbacks.user_data);
+                        if (!detached_ok && epoch_changed && (engine_pid == 0 || engine_pid != current_attached)) {
+                            // Engine already transitioned away from current_attached and detach ring overflowed;
+                            // recover via monotonic transition epoch without livelocking.
+                            detached_ok = true;
+                        }
+                    }
+                    if (detached_ok) {
+                        attached_pid_.store(0, std::memory_order_release);
+                        just_detached_pid = current_attached;
+                        if (callbacks.on_detach_success) {
+                            callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                        }
                     }
                 }
-                if (engine_pid != 0) {
-                    if (callbacks.try_attach && callbacks.try_attach(engine_pid, callbacks.user_data)) {
+                if (detached_ok && engine_pid != 0) {
+                    const bool attached_ok = callbacks.confirm_attach
+                        ? callbacks.confirm_attach(engine_pid, callbacks.user_data)
+                        : (callbacks.try_attach && callbacks.try_attach(engine_pid, callbacks.user_data));
+                    if (attached_ok) {
                         attached_pid_.store(engine_pid, std::memory_order_release);
+                        if (has_epoch) {
+                            attached_epoch_ = engine_epoch;
+                        }
                         if (callbacks.on_attach_success) {
                             callbacks.on_attach_success(engine_pid, name_view, callbacks.user_data);
                         }
                     }
-                } else if (detached_ok) {
-                    attached_pid_.store(0, std::memory_order_release);
+                } else if (detached_ok && has_epoch) {
+                    attached_epoch_ = engine_epoch;
                 }
+            } else if (has_epoch && engine_epoch != attached_epoch_) {
+                attached_epoch_ = engine_epoch;
             }
         }
 
@@ -259,9 +322,12 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                 }
 
                 // Case 2a: Initial attach or re-attach after restart
-                if (attached_pid_.load(std::memory_order_relaxed) == 0) {
+                if (attached_pid_.load(std::memory_order_relaxed) == 0 && found_pid != just_detached_pid) {
                     if (callbacks.try_attach && callbacks.try_attach(found_pid, callbacks.user_data)) {
                         attached_pid_.store(found_pid, std::memory_order_release);
+                        if (callbacks.get_transition_epoch) {
+                            attached_epoch_ = callbacks.get_transition_epoch(callbacks.user_data);
+                        }
                         if (callbacks.on_attach_success) {
                             callbacks.on_attach_success(found_pid, name_view, callbacks.user_data);
                         }
@@ -273,6 +339,9 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
                 if (current_attached != 0) {
                     if (callbacks.try_detach && callbacks.try_detach(current_attached, callbacks.user_data)) {
                         attached_pid_.store(0, std::memory_order_release);
+                        if (callbacks.get_transition_epoch) {
+                            attached_epoch_ = callbacks.get_transition_epoch(callbacks.user_data);
+                        }
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
                         }

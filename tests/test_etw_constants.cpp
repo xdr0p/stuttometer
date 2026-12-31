@@ -1,5 +1,12 @@
-#include "test_common.hpp"
+// Verify etw_session.hpp compiles cleanly even when NOMINMAX / WIN32_LEAN_AND_MEAN are not predefined (AUD-19)
+#ifdef NOMINMAX
+#undef NOMINMAX
+#endif
+#ifdef WIN32_LEAN_AND_MEAN
+#undef WIN32_LEAN_AND_MEAN
+#endif
 #include "stuttometer/etw_session.hpp"
+#include "test_common.hpp"
 #include <stuttometer/internal/etw_kernel_opcodes.hpp>
 #include <windows.h>
 #include <evntrace.h>

@@ -39,14 +39,15 @@ void FlightRecorder::RingBuffer::reset() noexcept {
     dropped.store(0, std::memory_order_relaxed);
     for (size_t i = 0; i < capacity; ++i) {
         slots[i].sequence.store(0, std::memory_order_relaxed);
-        std::memset(&slots[i].record, 0, sizeof(EtwEventRecord));
+        for (size_t k = 0; k < 7; ++k) {
+            slots[i].payload[k].store(0, std::memory_order_relaxed);
+        }
     }
 }
 
-// Concurrency note (Seqlock over POD): FlightRecorder::Slot stores trivially-copyable EtwEventRecord
-// payloads guarded by odd/even sequence numbers and explicit acquire/release fences. Non-atomic
-// memcpy/copy under a seqlock can trigger ThreadSanitizer (TSan) reports under the formal C++
-// memory model, but the fence ordering and seq1 == seq2 re-check prevent torn reads in practice.
+// Concurrency note (Boehm C++20 Seqlock): FlightRecorder::Slot stores EtwEventRecord
+// as 7 x std::atomic<uint64_t> words guarded by odd/even sequence numbers and explicit
+// acquire/release fences, eliminating C++20 data races on concurrent lapped reads.
 FlightRecorder::FlightRecorder(size_t capacity, uint64_t qpc_freq)
     : kernel_ring_(capacity)
     , user_ring_(std::min<size_t>(kernel_ring_.capacity, DEFAULT_USER_RING_CAPACITY))
@@ -102,8 +103,13 @@ void FlightRecorder::push_into(RingBuffer& ring, const EtwEventRecord& event) no
         }
 
         if (slot.sequence.compare_exchange_weak(seq_val, writing_seq, std::memory_order_acq_rel)) {
-            // Linear memory copy bounded by seqlock fences
-            std::memcpy(&slot.record, &event, sizeof(EtwEventRecord));
+            uint64_t words[7];
+            std::memcpy(words, &event, sizeof(EtwEventRecord));
+
+            std::atomic_thread_fence(std::memory_order_release);
+            for (size_t k = 0; k < 7; ++k) {
+                slot.payload[k].store(words[k], std::memory_order_relaxed);
+            }
 
             // Publish completed write by advancing odd writing_seq to even ready_seq
             slot.sequence.store(ready_seq, std::memory_order_release);
@@ -197,51 +203,41 @@ void FlightRecorder::scan_into(
                 break;
             }
 
-            // 3. Checkpoint 1: Fast timestamp pre-check
-            // Plain 8-byte scalar read hitting the same 64-byte L1 cache line resident from seq1 load
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint64_t ts = slot.record.qpc_timestamp;
+            // 3. Checkpoint 1: Fast timestamp pre-check (payload[0] == qpc_timestamp at offset 0)
+            const uint64_t ts = slot.payload[0].load(std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
 
             const uint64_t seq2 = slot.sequence.load(std::memory_order_acquire);
             if (seq1 != seq2) {
-                // Pre-check was torn by concurrent writer
-                if (slot_spins < MAX_SLOT_SPINS && global_retries < GLOBAL_SNAPSHOT_RETRY_BUDGET) {
-                    cpu_pause();
-                    ++slot_spins;
-                    ++global_retries;
-                    continue; // Retry same slot
-                }
-                // Budget exhausted on pre-check: skip without inflating drops
+                // Slot was lapped by a newer generation during pre-check; cannot recover expected_seq.
+                ++local_dropped;
                 break;
             }
 
             // 4. Timestamp triage
             if (ts > to_qpc) {
-                // Event is newer than target window; skip memcpy, out_of_window_count untouched
+                // Event is newer than target window; skip full copy, out_of_window_count untouched
                 break;
             }
 
             if (ts >= from_qpc && ts <= to_qpc) {
-                // In-window event: Checkpoint 2 full 56-byte record copy
-                out_records.emplace_back();
-                std::memcpy(&out_records.back(), &slot.record, sizeof(EtwEventRecord));
+                // In-window event: Checkpoint 2 full 56-byte atomic word copy
+                uint64_t words[7];
+                for (size_t k = 0; k < 7; ++k) {
+                    words[k] = slot.payload[k].load(std::memory_order_relaxed);
+                }
                 std::atomic_thread_fence(std::memory_order_acquire);
 
                 const uint64_t seq3 = slot.sequence.load(std::memory_order_acquire);
                 if (seq1 != seq3) {
-                    // Copy was torn by concurrent writer: roll back
-                    out_records.pop_back();
-                    if (slot_spins < MAX_SLOT_SPINS && global_retries < GLOBAL_SNAPSHOT_RETRY_BUDGET) {
-                        cpu_pause();
-                        ++slot_spins;
-                        ++global_retries;
-                        continue; // Retry same slot
-                    }
-                    // Budget exhausted on attempted in-window copy: legitimate drop
+                    // Slot was lapped by a newer generation during copy; cannot recover expected_seq.
                     ++local_dropped;
                     break;
                 }
+
+                EtwEventRecord rec{};
+                std::memcpy(&rec, words, sizeof(EtwEventRecord));
+                out_records.push_back(rec);
 
                 // Successful in-window copy: reset out_of_window_count
                 out_of_window_count = 0;

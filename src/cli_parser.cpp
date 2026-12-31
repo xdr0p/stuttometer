@@ -50,6 +50,14 @@ CLI::Validator make_utf8_existing_file_validator() {
             if (std::filesystem::is_directory(p, ec)) {
                 return "File is actually a directory: " + input;
             }
+            if (!std::filesystem::is_regular_file(p, ec) || ec) {
+                return "Config path is not a regular file: " + input;
+            }
+            constexpr uintmax_t MAX_CONFIG_FILE_BYTES = 1024ULL * 1024ULL; // 1 MiB
+            const uintmax_t fsize = std::filesystem::file_size(p, ec);
+            if (ec || fsize > MAX_CONFIG_FILE_BYTES) {
+                return "Config file exceeds maximum allowed size (1 MiB): " + input;
+            }
             return {};
         },
         "FILE",
@@ -303,7 +311,7 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
         nlohmann::json j;
         try {
             config_file >> j;
-        } catch (const nlohmann::json::parse_error& ex) {
+        } catch (const std::exception& ex) {
             err << "[STUTTOMETER] Error: Failed to parse config JSON from '" << config_path << "': " << ex.what() << "\n";
             return CliParseResult::ERROR_USAGE;
         }
@@ -330,9 +338,13 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
 
         auto parse_u32_field = [&](const char* json_key, const char* cli_flag, uint32_t& target) -> bool {
             if (!j.contains(json_key)) return true;
-            const auto& node = j[json_key];
-            if (!node.is_number_integer()) return true;
             if (app.count(cli_flag) > 0) return true;
+            const auto& node = j[json_key];
+            if (!node.is_number_integer()) {
+                err << "[STUTTOMETER] Error: Config value for '" << json_key << "' (" << cli_flag
+                    << ") must be an integer.\n";
+                return false;
+            }
             if (node.is_number_unsigned()) {
                 const uint64_t raw = node.get<uint64_t>();
                 if (raw > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -352,6 +364,77 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
             }
             return true;
         };
+
+        auto check_number_field = [&](const char* json_key, const char* cli_flag) -> bool {
+            if (!j.contains(json_key) || (cli_flag && app.count(cli_flag) > 0)) return true;
+            if (!j[json_key].is_number()) {
+                err << "[STUTTOMETER] Error: Config value for '" << json_key << "' must be a number.\n";
+                return false;
+            }
+            return true;
+        };
+        auto check_bool_field = [&](const char* json_key, const char* cli_flag) -> bool {
+            if (!j.contains(json_key) || (cli_flag && app.count(cli_flag) > 0)) return true;
+            if (!j[json_key].is_boolean()) {
+                err << "[STUTTOMETER] Error: Config value for '" << json_key << "' must be a boolean.\n";
+                return false;
+            }
+            return true;
+        };
+        auto check_string_field = [&](const char* json_key, const char* cli_flag) -> bool {
+            if (!j.contains(json_key) || (cli_flag && app.count(cli_flag) > 0)) return true;
+            if (!j[json_key].is_string()) {
+                err << "[STUTTOMETER] Error: Config value for '" << json_key << "' must be a string.\n";
+                return false;
+            }
+            return true;
+        };
+        auto check_int_field = [&](const char* json_key, const char* cli_flag) -> bool {
+            if (!j.contains(json_key) || (cli_flag && app.count(cli_flag) > 0)) return true;
+            if (!j[json_key].is_number_integer()) {
+                err << "[STUTTOMETER] Error: Config value for '" << json_key << "' must be an integer.\n";
+                return false;
+            }
+            return true;
+        };
+
+        if (!check_number_field("window_pre_ms", "--window-ms") ||
+            !check_number_field("window_post_ms", "--post-trigger-ms") ||
+            !check_number_field("cooldown_ms", "--cooldown-ms") ||
+            !check_number_field("smi_severity_threshold_ms", "--smi-threshold-ms") ||
+            !check_bool_field("smi_threshold_manual", nullptr) ||
+            !check_number_field("spike_multiplier", "--spike-multiplier") ||
+            !check_number_field("min_spike_delta_ms", "--min-spike-delta-ms") ||
+            !check_number_field("judder_swing_ratio", "--judder-swing-ratio") ||
+            !check_int_field("judder_min_alternations", "--judder-min-alternations") ||
+            !check_int_field("dwm_min_missed_vblanks", nullptr) ||
+            !check_int_field("kernel_frame_stall_min_missed_vblanks", nullptr) ||
+            !check_bool_field("enable_judder_detection", "--judder-detection") ||
+            !check_bool_field("enable_transition_salience", "--transition-salience") ||
+            !check_bool_field("enable_audio_glitch", "--audio-trigger") ||
+            !check_bool_field("enable_pii_redaction", "--redact") ||
+            !check_bool_field("present_threshold_manual", nullptr) ||
+            !check_string_field("auto_save_dir", "--output-dir") ||
+            !check_string_field("auto_save_mode", "--auto-save-mode") ||
+            !check_string_field("provider_tier", "--tier") ||
+            !check_string_field("min_osd_severity", "--osd-min-severity") ||
+            !check_string_field("min_report_severity", "--min-report-severity") ||
+            !check_string_field("pacing_profile", "--pacing-profile") ||
+            !check_string_field("frame_trigger_mode", "--trigger-mode") ||
+            !check_string_field("detection_preset", "--preset")) {
+            return CliParseResult::ERROR_USAGE;
+        }
+        if (j.contains("min_fps_threshold") && !j["min_fps_threshold"].is_null() &&
+            !j["min_fps_threshold"].is_number() && app.count("--present-threshold-ms") == 0) {
+            err << "[STUTTOMETER] Error: Config value for 'min_fps_threshold' must be a number or null.\n";
+            return CliParseResult::ERROR_USAGE;
+        }
+        if (app.count("--target-pid") == 0 && app.count("--target-process") == 0) {
+            if (!check_string_field("target_process_name", nullptr) ||
+                !check_string_field("last_target_process", nullptr)) {
+                return CliParseResult::ERROR_USAGE;
+            }
+        }
 
         if (j.contains("window_pre_ms") && j["window_pre_ms"].is_number()) {
             apply_if_unset("--window-ms", window_pre_ms, j["window_pre_ms"].get<double>());
@@ -481,24 +564,27 @@ CliParseResult parse_cli_args(int argc, const char* const* argv, CliConfig& out_
                 if (app.count("--min-report-severity") == 0) file_has_min_report_sev = true;
             }
         }
+        bool file_present_threshold_manual_present = false;
         bool file_present_threshold_manual_explicit_false = false;
         bool file_has_valid_min_fps = false;
         if (j.contains("present_threshold_manual") && j["present_threshold_manual"].is_boolean()) {
+            file_present_threshold_manual_present = true;
             file_present_threshold_manual = j["present_threshold_manual"].get<bool>();
             file_present_threshold_manual_explicit_false = !file_present_threshold_manual;
         }
         if (j.contains("min_fps_threshold") && j["min_fps_threshold"].is_number()) {
             double fps = j["min_fps_threshold"].get<double>();
-            if (std::isfinite(fps) && fps > 0.0) {
-                if (!file_present_threshold_manual_explicit_false) {
+            if (!file_present_threshold_manual_explicit_false && app.count("--present-threshold-ms") == 0) {
+                if (!std::isfinite(fps) || fps < 10.0 || fps > 500.0) {
+                    err << "[STUTTOMETER] Error: Config value for 'min_fps_threshold' out of range: "
+                        << fps << " (valid: 10 - 500 FPS)\n";
+                    return CliParseResult::ERROR_USAGE;
+                }
+                // Legacy absent present_threshold_manual stays aligned with GUI (auto unless explicitly true).
+                if (file_present_threshold_manual_present && file_present_threshold_manual) {
                     file_has_valid_min_fps = true;
                     apply_if_unset("--present-threshold-ms", present_threshold_ms, fps_to_present_threshold_ms(fps));
-                    if (app.count("--present-threshold-ms") == 0) {
-                        file_present_threshold_manual = true;
-                    }
                 }
-            } else {
-                err << "[Config] Warning: Ignoring non-positive min_fps_threshold (" << fps << ") in config file.\n";
             }
         }
         if (file_present_threshold_manual && !file_has_valid_min_fps && app.count("--present-threshold-ms") == 0) {

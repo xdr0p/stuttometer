@@ -31,13 +31,15 @@ public:
         const std::filesystem::path& base_path,
         size_t max_bytes_per_file = 100 * 1024 * 1024,
         size_t max_files = 3,
-        size_t ring_capacity = DEFAULT_RING_CAPACITY
+        size_t ring_capacity = DEFAULT_RING_CAPACITY,
+        std::function<NdjsonMetaSnapshot()> initial_meta_source = nullptr
     );
 
     // Factory for borrowing stream writer (writes to stream, never rotates, never calls fclose)
     static std::unique_ptr<NdjsonWriter> create_for_stream(
         std::FILE* stream,
-        size_t ring_capacity = DEFAULT_RING_CAPACITY
+        size_t ring_capacity = DEFAULT_RING_CAPACITY,
+        std::function<NdjsonMetaSnapshot()> initial_meta_source = nullptr
     );
 
     ~NdjsonWriter();
@@ -68,7 +70,15 @@ public:
     void resume_worker_for_test() noexcept;
 
 private:
-    NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::path base_path, size_t max_bytes, size_t max_files, size_t ring_capacity = DEFAULT_RING_CAPACITY);
+    NdjsonWriter(
+        std::FILE* file,
+        bool owns_file,
+        std::filesystem::path base_path,
+        size_t max_bytes,
+        size_t max_files,
+        size_t ring_capacity = DEFAULT_RING_CAPACITY,
+        std::function<NdjsonMetaSnapshot()> initial_meta_source = nullptr
+    );
 
     void worker_loop();
     void rotate_files();

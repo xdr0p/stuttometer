@@ -22,6 +22,7 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <syncstream>
 #include <type_traits>
 #if defined(_WIN32)
 #include <fcntl.h>
@@ -194,8 +195,26 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
         if (p.has_parent_path()) {
             std::error_code ec;
             std::filesystem::create_directories(p.parent_path(), ec);
+            if (ec) {
+                std::cerr << "error: [STUTTOMETER] Failed to create parent directory for output file '" << output_file << "': " << ec.message() << "\n";
+                return 1;
+            }
         }
     }
+    if (!export_csv_path.empty()) {
+        std::filesystem::path p(stuttometer::utf8_to_utf16(export_csv_path));
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(p.parent_path(), ec);
+            if (ec) {
+                std::cerr << "error: [STUTTOMETER] Failed to create parent directory for CSV export '" << export_csv_path << "': " << ec.message() << "\n";
+                return 1;
+            }
+        }
+    }
+
+    // Untie stderr from stdout so synchronized background stderr writes never deadlock or interleave.
+    std::cerr.tie(nullptr);
 
     // Declared FIRST so session_mgr, trigger_engine, flight_recorder, and ndjson_writer
     // always stop and unwind completely before g_shutdown_done unblocks Windows termination
@@ -456,6 +475,7 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
         uint32_t report_count = 0;
         uint32_t bundle_report_count = 0;
         uint32_t loop_counter = 0;
+        std::atomic<bool> async_io_failed{false};
 
         // Dedicated background thread for CLI process name watcher (eliminates main loop jitter)
         if (!target_pid_manual && !target_process_name.empty()) {
@@ -472,6 +492,12 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
             };
             callbacks.get_active_pid = [](void* ud) -> uint32_t {
                 return static_cast<stuttometer::TriggerEngine*>(ud)->active_target_pid();
+            };
+            callbacks.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+                return static_cast<stuttometer::TriggerEngine*>(ud)->confirm_attached_pid(pid);
+            };
+            callbacks.get_transition_epoch = [](void* ud) -> uint64_t {
+                return static_cast<stuttometer::TriggerEngine*>(ud)->target_transition_epoch();
             };
             static std::atomic<bool> s_cli_present_manual{false};
             static std::atomic<bool> s_cli_redact{false};
@@ -628,7 +654,9 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                         .judder_swing_ratio = judder_swing_ratio,
                         .enable_transition_salience = config.enable_transition_salience,
                         .dwm_pid = session_mgr.dwm_pid(),
-                        .correlation_post_ms = window_post_ms
+                        .correlation_post_ms = window_post_ms,
+                        .configured_warn_ratio = stuttometer::resolve_configured_warn_ratio(
+                            trig_config.pacing_profile, trig_config.spike_multiplier)
                     };
 
                     auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
@@ -647,15 +675,18 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                         if (bundle_writer.is_open()) {
                             const bool enqueued = async_writer.enqueue([report_copy = std::move(report),
                                                                         redact,
-                                                                        &bundle_writer]() {
+                                                                        &bundle_writer,
+                                                                        &async_io_failed]() {
                                 if (bundle_writer.is_open() && !bundle_writer.write_report(report_copy, redact)) {
-                                    std::cerr << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                                    std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                                    async_io_failed.store(true, std::memory_order_release);
                                 }
                             });
                             if (enqueued) {
                                 ++bundle_report_count;
                             } else {
-                                std::cerr << "warn: [STUTTOMETER] Background report writer queue full; suppressed transition was dropped from session bundle.\n";
+                                std::osyncstream(std::cerr) << "warn: [STUTTOMETER] Background report writer queue full; suppressed transition was dropped from session bundle.\n";
+                                async_io_failed.store(true, std::memory_order_release);
                             }
                         }
                     } else {
@@ -681,27 +712,33 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                                                                         redact,
                                                                         &reporter,
                                                                         &per_trigger_remapper,
-                                                                        &bundle_writer]() {
+                                                                        &bundle_writer,
+                                                                        &async_io_failed]() {
                                 if (!output_file.empty()) {
                                     // Standalone overwritten --output file uses a fresh local remapper (nullptr)
                                     if (!reporter.save_to_file(report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_file)), redact)) {
-                                        std::cerr << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
+                                        std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
+                                        async_io_failed.store(true, std::memory_order_release);
                                     }
                                 }
                                 if (!export_csv_path.empty()) {
                                     if (!stuttometer::csv::export_to_file(report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(export_csv_path)))) {
-                                        std::cerr << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
+                                        std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
+                                        async_io_failed.store(true, std::memory_order_release);
                                     }
                                 }
                                 if (bundle_open && bundle_writer.is_open()) {
                                     if (!bundle_writer.write_report(report_copy, redact)) {
-                                        std::cerr << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                                        std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                                        async_io_failed.store(true, std::memory_order_release);
                                     }
                                 }
                                 if (!output_dir.empty() && auto_save_mode == "per_trigger") {
-                                    stuttometer::session_helpers::save_per_trigger_reports(
-                                        report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)), seq_idx, current_qpc, redact, reporter,
-                                        "error: [STUTTOMETER] ", redact ? &per_trigger_remapper : nullptr);
+                                    if (!stuttometer::session_helpers::save_per_trigger_reports(
+                                            report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)), seq_idx, current_qpc, redact, reporter,
+                                            "error: [STUTTOMETER] ", redact ? &per_trigger_remapper : nullptr)) {
+                                        async_io_failed.store(true, std::memory_order_release);
+                                    }
                                 }
                             });
                             if (enqueued) {
@@ -709,8 +746,9 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                                     ++bundle_report_count;
                                 }
                             } else {
-                                std::cerr << "warn: [STUTTOMETER] Background report writer queue full; report #"
+                                std::osyncstream(std::cerr) << "warn: [STUTTOMETER] Background report writer queue full; report #"
                                           << (seq_idx + 1) << " was dropped from disk output.\n";
+                                async_io_failed.store(true, std::memory_order_release);
                             }
                         }
 
@@ -731,16 +769,136 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
         watcher.stop();
 
         info << "\ninfo: [STUTTOMETER] Stopping trace sessions and cleaning up...\n";
+        const stuttometer::ProviderContext final_p_ctx_base =
+            stuttometer::session_helpers::build_provider_context(session_mgr, etw_config);
+        const uint64_t final_unpaired_evicts = session_mgr.unpaired_evictions();
+        const uint64_t final_ins_failures = session_mgr.insertion_failures();
+        const uint32_t final_dwm_pid = session_mgr.dwm_pid();
         session_mgr.stop();
+
+        std::vector<stuttometer::TriggerEngine::FlushedTrigger> flushed_judder;
+        trigger_engine.flush_pending_judder_episodes(stuttometer::get_current_qpc(), flushed_judder);
+        for (const auto& ft : flushed_judder) {
+            if (max_reports > 0 && report_count >= max_reports) {
+                break;
+            }
+            try {
+                uint64_t drops = 0;
+                flight_recorder.snapshot(ft.from_qpc, ft.to_qpc, snapshot_buffer, &drops);
+
+                stuttometer::ProviderContext p_ctx = final_p_ctx_base;
+                p_ctx.etw_events_lost_delta = (p_ctx.etw_events_lost >= last_report_events_lost)
+                    ? (p_ctx.etw_events_lost - last_report_events_lost)
+                    : p_ctx.etw_events_lost;
+                p_ctx.etw_buffers_lost_delta = (p_ctx.etw_buffers_lost >= last_report_buffers_lost)
+                    ? (p_ctx.etw_buffers_lost - last_report_buffers_lost)
+                    : p_ctx.etw_buffers_lost;
+                last_report_events_lost = p_ctx.etw_events_lost;
+                last_report_buffers_lost = p_ctx.etw_buffers_lost;
+
+                const double effective_post_ms = (ft.to_qpc > ft.info.trigger_timestamp_qpc)
+                    ? stuttometer::qpc_delta_to_ms(ft.to_qpc - ft.info.trigger_timestamp_qpc, qpc_freq)
+                    : window_post_ms;
+
+                stuttometer::CorrelateOptions correlate_opts{
+                    .window_pre_ms = window_pre_ms,
+                    .window_post_ms = effective_post_ms,
+                    .present_threshold_ms = trigger_engine.present_threshold_ms(),
+                    .hardware_vblank_ms = trigger_engine.vblank_interval_ms(),
+                    .provider_tier = provider_tier,
+                    .redact = redact,
+                    .judder_swing_ratio = judder_swing_ratio,
+                    .enable_transition_salience = config.enable_transition_salience,
+                    .dwm_pid = final_dwm_pid,
+                    .correlation_post_ms = window_post_ms,
+                    .configured_warn_ratio = stuttometer::resolve_configured_warn_ratio(
+                        trig_config.pacing_profile, trig_config.spike_multiplier)
+                };
+
+                auto report = correlator.correlate(
+                    snapshot_buffer, ft.info, qpc_freq, correlate_opts, p_ctx,
+                    drops, final_unpaired_evicts, final_ins_failures, flight_recorder.total_dropped_events());
+
+                with_info_stream([&](std::ostream& os) {
+                    reporter.print_console_summary(report, os, redact);
+                });
+
+                const bool has_disk_outputs = !output_file.empty() ||
+                                              !export_csv_path.empty() ||
+                                              bundle_writer.is_open() ||
+                                              (!output_dir.empty() && config.auto_save_mode == "per_trigger");
+                if (has_disk_outputs) {
+                    const uint32_t seq_idx = report_count;
+                    const uint64_t flush_qpc = stuttometer::get_current_qpc();
+                    const bool bundle_open = bundle_writer.is_open();
+                    const bool enqueued = async_writer.enqueue([report_copy = std::move(report),
+                                                                output_file,
+                                                                export_csv_path,
+                                                                output_dir,
+                                                                auto_save_mode = config.auto_save_mode,
+                                                                bundle_open,
+                                                                seq_idx,
+                                                                flush_qpc,
+                                                                redact,
+                                                                &reporter,
+                                                                &per_trigger_remapper,
+                                                                &bundle_writer,
+                                                                &async_io_failed]() {
+                        if (!output_file.empty()) {
+                            if (!reporter.save_to_file(report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_file)), redact)) {
+                                std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to write report to '" << output_file << "'\n";
+                                async_io_failed.store(true, std::memory_order_release);
+                            }
+                        }
+                        if (!export_csv_path.empty()) {
+                            if (!stuttometer::csv::export_to_file(report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(export_csv_path)))) {
+                                std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to export CSV to '" << export_csv_path << "'\n";
+                                async_io_failed.store(true, std::memory_order_release);
+                            }
+                        }
+                        if (bundle_open && bundle_writer.is_open()) {
+                            if (!bundle_writer.write_report(report_copy, redact)) {
+                                std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to append report to session bundle\n";
+                                async_io_failed.store(true, std::memory_order_release);
+                            }
+                        }
+                        if (!output_dir.empty() && auto_save_mode == "per_trigger") {
+                            if (!stuttometer::session_helpers::save_per_trigger_reports(
+                                    report_copy, std::filesystem::path(stuttometer::utf8_to_utf16(output_dir)), seq_idx, flush_qpc, redact, reporter,
+                                    "error: [STUTTOMETER] ", redact ? &per_trigger_remapper : nullptr)) {
+                                async_io_failed.store(true, std::memory_order_release);
+                            }
+                        }
+                    });
+                    if (enqueued) {
+                        if (bundle_open) {
+                            ++bundle_report_count;
+                        }
+                    } else {
+                        std::osyncstream(std::cerr) << "warn: [STUTTOMETER] Background report writer queue full; report #"
+                                  << (seq_idx + 1) << " was dropped from disk output.\n";
+                        async_io_failed.store(true, std::memory_order_release);
+                    }
+                }
+                ++report_count;
+            } catch (const std::exception& ex) {
+                std::cerr << "error: [STUTTOMETER] Exception during flushed judder report processing: " << ex.what() << "\n";
+            }
+        }
         session_mgr.set_ndjson_writer(nullptr);
         async_writer.stop();
+        bool exit_with_io_error = async_io_failed.load(std::memory_order_acquire);
         if (async_writer.dropped_tasks() > 0) {
-            std::cerr << "warn: [STUTTOMETER] Background report writer dropped "
+            std::osyncstream(std::cerr) << "warn: [STUTTOMETER] Background report writer dropped "
                       << async_writer.dropped_tasks() << " disk write task(s) due to queue saturation.\n";
+            exit_with_io_error = true;
         }
         if (bundle_writer.is_open()) {
             const double session_dur_ms = stuttometer::qpc_delta_to_ms(stuttometer::get_current_qpc() - session_start_qpc, qpc_freq);
-            bundle_writer.write_cli_summary(bundle_report_count, session_dur_ms);
+            if (!bundle_writer.write_cli_summary(bundle_report_count, session_dur_ms)) {
+                std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to write session bundle CLI summary.\n";
+                exit_with_io_error = true;
+            }
             bundle_writer.close();
         }
         if (ndjson_writer) {
@@ -750,10 +908,16 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                  << " written, " << ndjson_writer->dropped_records() << " dropped";
             if (ndjson_writer->io_errors() > 0) {
                 info << ", " << ndjson_writer->io_errors() << " I/O error(s)";
+                std::osyncstream(std::cerr) << "error: [STUTTOMETER] NDJSON writer encountered "
+                          << ndjson_writer->io_errors() << " I/O error(s).\n";
+                exit_with_io_error = true;
             }
             info << ".\n";
         }
         info << "info: [STUTTOMETER] Done. Total reports generated: " << report_count << "\n";
+        if (exit_with_io_error) {
+            return 1;
+        }
     } catch (const std::exception& ex) {
         std::cerr << "error: [STUTTOMETER] Fatal exception in monitoring session: " << ex.what() << "\n";
         session_mgr.stop();

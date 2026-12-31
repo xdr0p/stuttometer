@@ -2,6 +2,7 @@
 
 #include <stuttometer/gui_config.hpp>
 #include "stuttometer/correlator.hpp"
+#include "gui_i18n.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +27,7 @@ struct OsdToastData {
     uint32_t glitch_count{0};
     double present_threshold_ms{stuttometer::DEFAULT_60HZ_VBLANK_MS};
     double hardware_vblank_ms{0.0};
+    double configured_warn_ratio{0.0};
     stuttometer::TriggerInfo trigger{};
 };
 
@@ -58,6 +60,7 @@ private:
     State state_{State::HIDDEN};
     UINT current_dpi_{96};
     double font_scale_{1.0};
+    i18n::UiLanguage font_lang_{i18n::UiLanguage::EN};
     bool updating_position_{false};
     OsdPosition last_position_{OsdPosition::TOP_RIGHT};
     uint32_t last_target_pid_{0};

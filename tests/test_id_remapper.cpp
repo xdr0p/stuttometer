@@ -134,6 +134,21 @@ static void test_underscore_pid_seeding_and_extract_boundaries() {
     STUTTO_ASSERT(extracted[0] == 456U);
 }
 
+static void test_phase7_marker_separators_and_adjacent_digits() {
+    std::cout << "[TEST] Phase 7 IdRemapper: PID1234, PID(7788), TID[9911], PID\\t4455 (A-45)...\n";
+    stuttometer::IdRemapper remapper;
+    remapper.map_id(1234);
+    remapper.map_id(7788);
+    remapper.map_id(9911);
+    remapper.map_id(4455);
+    const std::string out = remapper.remap_text("PID1234 PID(7788) TID[9911] PID\t4455");
+    STUTTO_ASSERT(out.find("1234") == std::string::npos);
+    STUTTO_ASSERT(out.find("7788") == std::string::npos);
+    STUTTO_ASSERT(out.find("9911") == std::string::npos);
+    STUTTO_ASSERT(out.find("4455") == std::string::npos);
+    STUTTO_ASSERT(out == "PID1 PID(2) TID[3] PID\t5");
+}
+
 int main() {
     test_basic_mapping_and_constants();
     test_report_seeding_and_text_remap();
@@ -141,6 +156,7 @@ int main() {
     test_hex_adjacent_id_boundary_matching();
     test_audio_origin_pid_remapping();
     test_underscore_pid_seeding_and_extract_boundaries();
+    test_phase7_marker_separators_and_adjacent_digits();
     std::cout << "All IdRemapper tests PASSED.\n";
     return 0;
 }

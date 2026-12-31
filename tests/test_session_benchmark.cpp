@@ -2172,9 +2172,62 @@ static void test_foreground_concurrency_stress() {
     std::cout << "  -> Multi-threaded foreground/reset stress PASSED.\n";
 }
 
+static void test_phase7_monitor_all_cadence_and_validation() {
+    std::cout << "[TEST] Phase 7 SessionBenchmark: Monitor-All cadence gating, NaN/0 telemetry & subnormal guard (A-48)...\n";
+    const uint64_t qpc_freq = 10'000'000ULL;
+
+    // 1. Monitor-All mode (target_pid == 0) must keep cadence State 3 (NONE) even with >= 16 frames
+    {
+        stuttometer::SessionBenchmark bench(qpc_freq);
+        bench.retarget(0);
+        uint64_t ts = 10'000'000ULL;
+        for (int i = 0; i < 32; ++i) {
+            bench.ingest_frame(1234, 16.67, ts);
+            ts += 166700ULL;
+        }
+        bench.update_pacing_telemetry(16.67, 2.0, 4.0);
+        const auto s = bench.get_summary();
+        STUTTO_ASSERT(s.is_monitor_all);
+        STUTTO_ASSERT(s.binding_floor_source == stuttometer::BindingFloorSource::NONE);
+        STUTTO_ASSERT(s.rolling_baseline_ms == 0.0);
+    }
+
+    // 2. NaN / 0 telemetry rejected; subnormal 1e-307 frame rejected
+    {
+        stuttometer::SessionBenchmark bench(qpc_freq);
+        bench.retarget(2000);
+        bench.update_pacing_telemetry(10.0, 2.0, 4.0);
+        bench.update_pacing_telemetry(std::numeric_limits<double>::quiet_NaN(), 2.0, 4.0);
+        bench.update_pacing_telemetry(0.0, 2.0, 4.0);
+        bench.ingest_frame(2000, 1e-307, 10'000'000ULL);
+        const auto s = bench.get_summary();
+        STUTTO_ASSERT(s.total_frames == 0);
+        STUTTO_ASSERT(std::abs(s.rolling_baseline_ms - 10.0) < 1e-9);
+    }
+
+    // 3. Epoch-tagged minor_stutters_ and dropped_pause_frames_ isolate across retarget() (A-48)
+    {
+        stuttometer::SessionBenchmark bench(qpc_freq);
+        bench.retarget(3000);
+        bench.ingest_frame(3000, 5000.0, 10'000'000ULL); // >= PAUSE_CEILING_MS
+        bench.ingest_filtered_event(3000, 12.0, stuttometer::TriggerReason::STATIC_THRESHOLD);
+        const auto s1 = bench.get_summary();
+        STUTTO_ASSERT(s1.dropped_pause_frames == 1);
+        STUTTO_ASSERT(s1.minor_stutters == 1);
+
+        bench.retarget(4000);
+        const auto s2 = bench.get_summary();
+        STUTTO_ASSERT(s2.dropped_pause_frames == 0);
+        STUTTO_ASSERT(s2.minor_stutters == 0);
+    }
+
+    std::cout << "  -> Phase 7 SessionBenchmark tests PASSED.\n";
+}
+
 int main() {
     try {
         test_glass_smooth();
+        test_phase7_monitor_all_cadence_and_validation();
         test_micro_stutter_percentiles();
         test_small_sample_guard();
         test_pause_alt_tab_ceiling();
@@ -2222,7 +2275,103 @@ int main() {
         test_foreground_refocus_latch_and_expected_pid();
         test_foreground_concurrency_stress();
 
-        std::cout << "\nAll 47 Session Benchmark tests PASSED successfully!\n";
+        // Phase 9 (B-02 / FG-13): detected_fg_multiplier JSON & Markdown observability
+        {
+            std::cout << "[TEST] Verifying Phase 9 detected_fg_multiplier serialization...\n";
+            stuttometer::SessionBenchmark bench(10000000ULL);
+            bench.retarget(7777);
+            for (int i = 0; i < 10; ++i) {
+                bench.ingest_frame(7777, 12.7, 1000000ULL + i * 127000ULL);
+            }
+            bench.update_pacing_telemetry(12.7, 2.0, 4.0, 2);
+            auto summary = bench.get_summary(false);
+            STUTTO_ASSERT(summary.detected_fg_multiplier == 2);
+            const auto j = nlohmann::json::parse(summary.to_json());
+            STUTTO_ASSERT(j["presentation_cadence"]["detected_fg_multiplier"] == 2);
+            const std::string md = summary.to_markdown();
+            STUTTO_ASSERT(md.find("Detected 2x burst cadence") != std::string::npos);
+            std::cout << "  -> Phase 9 detected_fg_multiplier serialization PASSED.\n";
+        }
+
+        // Phase R2 (#7a): FG lock-in (7 -> 8) judder flush must NOT feed judder span as a single frame duration
+        {
+            std::cout << "[TEST] Phase R2 (#7a): FG lock-in judder flush does not corrupt SessionBenchmark max_frametime_ms...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+            stuttometer::TriggerConfig tcfg{};
+            tcfg.target_pid = 8888;
+            tcfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+            tcfg.enable_judder_detection = true;
+            tcfg.judder_min_alternations = 3;
+            tcfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+            tcfg.present_threshold_ms = 50.0;
+            stuttometer::TriggerEngine engine(tcfg, qpc_freq);
+            stuttometer::SessionBenchmark bench(qpc_freq);
+            bench.retarget(8888);
+            engine.set_benchmark_sink(&bench);
+            engine.set_target_foreground(true, true, 8888);
+            bench.set_target_foreground(true, true, 8888);
+
+            // Seed 16 clean frames + 7 FG tuples (conf == 7) + qualified open judder episode (span = 600 ms)
+            stuttometer::RollingFrameStats stats{};
+            stuttometer::reset_frame_stats(stats, 0);
+            uint64_t qpc = 10000000ULL;
+            for (int i = 0; i < 16; ++i) {
+                qpc += stuttometer::ms_to_qpc_delta(12.5, qpc_freq);
+                stuttometer::push_clean_frame(stats, 12500, qpc, 0.35);
+            }
+            stuttometer::fg_set_state(stats, 2, 7);
+            stats.fg_tuple_ema_10us = stuttometer::fg_ms_to_10us_sat(25.0);
+            stats.judder_episode_active = 1;
+            stats.judder_episode_alternations = 5;
+            stats.judder_episode_max_swing_q100 = 55;
+            stats.judder_episode_start_qpc = qpc - stuttometer::ms_to_qpc_delta(600.0, qpc_freq);
+            stats.judder_episode_last_alt_qpc = qpc;
+            engine.inject_pacing_stats_for_test(1ULL, stats);
+
+            // 8th FG tuple (0.5 + 24.5 ms -> 12.5 ms effective) transitions conf 7 -> 8 and flushes the 600 ms judder episode
+            qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+            (void)engine.on_dxgi_present(8888, 1, 0.5, qpc, 1ULL, 0);
+            qpc += stuttometer::ms_to_qpc_delta(24.5, qpc_freq);
+            (void)engine.on_dxgi_present(8888, 1, 24.5, qpc, 1ULL, 0);
+
+            const auto s = bench.get_summary(false);
+            STUTTO_ASSERT(s.total_frames == 2);
+            STUTTO_ASSERT(s.frametimes.max_frametime_ms > 0.0 && s.frametimes.max_frametime_ms < 20.0);
+            std::cout << "  -> FG lock-in judder flush SessionBenchmark protection PASSED.\n";
+        }
+
+        // Phase R2 (#11): HIGH_REFRESH (1.42x) native-refresh trigger must NOT be demoted to minor_stutters
+        {
+            std::cout << "[TEST] Phase R2 (#11): HIGH_REFRESH configured_warn_ratio parity in SessionBenchmark...\n";
+            stuttometer::SessionBenchmark bench(10000000ULL);
+            bench.retarget(9999);
+            bench.set_pacing_context(
+                stuttometer::PacingProfile::HIGH_REFRESH,
+                5.0,
+                stuttometer::HIGH_REFRESH_SPIKE_MULTIPLIER,
+                stuttometer::HIGH_REFRESH_MIN_DELTA_MS,
+                stuttometer::FrameTriggerMode::HYBRID);
+
+            stuttometer::DiagnosticReport rep{};
+            rep.hardware_vblank_ms = 5.0; // 200 Hz
+            rep.present_threshold_ms = 5.0;
+            rep.configured_warn_ratio = stuttometer::HIGH_REFRESH_SPIKE_MULTIPLIER; // 1.4x
+            rep.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            rep.trigger.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            rep.trigger.target_pid = 9999;
+            rep.trigger.baseline_avg_ms = 5.0;
+            rep.trigger.duration_ms = 7.1; // 1.42x (>= 1.4x, < 1.5x default floor)
+            rep.trigger.spike_ratio = 1.42;
+            rep.attribution = stuttometer::AttributionTag::GAME_ENGINE;
+
+            bench.ingest_report(rep);
+            const auto s = bench.get_summary(false);
+            STUTTO_ASSERT(s.stutters_detected == 1);
+            STUTTO_ASSERT(s.minor_stutters == 0);
+            std::cout << "  -> HIGH_REFRESH configured_warn_ratio parity PASSED.\n";
+        }
+
+        std::cout << "\nAll 49 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

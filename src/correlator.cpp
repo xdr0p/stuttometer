@@ -184,6 +184,32 @@ constexpr std::array<HypothesisTagEntry, 15> kHypothesisTagTable = {{
     return (total > 0) ? (static_cast<double>(active) / total) : 0.0;
 }
 
+// Tier-aware coverage helper for transition salience (DEC-6):
+// Omits kernel_cswitch_active from the denominator when intentionally disabled
+// in "standard" or "minimal" provider tiers, while still penalizing real ETW drops.
+[[nodiscard]] inline double transition_coverage(
+    const ProviderContext& ctx,
+    std::string_view provider_tier
+) noexcept {
+    if (ctx.etw_events_lost_delta > 0 || ctx.etw_buffers_lost_delta > 0) {
+        return 0.0;
+    }
+    const bool omit_cswitch = is_standard_provider_tier(provider_tier) || is_minimal_provider_tier(provider_tier);
+    int active = 0;
+    int total  = 0;
+    auto chk = [&](bool v) { total++; if (v) active++; };
+
+    chk(ctx.kernel_dpc_active);
+    if (!omit_cswitch) {
+        chk(ctx.kernel_cswitch_active);
+    }
+    chk(ctx.kernel_disk_active);
+    chk(ctx.user_dwm_active);
+    chk(ctx.user_vram_paging_active);
+
+    return (total > 0) ? (static_cast<double>(active) / total) : 0.0;
+}
+
 [[nodiscard]] inline std::string software_ruling_out_clause(const ProviderContext& ctx) {
     const bool dpc_ok     = ctx.kernel_dpc_active;
     const bool cswitch_ok = ctx.kernel_cswitch_active;
@@ -222,7 +248,11 @@ AttributionTag attribution_tag_for_hypothesis(std::string_view hypothesis) noexc
 }
 
 
-MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_interval_ms) noexcept {
+MetricSeverity classify_severity(
+    const TriggerInfo& trigger,
+    double vblank_interval_ms,
+    double configured_warn_ratio
+) noexcept {
     // Invariant: TriggerEngine::on_audio_glitch rejects glitch_count == 0, so audio triggers are unconditionally DANGER.
     if (trigger.source == TriggerSource::AUDIO_GLITCH) {
         return MetricSeverity::DANGER;
@@ -265,12 +295,23 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
         std::isfinite(trigger.baseline_avg_ms) && trigger.baseline_avg_ms > 0.0;
 
     if (has_baseline) {
-        const double warn_ratio = (trigger.source == TriggerSource::DWM_GLITCH)
+        const bool is_dwm = (trigger.source == TriggerSource::DWM_GLITCH);
+        double warn_ratio = is_dwm
             ? 2.0
             : compute_adaptive_pacing_params(trigger.baseline_avg_ms).spike_multiplier;
-        const MetricSeverity rel = (trigger.spike_ratio >= 3.0)        ? MetricSeverity::DANGER
-                                 : (trigger.spike_ratio >= warn_ratio) ? MetricSeverity::WARNING
-                                                                       : MetricSeverity::NORMAL;
+        double abs_warn_mult = 1.5;
+        if (!is_dwm && std::isfinite(configured_warn_ratio) && configured_warn_ratio > 0.0) {
+            const double clamped_cfg_ratio = std::max(1.2, configured_warn_ratio);
+            warn_ratio = std::min(warn_ratio, clamped_cfg_ratio);
+            abs_warn_mult = std::min(1.5, clamped_cfg_ratio);
+        }
+        // Apply +0.05 vblank-ratio tolerance for DWM_GLITCH, and 0.003 rounding epsilon
+        // for non-DWM triggers to absorb 60.00 Hz / 144 Hz integer-QPC quantization (A-11).
+        const double eff_ratio = is_dwm ? (trigger.spike_ratio + 0.05) : trigger.spike_ratio;
+        const double ratio_eps = is_dwm ? 0.0 : 0.003;
+        const MetricSeverity rel = (eff_ratio >= (3.0 - ratio_eps))        ? MetricSeverity::DANGER
+                                 : (eff_ratio >= (warn_ratio - ratio_eps)) ? MetricSeverity::WARNING
+                                                                           : MetricSeverity::NORMAL;
         if (!std::isfinite(trigger.duration_ms)) {
             return MetricSeverity::NORMAL;
         }
@@ -280,10 +321,10 @@ MetricSeverity classify_severity(const TriggerInfo& trigger, double vblank_inter
             return rel;
         }
 
-        const double abs_ref_ms = (trigger.source == TriggerSource::DWM_GLITCH)
+        const double abs_ref_ms = is_dwm
             ? trigger.baseline_avg_ms
             : vblank_ref;
-        const MetricSeverity abs = compute_duration_severity_fallback(trigger.duration_ms, abs_ref_ms);
+        const MetricSeverity abs = compute_duration_severity_fallback(trigger.duration_ms, abs_ref_ms, abs_warn_mult);
         // Safety property: std::min(rel, abs) is monotonically <= the legacy severity.
         // It suppresses sub-cadence micro-wobbles while preserving multi-frame stalls.
         return std::min(rel, abs);
@@ -335,8 +376,15 @@ AttributionResult compute_attribution(const DiagnosticReport& report, uint32_t c
                 // Resumption record: ev0->secondary_pid is the preemptor (never fall back to victim ev_pid).
                 pid = ev0 ? ev0->secondary_pid : 0;
             }
-            process = pid ? get_process_name_by_pid(pid) : "Unknown (preempting thread PID unresolved)";
-            if (process.empty()) process = "Unknown (preempting thread PID unresolved)";
+            if (pid != 0 && report.trigger.target_pid != 0 && pid == report.trigger.target_pid) {
+                // Intra-process preemption (e.g., game worker thread preempting render thread) (A-14)
+                tag = AttributionTag::GAME_ENGINE;
+                process = report.target_process.empty() ? get_process_name_by_pid(pid) : report.target_process;
+                if (process.empty()) process = "Target Process";
+            } else {
+                process = pid ? get_process_name_by_pid(pid) : "Unknown (preempting thread PID unresolved)";
+                if (process.empty()) process = "Unknown (preempting thread PID unresolved)";
+            }
         } else if (h == "gpu_pipeline_stall" || h == "frame_pacing_judder") {
             pid = report.trigger.target_pid;
             process = report.target_process.empty() ? "Target Process" : report.target_process;
@@ -470,6 +518,7 @@ DiagnosticReport CorrelationEngine::correlate(
     report.window_post_ms = options.window_post_ms;
     report.present_threshold_ms = options.present_threshold_ms;
     report.hardware_vblank_ms = (options.hardware_vblank_ms > 0.0) ? options.hardware_vblank_ms : options.present_threshold_ms;
+    report.configured_warn_ratio = options.configured_warn_ratio;
     report.provider_tier = options.provider_tier;
     report.redacted = options.redact;
     if (trigger.target_pid != 0) {
@@ -485,7 +534,8 @@ DiagnosticReport CorrelationEngine::correlate(
     report.insertion_failures = insertion_failures;
     report.etw_events_lost = provider_ctx.etw_events_lost;
     report.etw_buffers_lost = provider_ctx.etw_buffers_lost;
-    report.qpc_frequency = qpc_freq;
+    const uint64_t effective_qpc_freq = (qpc_freq > 0) ? qpc_freq : get_qpc_frequency();
+    report.qpc_frequency = effective_qpc_freq;
     report.provider_context = provider_ctx;
     report.thresholds = thresholds_;
 
@@ -523,8 +573,8 @@ DiagnosticReport CorrelationEngine::correlate(
 
     for (const auto& rec : snapshot) {
         const double offset_ms = (rec.qpc_timestamp >= trigger.trigger_timestamp_qpc)
-            ? qpc_delta_to_ms(rec.qpc_timestamp - trigger.trigger_timestamp_qpc, qpc_freq)
-            : -qpc_delta_to_ms(trigger.trigger_timestamp_qpc - rec.qpc_timestamp, qpc_freq);
+            ? qpc_delta_to_ms(rec.qpc_timestamp - trigger.trigger_timestamp_qpc, effective_qpc_freq)
+            : -qpc_delta_to_ms(trigger.trigger_timestamp_qpc - rec.qpc_timestamp, effective_qpc_freq);
         const double start_offset_ms = offset_ms - (static_cast<double>(rec.duration_us) / 1000.0);
         const bool overlaps_corr_window = (start_offset_ms <= corr_post_limit_ms);
 
@@ -610,7 +660,7 @@ DiagnosticReport CorrelationEngine::correlate(
                     if (trigger.target_tid != 0) {
                         if (rec.tid == trigger.target_tid && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
                             target_thread_preempt_us += rec.duration_us;
-                            if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
+                            if (detail::exceeds_duration_us(rec.duration_us, thresholds_.cswitch_preempt_ms)) {
                                 cswitch_candidates.push_back({ rec, offset_ms, true });
                             }
                         } else if (offset_ms <= corr_post_limit_ms && rec.payload.cswitch.prev_tid == trigger.target_tid) {
@@ -625,7 +675,7 @@ DiagnosticReport CorrelationEngine::correlate(
                         const bool is_target_in = (rec.pid == trigger.target_pid);
                         const bool is_target_out = (rec.payload.cswitch.prev_pid == trigger.target_pid);
                         if (is_target_in && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
-                            if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000)) {
+                            if (detail::exceeds_duration_us(rec.duration_us, thresholds_.cswitch_preempt_ms)) {
                                 cswitch_candidates.push_back({ rec, offset_ms, true });
                             }
                         }
@@ -636,7 +686,7 @@ DiagnosticReport CorrelationEngine::correlate(
                         }
                     } else {
                         // Auto-detect mode (monitor-all): collect severe involuntary preemptions across any thread
-                        if (rec.duration_us >= (thresholds_.cswitch_preempt_ms * 1000) && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
+                        if (detail::exceeds_duration_us(rec.duration_us, thresholds_.cswitch_preempt_ms) && !(rec.flags & EventFlags::CSWITCH_VOLUNTARY)) {
                             cswitch_candidates.push_back({ rec, offset_ms, true });
                         }
                     }
@@ -679,7 +729,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::DXGKRNL_VRAM_PAGING:
                 ++report.event_counts.dxgkrnl_vram_paging;
-                if (overlaps_corr_window) {
+                if (provider_ctx.user_vram_paging_active && overlaps_corr_window) {
                     detail::try_emplace_candidate(vram_candidates, rec, offset_ms,
                         detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.vram_demoted_threshold_mb) &&
                         (rec.flags & EventFlags::VRAM_DEMOTED_COMMITMENT));
@@ -687,21 +737,21 @@ DiagnosticReport CorrelationEngine::correlate(
                 break;
             case EventCategory::MEM_VIRTUAL_ALLOC:
                 ++report.event_counts.mem_virtual_alloc;
-                if (overlaps_corr_window) {
+                if (provider_ctx.kernel_pagefault_active && overlaps_corr_window) {
                     detail::try_emplace_candidate(mem_alloc_candidates, rec, offset_ms,
                         detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.mem_alloc_threshold_mb));
                 }
                 break;
             case EventCategory::MEM_WORKING_SET_TRIM:
                 ++report.event_counts.mem_working_set_trim;
-                if (overlaps_corr_window) {
+                if (provider_ctx.kernel_memory_active && overlaps_corr_window) {
                     detail::try_emplace_candidate(mem_trim_candidates, rec, offset_ms,
                         detail::exceeds_size_bytes(rec.auxiliary_data, thresholds_.mem_trim_threshold_mb));
                 }
                 break;
             case EventCategory::MEM_PHYSICAL_ALLOC:
                 ++report.event_counts.mem_physical_alloc;
-                if (overlaps_corr_window) {
+                if (provider_ctx.kernel_memory_active && overlaps_corr_window) {
                     detail::try_emplace_candidate(mem_physical_candidates, rec, offset_ms,
                         rec.duration_us >= thresholds_.mem_physical_latency_us);
                 }
@@ -719,13 +769,27 @@ DiagnosticReport CorrelationEngine::correlate(
     const bool no_cumulative_preemption =
         !provider_ctx.kernel_cswitch_active
         || (trigger.target_tid != 0
-            ? (target_thread_preempt_us < (thresholds_.cswitch_preempt_ms * 1000))
-            : (core_cswitch_preempt_us[trigger.cpu_index] < (thresholds_.cswitch_preempt_ms * 1000)));
+            ? (static_cast<double>(target_thread_preempt_us) < (static_cast<double>(thresholds_.cswitch_preempt_ms) * 1000.0))
+            : (static_cast<double>(core_cswitch_preempt_us[trigger.cpu_index]) < (static_cast<double>(thresholds_.cswitch_preempt_ms) * 1000.0)));
 
     // 2. Evaluate DPC / ISR Anomaly Hypothesis
     if (!dpc_candidates.empty()) {
-        std::sort(dpc_candidates.begin(), dpc_candidates.end(), [](const DpcCandidate& a, const DpcCandidate& b) {
-            return a.record.duration_us > b.record.duration_us;
+        auto dpc_score = [&](const DpcCandidate& c) noexcept {
+            return detail::confidence_weighted(
+                0.40, 0.0, 1.0,
+                0.35, detail::severity_linear(c.record.duration_us, detail::severity::DPC_ISR_SCALE_US),
+                0.15, detail::proximity_decay(c.offset_ms, detail::severity::proximity::DPC_ISR_WINDOW_MS),
+                0.08, detail::core_affinity(c.record.cpu_index, trigger.cpu_index, 0.5));
+        };
+        std::sort(dpc_candidates.begin(), dpc_candidates.end(), [&](const DpcCandidate& a, const DpcCandidate& b) {
+            const double sa = dpc_score(a);
+            const double sb = dpc_score(b);
+            if (sa != sb) return sa > sb;
+            const bool ca = (a.record.cpu_index == trigger.cpu_index);
+            const bool cb = (b.record.cpu_index == trigger.cpu_index);
+            if (ca != cb) return ca;
+            if (a.record.duration_us != b.record.duration_us) return a.record.duration_us > b.record.duration_us;
+            return std::abs(a.offset_ms) < std::abs(b.offset_ms);
         });
 
         const auto& worst = dpc_candidates.front();
@@ -787,7 +851,10 @@ DiagnosticReport CorrelationEngine::correlate(
         const double is_target_proc = detail::target_pid_affinity(worst.record.pid, trigger.target_pid, 0.5, 0.0);
         const double temporal_proximity = detail::proximity_decay(worst.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
 
-        const double confidence = detail::confidence_weighted(0.40, 0.0, 0.95, 0.35, duration_severity, 0.15, is_target_proc, 0.10, temporal_proximity);
+        double confidence = detail::confidence_weighted(0.40, 0.0, 0.95, 0.35, duration_severity, 0.15, is_target_proc, 0.10, temporal_proximity);
+        if (trigger.target_pid != 0 && worst.record.pid != trigger.target_pid && worst.record.pid != 0) {
+            confidence = std::min(confidence, detail::severity::EXTERNAL_PID_SECONDARY_CONFIDENCE_CAP);
+        }
 
         Diagnosis diag;
         diag.hypothesis = "disk_io_stall";
@@ -813,6 +880,33 @@ DiagnosticReport CorrelationEngine::correlate(
     }
 
     // 4. Evaluate Context Switch Preemption Hypothesis
+    // Propagate closest preceding involuntary initiation's preemptor PID onto resumption records
+    // whose prev_pid == 0 before C2-6 prunes initiation candidates (A-14).
+    if (!cswitch_candidates.empty()) {
+        for (auto& res_cand : cswitch_candidates) {
+            if (!res_cand.is_resumption || res_cand.record.payload.cswitch.prev_pid != 0) {
+                continue;
+            }
+            uint64_t best_init_qpc = 0;
+            uint32_t best_preemptor_pid = 0;
+            for (const auto& init_cand : cswitch_candidates) {
+                if (init_cand.is_resumption) {
+                    continue;
+                }
+                if (init_cand.record.payload.cswitch.prev_tid == res_cand.record.tid &&
+                    init_cand.record.qpc_timestamp <= res_cand.record.qpc_timestamp &&
+                    init_cand.record.pid != 0 &&
+                    init_cand.record.qpc_timestamp >= best_init_qpc) {
+                    best_init_qpc = init_cand.record.qpc_timestamp;
+                    best_preemptor_pid = init_cand.record.pid;
+                }
+            }
+            if (best_preemptor_pid != 0) {
+                res_cand.record.payload.cswitch.prev_pid = best_preemptor_pid;
+            }
+        }
+    }
+
     // Prune initiation candidates whose victim thread resumed later in the snapshot (C2-6)
     if (!cswitch_candidates.empty()) {
         cswitch_candidates.erase(
@@ -829,7 +923,25 @@ DiagnosticReport CorrelationEngine::correlate(
     }
 
     if (!cswitch_candidates.empty()) {
-        std::sort(cswitch_candidates.begin(), cswitch_candidates.end(), [](const CSwitchCandidate& a, const CSwitchCandidate& b) {
+        auto cswitch_score = [&](const CSwitchCandidate& c) noexcept {
+            const double pm = c.record.duration_us / 1000.0;
+            double conf = detail::confidence_weighted(
+                trigger.target_tid != 0 ? 0.40 : 0.35, 0.0, 1.0,
+                0.30, detail::severity_linear(pm, detail::severity::CSWITCH_SCALE_MS),
+                0.10, detail::proximity_decay(c.offset_ms, detail::severity::proximity::CSWITCH_WINDOW_MS),
+                0.05, detail::core_affinity(c.record.cpu_index, trigger.cpu_index, (trigger.target_tid != 0 ? 0.5 : 0.4)));
+            if (c.record.duration_us == 0) {
+                conf = std::min(conf, detail::severity::CSWITCH_INITIATION_CAP);
+            }
+            return conf;
+        };
+        std::sort(cswitch_candidates.begin(), cswitch_candidates.end(), [&](const CSwitchCandidate& a, const CSwitchCandidate& b) {
+            const double sa = cswitch_score(a);
+            const double sb = cswitch_score(b);
+            if (sa != sb) return sa > sb;
+            const bool ca = (a.record.cpu_index == trigger.cpu_index);
+            const bool cb = (b.record.cpu_index == trigger.cpu_index);
+            if (ca != cb) return ca;
             if (a.record.duration_us != b.record.duration_us) {
                 return a.record.duration_us > b.record.duration_us;
             }
@@ -913,10 +1025,10 @@ DiagnosticReport CorrelationEngine::correlate(
     constexpr double k = detail::severity::gpu_stall::VETO_DOMINANCE_FACTOR;
 
     auto dur_dominant_us = [](uint32_t dur_us, uint32_t thresh_us) noexcept {
-        return dur_us >= static_cast<uint32_t>(k * thresh_us);
+        return static_cast<double>(dur_us) >= (k * static_cast<double>(thresh_us));
     };
     auto dur_dominant_ms = [](uint32_t dur_us, uint32_t thresh_ms) noexcept {
-        return dur_us >= static_cast<uint32_t>(k * thresh_ms * 1000u);
+        return static_cast<double>(dur_us) >= (k * static_cast<double>(thresh_ms) * 1000.0);
     };
     auto size_dominant = [](uint64_t bytes, uint32_t thresh_mb) noexcept {
         return bytes >= static_cast<uint64_t>(k * thresh_mb) * 1024ULL * 1024ULL;
@@ -1122,7 +1234,10 @@ DiagnosticReport CorrelationEngine::correlate(
         const double is_target_proc = detail::target_pid_affinity(worst.record.pid, trigger.target_pid, 0.5, 0.0);
         const double temporal_proximity = detail::proximity_decay(worst.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
 
-        const double confidence = detail::confidence_weighted(0.40, 0.0, 0.90, 0.30, duration_severity, 0.20, is_target_proc, 0.10, temporal_proximity);
+        double confidence = detail::confidence_weighted(0.40, 0.0, 0.90, 0.30, duration_severity, 0.20, is_target_proc, 0.10, temporal_proximity);
+        if (trigger.target_pid != 0 && worst.record.pid != trigger.target_pid && worst.record.pid != 0) {
+            confidence = std::min(confidence, detail::severity::EXTERNAL_PID_SECONDARY_CONFIDENCE_CAP);
+        }
 
         Diagnosis diag;
         diag.hypothesis = "page_fault_stall";
@@ -1174,15 +1289,27 @@ DiagnosticReport CorrelationEngine::correlate(
 
     // 9. Antimalware Interference Hypothesis
     if (!antimalware_candidates.empty()) {
+        const double scan_count_factor = detail::severity_linear(static_cast<double>(antimalware_candidates.size()), detail::severity::DEFENDER_SCAN_COUNT);
+        auto am_score = [&](const AntimalwareCandidate& c) noexcept {
+            const double lat = c.record.duration_us / 1000.0;
+            return detail::confidence_weighted(
+                0.35, 0.0, 0.85,
+                0.25, detail::severity_linear(lat, detail::severity::DEFENDER_DURATION_MS),
+                0.15, scan_count_factor,
+                0.10, detail::proximity_decay(c.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS));
+        };
         std::sort(antimalware_candidates.begin(), antimalware_candidates.end(),
-            [](const AntimalwareCandidate& a, const AntimalwareCandidate& b) {
-                return a.record.duration_us > b.record.duration_us;
+            [&](const AntimalwareCandidate& a, const AntimalwareCandidate& b) {
+                const double sa = am_score(a);
+                const double sb = am_score(b);
+                if (sa != sb) return sa > sb;
+                if (a.record.duration_us != b.record.duration_us) return a.record.duration_us > b.record.duration_us;
+                return std::abs(a.offset_ms) < std::abs(b.offset_ms);
             });
 
         const auto& worst = antimalware_candidates.front();
         const double lat_ms = worst.record.duration_us / 1000.0;
         const double duration_severity = detail::severity_linear(lat_ms, detail::severity::DEFENDER_DURATION_MS);
-        const double scan_count_factor = detail::severity_linear(static_cast<double>(antimalware_candidates.size()), detail::severity::DEFENDER_SCAN_COUNT);
         const double temporal_proximity = detail::proximity_decay(worst.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
 
         const double confidence = detail::confidence_weighted(0.35, 0.0, 0.85, 0.25, duration_severity, 0.15, scan_count_factor, 0.10, temporal_proximity);
@@ -1211,8 +1338,9 @@ DiagnosticReport CorrelationEngine::correlate(
                 if (path_resolver_->resolve(cand.record.payload.payload_u64, cand.record.qpc_timestamp, path_buf)) {
                     const std::string utf8_path = utf16_to_utf8(path_buf);
                     if (!utf8_path.empty()) {
-                        ev.extra_info += " - ";
+                        ev.extra_info += " - \"";
                         ev.extra_info += utf8_path;
+                        ev.extra_info += "\"";
                     }
                 }
             }
@@ -1346,7 +1474,7 @@ DiagnosticReport CorrelationEngine::correlate(
             return detail::confidence_weighted(
                 0.45, 0.0, 0.95,
                 0.30, detail::severity_linear(mb, detail::severity::VIRTUAL_ALLOC_SCALE_MB),
-                0.15, detail::target_pid_affinity(c.record.pid, trigger.target_pid, 0.6, 0.2),
+                0.15, detail::target_pid_affinity(c.record.pid, trigger.target_pid, 0.6, 0.0),
                 0.10, detail::proximity_decay(c.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS));
         };
         std::sort(mem_alloc_candidates.begin(), mem_alloc_candidates.end(), [&](const MemVirtualAllocCandidate& a, const MemVirtualAllocCandidate& b) {
@@ -1363,10 +1491,13 @@ DiagnosticReport CorrelationEngine::correlate(
         const auto& worst = mem_alloc_candidates.front();
         const double alloc_mb = worst.record.auxiliary_data / (1024.0 * 1024.0);
         const double size_severity = detail::severity_linear(alloc_mb, detail::severity::VIRTUAL_ALLOC_SCALE_MB);
-        const double is_target_proc = detail::target_pid_affinity(worst.record.pid, trigger.target_pid, 0.6, 0.2);
+        const double is_target_proc = detail::target_pid_affinity(worst.record.pid, trigger.target_pid, 0.6, 0.0);
         const double temporal_proximity = detail::proximity_decay(worst.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
 
-        const double confidence = detail::confidence_weighted(0.45, 0.0, 0.95, 0.30, size_severity, 0.15, is_target_proc, 0.10, temporal_proximity);
+        double confidence = detail::confidence_weighted(0.45, 0.0, 0.95, 0.30, size_severity, 0.15, is_target_proc, 0.10, temporal_proximity);
+        if (trigger.target_pid != 0 && worst.record.pid != trigger.target_pid && worst.record.pid != 0) {
+            confidence = std::min(confidence, detail::severity::EXTERNAL_PID_SECONDARY_CONFIDENCE_CAP);
+        }
 
         Diagnosis diag;
         diag.hypothesis = "virtual_memory_allocation_stall";
@@ -1400,7 +1531,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 0.40, 0.0, 0.95,
                 0.25, detail::severity_linear(mb, detail::severity::WORKING_SET_TRIM_SCALE_MB),
                 0.15, dur_f,
-                0.10, detail::target_pid_affinity(c.record.pid, trigger.target_pid, 0.6, 0.2),
+                0.10, detail::target_pid_affinity(c.record.pid, trigger.target_pid, 0.6, 0.0),
                 0.10, detail::proximity_decay(c.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS));
         };
         std::sort(mem_trim_candidates.begin(), mem_trim_candidates.end(), [&](const MemTrimCandidate& a, const MemTrimCandidate& b) {
@@ -1418,10 +1549,13 @@ DiagnosticReport CorrelationEngine::correlate(
         const double trim_mb = worst.record.auxiliary_data / (1024.0 * 1024.0);
         const double trim_severity = detail::severity_linear(trim_mb, detail::severity::WORKING_SET_TRIM_SCALE_MB);
         const double duration_factor = (worst.record.duration_us > 0) ? detail::severity_linear(worst.record.duration_us, detail::severity::PHYS_MEM_DURATION_US) : 0.5;
-        const double is_target_proc = detail::target_pid_affinity(worst.record.pid, trigger.target_pid, 0.6, 0.2);
+        const double is_target_proc = detail::target_pid_affinity(worst.record.pid, trigger.target_pid, 0.6, 0.0);
         const double temporal_proximity = detail::proximity_decay(worst.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS);
 
-        const double confidence = detail::confidence_weighted(0.40, 0.0, 0.95, 0.25, trim_severity, 0.15, duration_factor, 0.10, is_target_proc, 0.10, temporal_proximity);
+        double confidence = detail::confidence_weighted(0.40, 0.0, 0.95, 0.25, trim_severity, 0.15, duration_factor, 0.10, is_target_proc, 0.10, temporal_proximity);
+        if (trigger.target_pid != 0 && worst.record.pid != trigger.target_pid && worst.record.pid != 0) {
+            confidence = std::min(confidence, detail::severity::EXTERNAL_PID_SECONDARY_CONFIDENCE_CAP);
+        }
 
         Diagnosis diag;
         diag.hypothesis = "low_memory_working_set_trim_stall";
@@ -1456,8 +1590,20 @@ DiagnosticReport CorrelationEngine::correlate(
 
     // 14. Evaluate Contiguous Physical Memory & MDL Driver Allocation Latency Hypothesis
     if (provider_ctx.kernel_memory_active && !mem_physical_candidates.empty()) {
-        std::sort(mem_physical_candidates.begin(), mem_physical_candidates.end(), [](const MemPhysicalAllocCandidate& a, const MemPhysicalAllocCandidate& b) {
-            return a.record.duration_us > b.record.duration_us;
+        auto phys_score = [&](const MemPhysicalAllocCandidate& c) noexcept {
+            const double mb = c.record.auxiliary_data / (1024.0 * 1024.0);
+            return detail::confidence_weighted(
+                0.40, 0.0, 0.95,
+                0.35, detail::severity_linear(c.record.duration_us, detail::severity::PHYS_MEM_DURATION_US),
+                0.15, detail::severity_linear(mb, detail::severity::PHYS_MEM_SIZE_MB),
+                0.10, detail::proximity_decay(c.offset_ms, detail::severity::proximity::GENERAL_WINDOW_MS));
+        };
+        std::sort(mem_physical_candidates.begin(), mem_physical_candidates.end(), [&](const MemPhysicalAllocCandidate& a, const MemPhysicalAllocCandidate& b) {
+            const double sa = phys_score(a);
+            const double sb = phys_score(b);
+            if (sa != sb) return sa > sb;
+            if (a.record.duration_us != b.record.duration_us) return a.record.duration_us > b.record.duration_us;
+            return std::abs(a.offset_ms) < std::abs(b.offset_ms);
         });
 
         const auto& worst = mem_physical_candidates.front();
@@ -1670,13 +1816,13 @@ DiagnosticReport CorrelationEngine::correlate(
         // Fallback: If DXGI present stops are empty (or for KERNEL_FRAME_STALL, lack an anchor within
         // 1 ms tolerance), scan kernel MMIO flip records for the target PID (M-12).
         // Note: DXGKRNL_PRESENT is excluded per plan.
-        const uint64_t tolerance_ticks = (qpc_freq > 0) ? (qpc_freq / 1000) : 10000;
+        const uint64_t tolerance_ticks = std::max<uint64_t>(1, effective_qpc_freq / 1000);
         auto has_anchor_within_tol = [&](const std::vector<EtwEventRecord>& recs) noexcept -> bool {
             for (const auto& r : recs) {
                 const uint64_t diff = (r.qpc_timestamp >= trigger.trigger_timestamp_qpc)
                     ? (r.qpc_timestamp - trigger.trigger_timestamp_qpc)
                     : (trigger.trigger_timestamp_qpc - r.qpc_timestamp);
-                if (diff < tolerance_ticks) {
+                if (diff <= tolerance_ticks) {
                     return true;
                 }
             }
@@ -1691,9 +1837,12 @@ DiagnosticReport CorrelationEngine::correlate(
             return false;
         };
 
-        const bool dxgi_missing_anchor = (trigger.source == TriggerSource::KERNEL_FRAME_STALL) &&
-                                         !has_anchor_within_tol(present_stops);
-        if (present_stops.empty() || dxgi_missing_anchor) {
+        const bool prefer_mmio = (trigger.source == TriggerSource::KERNEL_FRAME_STALL);
+        const bool dxgi_missing_anchor =
+            (trigger.source == TriggerSource::KERNEL_FRAME_STALL ||
+             trigger.source == TriggerSource::FRAME_PACING_JUDDER) &&
+            !has_anchor_within_tol(present_stops);
+        if (present_stops.empty() || dxgi_missing_anchor || prefer_mmio) {
             std::vector<EtwEventRecord> mmio_stops;
             mmio_stops.reserve(present_stops.empty() ? 1024 : 256);
             for (const auto& rec : snapshot) {
@@ -1708,7 +1857,8 @@ DiagnosticReport CorrelationEngine::correlate(
                 present_stops = std::move(mmio_stops);
             } else if (!mmio_stops.empty() &&
                        (has_anchor_within_tol(mmio_stops) ||
-                        (has_post_sample(mmio_stops) && !has_post_sample(present_stops)))) {
+                        (!prefer_mmio && has_post_sample(mmio_stops) && !has_post_sample(present_stops)) ||
+                        (prefer_mmio && dxgi_missing_anchor && has_post_sample(mmio_stops) && !has_post_sample(present_stops)))) {
                 present_stops = std::move(mmio_stops);
             }
         }
@@ -1727,7 +1877,7 @@ DiagnosticReport CorrelationEngine::correlate(
                 uint64_t diff = (present_stops[i].qpc_timestamp >= trigger.trigger_timestamp_qpc)
                     ? (present_stops[i].qpc_timestamp - trigger.trigger_timestamp_qpc)
                     : (trigger.trigger_timestamp_qpc - present_stops[i].qpc_timestamp);
-                if (diff < tolerance_ticks && diff < min_diff) {
+                if (diff <= tolerance_ticks && diff < min_diff) {
                     min_diff = diff;
                     anchor_idx = i;
                     found_anchor = true;
@@ -1794,8 +1944,8 @@ DiagnosticReport CorrelationEngine::correlate(
                 pt.qpc_timestamp = rec.qpc_timestamp;
                 pt.duration_ms = rec.duration_us / 1000.0;
                 pt.offset_from_trigger_ms = (rec.qpc_timestamp >= trigger.trigger_timestamp_qpc)
-                    ? qpc_delta_to_ms(rec.qpc_timestamp - trigger.trigger_timestamp_qpc, qpc_freq)
-                    : -qpc_delta_to_ms(trigger.trigger_timestamp_qpc - rec.qpc_timestamp, qpc_freq);
+                    ? qpc_delta_to_ms(rec.qpc_timestamp - trigger.trigger_timestamp_qpc, effective_qpc_freq)
+                    : -qpc_delta_to_ms(trigger.trigger_timestamp_qpc - rec.qpc_timestamp, effective_qpc_freq);
                 pt.is_trigger_frame = found_anchor && (i == anchor_idx);
                 pt.is_pacing_stall = has_baseline && (pt.duration_ms >= baseline_thresh_ms);
                 pt.is_relative_spike = (pt.duration_ms >= display_thresh_ms);
@@ -1860,6 +2010,43 @@ EventContextInfo CorrelationEngine::classify_event_context(
         if (pt.relative_index > 0) {
             post_durations.push_back(pt.duration_ms);
         }
+    }
+
+    // FG post-timeline burst-collapse (FG-03): when 1..3 burst-short frames are followed
+    // by a closing long frame, replace the N-tuple with N copies of tuple_sum / N so odd-N
+    // bimodal FG post-windows never yield MAD == 0.0 / false STATE_TRANSITION suppression.
+    if (report.trigger.baseline_avg_ms > 0.0 && post_durations.size() >= 2) {
+        const double fg_short_thresh = std::min(3.0, 0.30 * report.trigger.baseline_avg_ms);
+        std::vector<double> collapsed;
+        collapsed.reserve(post_durations.size());
+        size_t i = 0;
+        while (i < post_durations.size()) {
+            if (post_durations[i] < fg_short_thresh) {
+                size_t j = i;
+                double short_sum = 0.0;
+                while (j < post_durations.size() && (j - i) < 3 && post_durations[j] < fg_short_thresh) {
+                    short_sum += post_durations[j];
+                    ++j;
+                }
+                const size_t short_cnt = j - i;
+                if (short_cnt >= 1 && j < post_durations.size()) {
+                    const double avg_short = short_sum / static_cast<double>(short_cnt);
+                    const double closing = post_durations[j];
+                    if (closing >= 2.5 && closing >= 3.0 * avg_short) {
+                        const size_t n_tuple = short_cnt + 1;
+                        const double eff = (short_sum + closing) / static_cast<double>(n_tuple);
+                        for (size_t k = 0; k < n_tuple; ++k) {
+                            collapsed.push_back(eff);
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            collapsed.push_back(post_durations[i]);
+            ++i;
+        }
+        post_durations = std::move(collapsed);
     }
 
     info.post_frame_samples = static_cast<uint32_t>(post_durations.size());
@@ -2039,7 +2226,7 @@ EventContextInfo CorrelationEngine::classify_event_context(
                 const bool in_gap = (ev_start_ms <= gap_end_ms && ev_end_ms >= gap_start_ms);
                 const bool target_affine = (ev.pid == 0 || ev.pid == report.trigger.target_pid);
                 if (in_gap && target_affine &&
-                    ev.duration_us >= static_cast<uint32_t>(k * thresholds_.d3d12_pso_threshold_ms * 1000u)) {
+                    static_cast<double>(ev.duration_us) >= (k * static_cast<double>(thresholds_.d3d12_pso_threshold_ms) * 1000.0)) {
                     info.stutter_evidence_dominant = true;
                     break;
                 }
@@ -2054,13 +2241,50 @@ EventContextInfo CorrelationEngine::classify_event_context(
                     ? thresholds_.isr_threshold_us
                     : thresholds_.dpc_threshold_us;
                 if (in_gap && core_affine &&
-                    ev.duration_us >= static_cast<uint32_t>(k * thresh_us)) {
+                    static_cast<double>(ev.duration_us) >= (k * static_cast<double>(thresh_us))) {
                     info.stutter_evidence_dominant = true;
                     break;
                 }
             }
         }
         if (info.stutter_evidence_dominant) break;
+    }
+
+    // Also scan full snapshot for dominant D3D12 PSO / DPC / ISR events beyond MAX_EVIDENCE_ITEMS = 10 (A-13)
+    if (!info.stutter_evidence_dominant && report.qpc_frequency > 0) {
+        for (const auto& rec : snapshot) {
+            const auto cat = static_cast<EventCategory>(rec.category);
+            if (cat != EventCategory::D3D12_PSO_CREATE &&
+                cat != EventCategory::DPC &&
+                cat != EventCategory::ISR) {
+                continue;
+            }
+            const double ev_end_ms = (rec.qpc_timestamp >= report.trigger.trigger_timestamp_qpc)
+                ? qpc_delta_to_ms(rec.qpc_timestamp - report.trigger.trigger_timestamp_qpc, report.qpc_frequency)
+                : -qpc_delta_to_ms(report.trigger.trigger_timestamp_qpc - rec.qpc_timestamp, report.qpc_frequency);
+            const double ev_start_ms = ev_end_ms - (static_cast<double>(rec.duration_us) / 1000.0);
+            if (!(ev_start_ms <= gap_end_ms && ev_end_ms >= gap_start_ms)) {
+                continue;
+            }
+            if (cat == EventCategory::D3D12_PSO_CREATE) {
+                const bool target_affine = (rec.pid == 0 || rec.pid == report.trigger.target_pid);
+                if (target_affine &&
+                    static_cast<double>(rec.duration_us) >= (k * static_cast<double>(thresholds_.d3d12_pso_threshold_ms) * 1000.0)) {
+                    info.stutter_evidence_dominant = true;
+                    break;
+                }
+            } else {
+                const bool core_affine = (rec.cpu_index == report.trigger.cpu_index);
+                const uint32_t thresh_us = (cat == EventCategory::ISR)
+                    ? thresholds_.isr_threshold_us
+                    : thresholds_.dpc_threshold_us;
+                if (core_affine &&
+                    static_cast<double>(rec.duration_us) >= (k * static_cast<double>(thresh_us))) {
+                    info.stutter_evidence_dominant = true;
+                    break;
+                }
+            }
+        }
     }
 
     // Check if post frames are uniformly elevated (all >= 1.5x baseline)
@@ -2075,9 +2299,14 @@ EventContextInfo CorrelationEngine::classify_event_context(
     }
 
     // 3. Decision ladder (§2.4 + C1 probe-tier branch)
-    auto compute_regime_confidence = [](size_t post_samples, double post_disp, bool s4_changed) -> double {
+    auto compute_regime_confidence = [&](size_t post_samples, double post_disp, bool s4_changed) -> double {
         double conf = transition_thresholds::CONFIDENCE_REGIME_BASE;
-        if (post_samples >= transition_thresholds::REGIME_HIGH_SAMPLES_THRESHOLD) {
+        const size_t est = static_cast<size_t>(transition_thresholds::PROBE_WINDOW_MS / std::max(1.0, info.post_median_ms));
+        const size_t est_m1 = (est > 0) ? (est - 1) : 0;
+        const size_t eff_high_samples = std::min<size_t>(
+            transition_thresholds::REGIME_HIGH_SAMPLES_THRESHOLD,
+            std::max<size_t>(transition_thresholds::REGIME_MIN_POST_SAMPLES, est_m1));
+        if (post_samples >= eff_high_samples) {
             conf += transition_thresholds::CONFIDENCE_REGIME_HIGH_SAMPLES_BONUS;
         }
         if (post_disp <= transition_thresholds::REGIME_LOW_DISPERSION_THRESHOLD) {
@@ -2118,25 +2347,28 @@ EventContextInfo CorrelationEngine::classify_event_context(
         // Step 4: Regime step confirmed
         if (s2_io_burst) {
             info.classification = EventContextClass::LOADING_SCREEN;
-            raw_conf = transition_thresholds::CONFIDENCE_LOADING_BASE;
+            double loading_conf = transition_thresholds::CONFIDENCE_LOADING_BASE;
             if (read_bytes >= transition_thresholds::DISK_BURST_HEAVY_BYTES) {
-                raw_conf += transition_thresholds::CONFIDENCE_LOADING_HEAVY_IO_BONUS;
+                loading_conf += transition_thresholds::CONFIDENCE_LOADING_HEAVY_IO_BONUS;
             }
             if (s3_voluntary) {
-                raw_conf += transition_thresholds::CONFIDENCE_LOADING_VOLUNTARY_BONUS;
+                loading_conf += transition_thresholds::CONFIDENCE_LOADING_VOLUNTARY_BONUS;
             }
             if (all_post_elevated) {
-                raw_conf += transition_thresholds::CONFIDENCE_LOADING_ELEVATED_POST_BONUS;
+                loading_conf += transition_thresholds::CONFIDENCE_LOADING_ELEVATED_POST_BONUS;
             }
             if (s4_present_mode_changed) {
-                raw_conf += transition_thresholds::CONFIDENCE_LOADING_S4_BONUS;
+                loading_conf += transition_thresholds::CONFIDENCE_LOADING_S4_BONUS;
             }
+            // Monotonicity floor: adding I/O burst evidence must never drop confidence
+            // below STATE_TRANSITION (F-02).
+            raw_conf = std::max(loading_conf, compute_regime_confidence(N, info.post_dispersion, s4_present_mode_changed));
         } else {
             info.classification = EventContextClass::STATE_TRANSITION;
             raw_conf = compute_regime_confidence(N, info.post_dispersion, s4_present_mode_changed);
         }
-    } else if (s2_io_burst && all_post_elevated) {
-        // Step 5: I/O burst + elevated post frames but unstable dispersion -> LOADING_SCREEN
+    } else if (s2_io_burst && all_post_elevated && N >= transition_thresholds::REGIME_MIN_POST_SAMPLES) {
+        // Step 5: I/O burst + elevated post frames (>= REGIME_MIN_POST_SAMPLES) -> LOADING_SCREEN (A-12)
         info.classification = EventContextClass::LOADING_SCREEN;
         raw_conf = transition_thresholds::CONFIDENCE_LOADING_BASE;
         if (read_bytes >= transition_thresholds::DISK_BURST_HEAVY_BYTES) {
@@ -2156,7 +2388,7 @@ EventContextInfo CorrelationEngine::classify_event_context(
     }
 
     if (info.classification != EventContextClass::UNCLASSIFIED) {
-        const double coverage = software_coverage(provider_ctx);
+        const double coverage = transition_coverage(provider_ctx, report.provider_tier);
         const double scaled_conf = raw_conf * (0.5 + 0.5 * coverage);
         info.confidence = std::clamp(scaled_conf, 0.0, transition_thresholds::CONFIDENCE_MAX);
     } else {

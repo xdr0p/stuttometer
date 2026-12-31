@@ -18,10 +18,15 @@ struct WatcherCallbacks {
     //   from attached to waiting or confirming engine is already waiting for `pid`).
     // - is_waiting: Returns true if target engine is waiting for process launch.
     // - get_active_pid: Retained for signature compatibility; ProcessWatcher uses local attached_pid_ tracking.
+    // - confirm_attach: Optional confirm-only reconciliation check (returns true iff engine is already attached to `pid`).
+    // - get_transition_epoch: Optional monotonic transition epoch counter for detecting same-PID Stop(P)->Start(P)
+    //   and recovering from detach-ring overflow.
     bool     (*try_attach)(uint32_t pid, void* user_data) = nullptr;
     bool     (*try_detach)(uint32_t pid, void* user_data) = nullptr;
     bool     (*is_waiting)(void* user_data) = nullptr;
     uint32_t (*get_active_pid)(void* user_data) = nullptr;
+    bool     (*confirm_attach)(uint32_t pid, void* user_data) = nullptr;
+    uint64_t (*get_transition_epoch)(void* user_data) = nullptr;
 
     // Notification callbacks (for logging)
     // Note: 'name' is a view into target_process_ which persists for the watcher's lifetime.
@@ -67,6 +72,7 @@ private:
     bool target_has_exe_{false};
     bool exact_match_only_{false};
     std::atomic<uint32_t> attached_pid_{0};
+    uint64_t attached_epoch_{0};
     std::atomic<uint64_t> poll_count_for_test_{0};
     std::thread worker_thread_;
     std::atomic<bool> stop_flag_{false};

@@ -75,7 +75,7 @@ void EtwSessionManager::handle_kernel_memory_event(
                 data_ok = true;
             }
         }
-        emit_event(rec, data_ok, RingLane::USER);
+        emit_event(*ctx.recorder, rec, data_ok, RingLane::USER);
         return;
     }
     const bool is_mdl_alloc  = (ctx.event_id == 10 && desc.Task == 7 && desc.Opcode == 0 && desc.Version <= 1);
@@ -96,7 +96,7 @@ void EtwSessionManager::handle_kernel_memory_event(
             rec.flags = EventFlags::MEM_PHYSICAL_CONTIGUOUS;
             data_ok = true;
         }
-        emit_event(rec, data_ok, RingLane::USER);
+        emit_event(*ctx.recorder, rec, data_ok, RingLane::USER);
         return;
     }
 }

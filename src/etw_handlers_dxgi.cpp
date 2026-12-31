@@ -119,7 +119,7 @@ void EtwSessionManager::handle_dxgi_event(
                 start_qpc,
                 qpc_freq_,
                 PAUSE_CEILING_US,
-                trigger_engine_.vblank_interval_ms(),
+                ctx.engine->vblank_interval_ms(),
                 ctx.event_id,
                 prev_stop_id
             );
@@ -142,7 +142,7 @@ void EtwSessionManager::handle_dxgi_event(
             const uint64_t emit_dur_us =
                 std::min(delta_res.effective_dur_us, PAUSE_CEILING_US);
             rec.duration_us = static_cast<uint32_t>(emit_dur_us);
-            emit_event(rec, true, RingLane::USER);
+            emit_event(*ctx.recorder, rec, true, RingLane::USER);
 
             // Guard pacing ingestion: duplicates must not pollute the rolling baseline, SessionBenchmark,
             // or trigger reports. The flight recorder push and NDJSON write above are unconditional so
@@ -156,19 +156,19 @@ void EtwSessionManager::handle_dxgi_event(
             // Raw events are already emitted above for FlightRecorder/NDJSON fidelity, and real
             // compositor stalls remain covered by DWM_GLITCH. Explicit DWM targeting still triggers.
             const uint32_t dwm_pid = cached_dwm_pid_.load(std::memory_order_relaxed);
-            const uint32_t active_target = trigger_engine_.active_target_pid();
+            const uint32_t active_target = ctx.engine->active_target_pid();
             const bool is_untargeted_dwm =
                 (active_target == 0) && (dwm_pid != 0) && (ctx.pid == dwm_pid);
 
             if (!delta_res.is_baseline_reset && delta_res.effective_dur_us > 0 &&
                 !delta_res.is_duplicate_present_path && !is_untargeted_dwm) {
                 const double dur_ms = delta_res.effective_dur_us / 1000.0;
-                trigger_engine_.on_dxgi_present(
+                ctx.engine->on_dxgi_present(
                     ctx.pid, ctx.tid, dur_ms, ctx.timestamp, swapchain_key, ctx.cpu);
             }
         } else {
             rec.payload.dxgi_present = { 0xFFFFFFFFU, 0xFFFFFFFFU };
-            emit_event(rec, true, RingLane::USER);
+            emit_event(*ctx.recorder, rec, true, RingLane::USER);
         }
         return;
     }
@@ -260,7 +260,7 @@ void EtwSessionManager::handle_d3d12_event(
     rec.flags = flags;
     rec.auxiliary_data = pso_ptr;
     const bool data_ok = found && (rec.duration_us > 0);
-    emit_event(rec, data_ok, RingLane::USER);
+    emit_event(*ctx.recorder, rec, data_ok, RingLane::USER);
 }
 
 } // namespace stuttometer

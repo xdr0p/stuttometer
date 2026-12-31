@@ -847,6 +847,37 @@ static void test_phase6_meta_exception_and_concurrent_stop() {
     std::cout << "  -> Phase 6 NdjsonWriter meta exception safety & concurrent stop PASSED.\n";
 }
 
+static void test_phase7_initial_meta_line_order() {
+    std::cout << "[TEST] Phase 7 NdjsonWriter: synchronous line-1 meta ordering (A-20)...\n";
+    const auto test_dir = std::filesystem::temp_directory_path() / "stutto_phase7_ndjson_meta";
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+    std::filesystem::create_directories(test_dir, ec);
+
+    const auto p = test_dir / "meta_first.ndjson";
+    auto writer = stuttometer::NdjsonWriter::create_for_file(
+        p, 1024 * 1024, 2, 1024,
+        []() { return stuttometer::NdjsonMetaSnapshot{10000000ULL, 133000000000000000ULL, 55555ULL}; });
+    STUTTO_ASSERT(writer != nullptr);
+
+    stuttometer::EtwEventRecord rec{};
+    rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+    rec.qpc_timestamp = 60000ULL;
+    rec.pid = 1234;
+    STUTTO_ASSERT(writer->push(rec));
+    writer->stop();
+
+    std::ifstream ifs(p);
+    std::string line1, line2;
+    STUTTO_ASSERT(static_cast<bool>(std::getline(ifs, line1)));
+    STUTTO_ASSERT(static_cast<bool>(std::getline(ifs, line2)));
+    STUTTO_ASSERT(line1.find("\"type\":\"meta\"") != std::string::npos);
+    STUTTO_ASSERT(line2.find("\"cat\":\"DXGI\"") != std::string::npos);
+
+    std::filesystem::remove_all(test_dir, ec);
+    std::cout << "  -> Synchronous line-1 meta ordering PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer NDJSON Writer Unit Tests ===\n";
     try {
@@ -864,6 +895,7 @@ int main() {
         test_meta_resync_emitted_before_stop();
         test_ndjson_rotation_rename_failure_and_io_errors();
         test_phase6_meta_exception_and_concurrent_stop();
+        test_phase7_initial_meta_line_order();
         std::cout << ">>> All NDJSON Writer tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

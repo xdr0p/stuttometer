@@ -141,6 +141,18 @@ int show_centered_message_box(HWND hOwner, LPCWSTR lpText, LPCWSTR lpCaption, UI
         return MessageBoxW(hOwner, lpText, lpCaption, uType);
     }
 
+    struct CbtHookRestoreGuard {
+        HHOOK prev_hook;
+        HWND prev_owner;
+        ~CbtHookRestoreGuard() noexcept {
+            if (t_cbt_hook) {
+                UnhookWindowsHookEx(t_cbt_hook);
+            }
+            t_cbt_hook = prev_hook;
+            t_target_owner = prev_owner;
+        }
+    } guard{t_cbt_hook, t_target_owner};
+
     t_target_owner = hOwner;
     t_cbt_hook = SetWindowsHookExW(
         WH_CBT,
@@ -149,16 +161,7 @@ int show_centered_message_box(HWND hOwner, LPCWSTR lpText, LPCWSTR lpCaption, UI
         GetCurrentThreadId()
     );
 
-    int result = MessageBoxW(hOwner, lpText, lpCaption, uType);
-
-    // RAII safety cleanup in case the hook wasn't unhooked during activation
-    if (t_cbt_hook) {
-        UnhookWindowsHookEx(t_cbt_hook);
-        t_cbt_hook = nullptr;
-    }
-    t_target_owner = nullptr;
-
-    return result;
+    return MessageBoxW(hOwner, lpText, lpCaption, uType);
 }
 
 bool register_window_class_once(bool& registered, const wchar_t* class_name, WNDPROC wnd_proc, HINSTANCE hInstance) noexcept {

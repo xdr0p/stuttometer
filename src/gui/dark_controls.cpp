@@ -1,5 +1,6 @@
 #include "dark_controls.hpp"
 #include "theme.hpp"
+#include "gui_i18n.hpp"
 #include "gui_state.hpp"
 #include "gui_helpers.hpp"
 
@@ -414,17 +415,17 @@ LRESULT CALLBACK ListViewSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
                     std::wstring subtitle_str;
 
                     if (is_capturing) {
-                        title_str = L"Actively Monitoring for Stutters...";
-                        subtitle_str = L"Trace buffers recording. Stutter events and root-cause diagnoses will appear here when detected.";
+                        title_str = std::wstring(i18n::tr(i18n::StrId::EmptyActiveTitle));
+                        subtitle_str = std::wstring(i18n::tr(i18n::StrId::EmptyActiveSub));
                     } else if (is_starting) {
-                        title_str = L"Starting Trace Sessions...";
-                        subtitle_str = L"Initializing kernel and user ETW event providers...";
+                        title_str = std::wstring(i18n::tr(i18n::StrId::EmptyStartingTitle));
+                        subtitle_str = std::wstring(i18n::tr(i18n::StrId::EmptyStartingSub));
                     } else if (is_stopping) {
-                        title_str = L"Stopping Trace Sessions...";
-                        subtitle_str = L"Flushing in-flight buffers and stopping trace sessions...";
+                        title_str = std::wstring(i18n::tr(i18n::StrId::EmptyStoppingTitle));
+                        subtitle_str = std::wstring(i18n::tr(i18n::StrId::EmptyStoppingSub));
                     } else {
-                        title_str = L"No Stutter Events Detected";
-                        subtitle_str = L"Click 'Start' or press " + format_hotkey_display(g_hotkey_mods, g_hotkey_vk) + L" to monitor frame drops and ETW telemetry.";
+                        title_str = std::wstring(i18n::tr(i18n::StrId::EmptyIdleTitle));
+                        subtitle_str = i18n::tr_fmt(i18n::StrId::EmptyIdleSubFmt, {format_hotkey_display(g_hotkey_mods, g_hotkey_vk)});
                     }
 
                     // Watermark Title (centered vertically without decorative circle pip)

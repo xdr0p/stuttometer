@@ -22,6 +22,9 @@ enum class DpcUnpackResult : uint8_t {
 [[nodiscard]] inline DpcUnpackResult unpack_dpc_isr(
     const EVENT_RECORD* ev, uint64_t& out_initial_time, uint64_t& out_routine
 ) noexcept {
+    if ((ev->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0) {
+        return DpcUnpackResult::EmptyOrNull;
+    }
     // 12-byte MOF schema uses a 32-bit InitialTime (lower 32 bits of QPC at DPC start).
     // On x64 with ClientContext=1, ctx.timestamp is a full 64-bit QPC value, so
     // zero-extending the truncated field produces a garbage delta and silently
@@ -119,7 +122,7 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
             }
         }
 
-        emit_event(rec, data_ok);
+        emit_event(*ctx.recorder, rec, data_ok);
         return;
     }
 
@@ -133,7 +136,7 @@ void EtwSessionManager::handle_nt_dpc_isr_event(
         std::memcpy(&ip, p_event->UserData, sizeof(uint64_t));
         rec.payload.routine_addr = ip;
         rec.auxiliary_data = ip;
-        emit_event(rec);
+        emit_event(*ctx.recorder, rec);
     }
 }
 
@@ -214,7 +217,7 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
         if (in_flight_threads_.find_and_erase(new_tid, so)) {
             if (so.pid == 0 || so.pid == new_pid) {
                 if (ctx.timestamp >= so.qpc) {
-                    const uint64_t dur_us = static_cast<uint64_t>(qpc_delta_to_us(ctx.timestamp - so.qpc, qpc_freq_));
+                    const uint64_t dur_us = saturating_double_to_u64(qpc_delta_to_us(ctx.timestamp - so.qpc, qpc_freq_));
                     // CSwitch intentionally saturates at 10s. A >10s CSwitch is a catastrophic stall.
                     rec.duration_us = (dur_us <= KERNEL_SINGLE_EVENT_CAP_US)
                         ? static_cast<uint32_t>(dur_us)
@@ -235,7 +238,7 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
         rec.payload.cswitch.prev_tid = old_tid;
         rec.payload.cswitch.prev_pid = old_pid;
 
-        emit_event(rec);
+        emit_event(*ctx.recorder, rec);
         return;
     }
 
@@ -243,6 +246,9 @@ void EtwSessionManager::handle_nt_cswitch_event(PEVENT_RECORD p_event, EtwEventR
 }
 
 void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
+    if ((p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0) {
+        return;
+    }
     rec.category = static_cast<uint16_t>(EventCategory::DISK);
     if (rec.pid == 0xFFFFFFFFU) {
         rec.pid = 0;
@@ -339,7 +345,7 @@ void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventReco
             }
             data_ok = (rec.duration_us > 0 || rec.pid != 0);
         }
-        emit_event(rec, data_ok);
+        emit_event(*ctx.recorder, rec, data_ok);
         return;
     }
 
@@ -347,6 +353,9 @@ void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventReco
 }
 
 void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
+    if ((p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0) {
+        return;
+    }
     // Hard Page Fault (Opcode 32 / HardFault)
     if (ctx.opcode == KERNEL_OPCODE_HARDFAULT) {
         rec.category = static_cast<uint16_t>(EventCategory::PAGE_FAULT);
@@ -424,7 +433,7 @@ void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRec
             }
             data_ok = true;
         }
-        emit_event(rec, data_ok);
+        emit_event(*ctx.recorder, rec, data_ok);
         return;
     }
     // VirtualAlloc (Opcode 98 under PAGE_FAULT_GUID)
@@ -449,7 +458,7 @@ void EtwSessionManager::handle_nt_fault_event(PEVENT_RECORD p_event, EtwEventRec
 
             data_ok = region_size >= VIRTUAL_ALLOC_MIN_SEVERE_BYTES && (alloc_flags & (MEM_COMMIT | MEM_RESET | MEM_LARGE_PAGES)) != 0;
         }
-        emit_event(rec, data_ok);
+        emit_event(*ctx.recorder, rec, data_ok);
         return;
     }
 

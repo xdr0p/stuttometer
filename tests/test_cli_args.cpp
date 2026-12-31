@@ -2275,6 +2275,383 @@ static void test_phase6_cli_hardening() {
     std::cout << "  -> Phase 6 CLI hardening (M-14, M-20, L-9) PASSED.\n";
 }
 
+static void test_phase2_process_watcher_hardening() {
+    std::cout << "[TEST] Testing Phase 2 ProcessWatcher epoch, confirm_attach, zombie & overflow hardening...\n";
+
+    auto wait_for_polls = [](stuttometer::ProcessWatcher& w, uint64_t delta, int timeout_ms = 5000) {
+        const uint64_t start = w.get_poll_count_for_test();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (w.get_poll_count_for_test() < start + delta && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+
+    // A-07: try_detach(A)==true + confirm_attach(B)==false must NOT double-detach A
+    {
+        constexpr uint32_t kPidA = 60001;
+        constexpr uint32_t kPidB = 60002;
+        struct Ctx {
+            std::atomic<uint32_t> active_pid{kPidB};
+            std::atomic<uint64_t> epoch{1};
+            std::atomic<int> detach_count{0};
+            std::atomic<int> confirm_count{0};
+        } ctx;
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &ctx;
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            return static_cast<Ctx*>(ud)->active_pid.load(std::memory_order_acquire);
+        };
+        cb.get_transition_epoch = [](void* ud) -> uint64_t {
+            return static_cast<Ctx*>(ud)->epoch.load(std::memory_order_acquire);
+        };
+        cb.is_waiting = [](void*) -> bool { return true; };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            if (pid == kPidA) {
+                static_cast<Ctx*>(ud)->detach_count.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        };
+        cb.confirm_attach = [](uint32_t, void* ud) -> bool {
+            static_cast<Ctx*>(ud)->confirm_count.fetch_add(1, std::memory_order_relaxed);
+            return false; // Simulate B exiting before confirm
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_nonexistent_a07.exe", cb, true, kPidA);
+        wait_for_polls(watcher, 3);
+        watcher.stop();
+        STUTTO_ASSERT(ctx.detach_count.load(std::memory_order_relaxed) == 1);
+        STUTTO_ASSERT(ctx.confirm_count.load(std::memory_order_relaxed) >= 1);
+    }
+
+    // A-09: Confirm-only reconciliation never resurrects a PID terminated between get_active_pid() and confirm_attach()
+    {
+        constexpr uint32_t kPidB = 61002;
+        stuttometer::TriggerConfig tcfg{};
+        tcfg.target_pid = kPidB;
+        stuttometer::TriggerEngine engine(tcfg, stuttometer::get_qpc_frequency());
+        engine.update_target_pid_and_name(kPidB, "stutto_nonexistent_a09.exe", false);
+
+        struct Ctx {
+            stuttometer::TriggerEngine* engine;
+            std::atomic<bool> injected{false};
+            std::atomic<int> attach_notifies{0};
+        } ctx{&engine};
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &ctx;
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            auto* c = static_cast<Ctx*>(ud);
+            const uint32_t pid = c->engine->active_target_pid();
+            if (!c->injected.exchange(true, std::memory_order_acq_rel) && pid == kPidB) {
+                c->engine->on_process_terminated(kPidB);
+            }
+            return pid;
+        };
+        cb.get_transition_epoch = [](void* ud) -> uint64_t {
+            return static_cast<Ctx*>(ud)->engine->target_transition_epoch();
+        };
+        cb.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->confirm_attached_pid(pid);
+        };
+        cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->try_attach_pid(pid);
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->try_detach_pid(pid);
+        };
+        cb.is_waiting = [](void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->is_target_waiting();
+        };
+        cb.on_attach_success = [](uint32_t, std::string_view, void* ud) {
+            static_cast<Ctx*>(ud)->attach_notifies.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_nonexistent_a09.exe", cb, true, 0);
+        wait_for_polls(watcher, 2);
+        watcher.stop();
+
+        STUTTO_ASSERT(ctx.injected.load(std::memory_order_acquire));
+        STUTTO_ASSERT(ctx.attach_notifies.load(std::memory_order_relaxed) == 0);
+        STUTTO_ASSERT(engine.is_target_waiting());
+        STUTTO_ASSERT(engine.active_target_pid() == 0);
+    }
+
+    // A-35: Same-PID Stop(P)->Start(P) detected via transition epoch without detaching live new P
+    {
+        struct ChildProc {
+            PROCESS_INFORMATION pi{};
+            ~ChildProc() {
+                if (pi.hProcess) {
+                    TerminateProcess(pi.hProcess, 0);
+                    WaitForSingleObject(pi.hProcess, 3000);
+                    CloseHandle(pi.hProcess);
+                }
+                if (pi.hThread) {
+                    CloseHandle(pi.hThread);
+                }
+            }
+        };
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        ChildProc child;
+        wchar_t cmdline[] = L"cmd.exe /c \"ping -n 30 127.0.0.1 >nul\"";
+        if (CreateProcessW(nullptr, cmdline, nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &child.pi)) {
+            const uint32_t kPidP = child.pi.dwProcessId;
+            stuttometer::TriggerConfig tcfg{};
+            tcfg.target_pid = kPidP;
+            stuttometer::TriggerEngine engine(tcfg, stuttometer::get_qpc_frequency());
+            engine.update_target_pid_and_name(kPidP, "cmd.exe", false);
+
+            struct Ctx {
+                stuttometer::TriggerEngine* engine;
+                uint32_t pid;
+                std::atomic<bool> injected{false};
+                std::atomic<int> detach_notifies{0};
+                std::atomic<int> attach_notifies{0};
+            } ctx{&engine, kPidP};
+
+            stuttometer::WatcherCallbacks cb{};
+            cb.user_data = &ctx;
+            cb.get_active_pid = [](void* ud) -> uint32_t {
+                auto* c = static_cast<Ctx*>(ud);
+                if (!c->injected.exchange(true, std::memory_order_acq_rel)) {
+                    // Simulate ETW Stop(P) -> Start(P) deterministically before reconciliation reads epoch
+                    (void)c->engine->try_detach_pid(c->pid);
+                    (void)c->engine->try_attach_pid(c->pid);
+                }
+                return c->engine->active_target_pid();
+            };
+            cb.get_transition_epoch = [](void* ud) -> uint64_t {
+                return static_cast<Ctx*>(ud)->engine->target_transition_epoch();
+            };
+            cb.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+                return static_cast<Ctx*>(ud)->engine->confirm_attached_pid(pid);
+            };
+            cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+                return static_cast<Ctx*>(ud)->engine->try_attach_pid(pid);
+            };
+            cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+                return static_cast<Ctx*>(ud)->engine->try_detach_pid(pid);
+            };
+            cb.is_waiting = [](void*) -> bool { return true; };
+            cb.on_detach_success = [](uint32_t, std::string_view, void* ud) {
+                static_cast<Ctx*>(ud)->detach_notifies.fetch_add(1, std::memory_order_relaxed);
+            };
+            cb.on_attach_success = [](uint32_t, std::string_view, void* ud) {
+                static_cast<Ctx*>(ud)->attach_notifies.fetch_add(1, std::memory_order_relaxed);
+            };
+
+            stuttometer::ProcessWatcher watcher;
+            watcher.start("cmd.exe", cb, true, kPidP);
+            wait_for_polls(watcher, 2);
+            watcher.stop();
+
+            STUTTO_ASSERT(ctx.injected.load(std::memory_order_acquire));
+            STUTTO_ASSERT(ctx.detach_notifies.load(std::memory_order_relaxed) == 1);
+            STUTTO_ASSERT(ctx.attach_notifies.load(std::memory_order_relaxed) == 1);
+            STUTTO_ASSERT(engine.active_target_pid() == kPidP);
+            STUTTO_ASSERT(!engine.is_target_waiting());
+        }
+    }
+
+    // A-35: Detach ring overflow (>= 8 PIDs) recovers cleanly via transition epoch
+    {
+        constexpr uint32_t kInitialPid = 63000;
+        stuttometer::TriggerConfig tcfg{};
+        tcfg.target_pid = kInitialPid;
+        stuttometer::TriggerEngine engine(tcfg, stuttometer::get_qpc_frequency());
+        engine.update_target_pid_and_name(kInitialPid, "stutto_nonexistent_ring.exe", false);
+
+        struct Ctx {
+            stuttometer::TriggerEngine* engine;
+            std::atomic<bool> injected{false};
+            std::atomic<int> detach_notifies{0};
+        } ctx{&engine};
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &ctx;
+        cb.get_active_pid = [](void* ud) -> uint32_t {
+            auto* c = static_cast<Ctx*>(ud);
+            if (!c->injected.exchange(true, std::memory_order_acq_rel)) {
+                // Detach initial PID and churn > 8 additional PIDs to overflow recent_detached_pids_[8]
+                (void)c->engine->try_detach_pid(kInitialPid);
+                for (uint32_t i = 1; i <= 10; ++i) {
+                    const uint32_t p = kInitialPid + i;
+                    (void)c->engine->try_attach_pid(p);
+                    (void)c->engine->try_detach_pid(p);
+                }
+            }
+            return c->engine->active_target_pid();
+        };
+        cb.get_transition_epoch = [](void* ud) -> uint64_t {
+            return static_cast<Ctx*>(ud)->engine->target_transition_epoch();
+        };
+        cb.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->confirm_attached_pid(pid);
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            return static_cast<Ctx*>(ud)->engine->try_detach_pid(pid);
+        };
+        cb.is_waiting = [](void*) -> bool { return true; };
+        cb.on_detach_success = [](uint32_t, std::string_view, void* ud) {
+            static_cast<Ctx*>(ud)->detach_notifies.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("stutto_nonexistent_ring.exe", cb, true, kInitialPid);
+        wait_for_polls(watcher, 2);
+        watcher.stop();
+        STUTTO_ASSERT(ctx.injected.load(std::memory_order_acquire));
+        STUTTO_ASSERT(ctx.detach_notifies.load(std::memory_order_relaxed) == 1);
+    }
+
+    // A-08: Terminated child with open hProcess handle (zombie) is excluded by cntThreads == 0
+    {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        wchar_t cmdline[] = L"cmd.exe /c exit 0";
+        if (CreateProcessW(nullptr, cmdline, nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 5000);
+            // Keep pi.hProcess open so the zombie entry still exists in kernel object tables
+            const uint32_t dead_pid = pi.dwProcessId;
+            stuttometer::ProcessWatcher watcher;
+            STUTTO_ASSERT(watcher.set_target_for_test("cmd.exe"));
+            const uint32_t found = watcher.find_target_pid_snapshot();
+            STUTTO_ASSERT(found != dead_pid);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    }
+
+    // A-35: Pass 2 prefix match preserves preferred_pid on equal-length ties (two cmd.exe instances)
+    {
+        struct ChildProc {
+            PROCESS_INFORMATION pi{};
+            ~ChildProc() {
+                if (pi.hProcess) {
+                    TerminateProcess(pi.hProcess, 0);
+                    WaitForSingleObject(pi.hProcess, 3000);
+                    CloseHandle(pi.hProcess);
+                }
+                if (pi.hThread) {
+                    CloseHandle(pi.hThread);
+                }
+            }
+        };
+        auto spawn_cmd = [](ChildProc& out) -> bool {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            wchar_t cmdline[] = L"cmd.exe /c \"ping -n 30 127.0.0.1 >nul\"";
+            return CreateProcessW(nullptr, cmdline, nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &out.pi) != FALSE;
+        };
+
+        ChildProc c1, c2;
+        if (spawn_cmd(c1) && spawn_cmd(c2)) {
+            const uint32_t preferred = (c1.pi.dwProcessId > c2.pi.dwProcessId)
+                ? c1.pi.dwProcessId : c2.pi.dwProcessId;
+            struct Ctx { uint32_t active_pid{0}; } ctx{preferred};
+            stuttometer::WatcherCallbacks cb{};
+            cb.user_data = &ctx;
+            cb.get_active_pid = [](void* ud) -> uint32_t { return static_cast<Ctx*>(ud)->active_pid; };
+            cb.is_waiting = [](void*) -> bool { return true; };
+            cb.try_attach = [](uint32_t pid, void* ud) -> bool {
+                static_cast<Ctx*>(ud)->active_pid = pid;
+                return true;
+            };
+            cb.try_detach = [](uint32_t, void*) -> bool { return true; };
+
+            stuttometer::ProcessWatcher watcher;
+            watcher.start("cmd", cb, false, preferred);
+            wait_for_polls(watcher, 2);
+            STUTTO_ASSERT(watcher.attached_pid_for_test() == preferred);
+            watcher.stop();
+        }
+    }
+
+    std::cout << "  -> Phase 2 ProcessWatcher hardening PASSED.\n";
+}
+
+static void test_phase3_cli_config_hardening() {
+    std::cout << "[TEST] Testing Phase 3 CLI --config crash, hang, type & range hardening...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stutto_phase3_cli_tests";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto run_cfg = [&](const std::string& filename, const std::string& body) {
+        const auto f = tmp_dir / filename;
+        {
+            std::ofstream ofs(f, std::ios::binary);
+            ofs << body;
+        }
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str() };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        return parse_cli_args(3, argv, cfg, out, err);
+    };
+
+    // Issue #14: 1e999 triggers nlohmann::json::out_of_range -> clean ERROR_USAGE
+    STUTTO_ASSERT(run_cfg("overflow_exp.json", R"({"window_pre_ms": 1e999})") == CliParseResult::ERROR_USAGE);
+
+    // Windows device path CON rejected without hanging
+    {
+        const char* argv[] = { "stuttometer.exe", "-c", "CON" };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(3, argv, cfg, out, err) == CliParseResult::ERROR_USAGE);
+    }
+
+    // Oversized (> 1 MiB) config file rejected
+    {
+        const auto f = tmp_dir / "oversized.json";
+        {
+            std::ofstream ofs(f, std::ios::binary);
+            ofs << "{\"" << std::string(1024 * 1024 + 64, 'a') << "\": 1}";
+        }
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str() };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(3, argv, cfg, out, err) == CliParseResult::ERROR_USAGE);
+    }
+
+    // Wrong JSON type for boolean & > UINT64_MAX integer rejected
+    STUTTO_ASSERT(run_cfg("wrong_bool.json", R"({"enable_pii_redaction": "true"})") == CliParseResult::ERROR_USAGE);
+    STUTTO_ASSERT(run_cfg("huge_u32.json", R"({"dpc_threshold_us": 184467440737095516160})") == CliParseResult::ERROR_USAGE);
+    STUTTO_ASSERT(run_cfg("float_u32.json", R"({"dpc_threshold_us": 1000.5})") == CliParseResult::ERROR_USAGE);
+
+    // min_fps_threshold out of [10.0, 500.0] FPS rejected before conversion
+    STUTTO_ASSERT(run_cfg("tiny_fps.json", R"({"present_threshold_manual": true, "min_fps_threshold": 0.001})") == CliParseResult::ERROR_USAGE);
+    STUTTO_ASSERT(run_cfg("huge_fps.json", R"({"present_threshold_manual": true, "min_fps_threshold": 900.0})") == CliParseResult::ERROR_USAGE);
+
+    // Legacy absent present_threshold_manual aligns with GUI (remains auto unless explicitly true)
+    {
+        const auto f = tmp_dir / "absent_manual.json";
+        std::ofstream(f) << R"({"min_fps_threshold": 60.0})";
+        const std::string path_s = f.string();
+        const char* argv[] = { "stuttometer.exe", "-c", path_s.c_str() };
+        CliConfig cfg{};
+        std::ostringstream out, err;
+        STUTTO_ASSERT(parse_cli_args(3, argv, cfg, out, err) == CliParseResult::OK);
+        STUTTO_ASSERT(cfg.present_threshold_manual == false);
+    }
+
+    // Explicit null min_fps_threshold stays valid (GUI auto-mode export)
+    STUTTO_ASSERT(run_cfg("null_fps.json", R"({"present_threshold_manual": false, "min_fps_threshold": null})") == CliParseResult::OK);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> Phase 3 CLI --config hardening PASSED.\n";
+}
+
 int main() {
     try {
         test_pacing_profile_parsing();
@@ -2306,6 +2683,8 @@ int main() {
         test_cli_non_admin_does_not_truncate_or_create_dirs();
         test_config_vblank_floors_and_preset_intact();
         test_phase6_cli_hardening();
+        test_phase2_process_watcher_hardening();
+        test_phase3_cli_config_hardening();
 
         std::cout << "\n[ALL CLI ARGS TESTS PASSED]\n";
         return 0;

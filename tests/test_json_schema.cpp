@@ -812,6 +812,77 @@ static void test_console_summary_degraded_kernel_warning() {
     std::cout << "  -> Console summary DEGRADED kernel ETW warning PASSED.\n";
 }
 
+static void test_phase7_redaction_and_console_drops() {
+    std::cout << "[TEST] Phase 7 JSON/Redaction: NTFS delims, registry/URI, Cyrillic user, producer drops (A-16..A-18, A-45, A-50)...\n";
+
+    // A-16: Unquoted paths containing , ; ) ] } followed by separator
+    {
+        const std::string p = stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Loaded C:\\Games\\Foo,Bar;Baz)\\Qux]\\Save}\\game.dat ok", "Alice");
+        STUTTO_ASSERT(p.find("Foo") == std::string::npos);
+        STUTTO_ASSERT(p.find("game.dat") == std::string::npos);
+        STUTTO_ASSERT(p.find("[PATH_REDACTED]") != std::string::npos);
+    }
+
+    // A-17: \Registry\, HKCU\, /Users/, file://, smb:// (http:// and https:// exempt)
+    {
+        const std::string reg = stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Key \\Registry\\Machine\\Software\\Secret and HKCU\\Software\\App and /Users/Bob/file.ini", "Bob");
+        STUTTO_ASSERT(reg.find("Secret") == std::string::npos);
+        STUTTO_ASSERT(reg.find("Software\\App") == std::string::npos);
+        STUTTO_ASSERT(reg.find("file.ini") == std::string::npos);
+
+        const std::string uris = stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Open file:///C:/Users/Bob/a.txt or smb://nas/share/b.bin visit https://example.com/docs", "Bob");
+        STUTTO_ASSERT(uris.find("a.txt") == std::string::npos);
+        STUTTO_ASSERT(uris.find("b.bin") == std::string::npos);
+        STUTTO_ASSERT(uris.find("https://example.com/docs") != std::string::npos);
+    }
+
+    // A-18: Unicode Cyrillic username case-folding
+    {
+        const std::string cyr = stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "User \xD0\x90\xD0\xBB\xD0\xB5\xD0\xBA\xD1\x81 reported a stall", // "Алекс"
+            "\xD0\xB0\xD0\xBB\xD0\xB5\xD0\xBA\xD1\x81"); // "алекс"
+        STUTTO_ASSERT(cyr.find("\xD0\x90\xD0\xBB\xD0\xB5\xD0\xBA\xD1\x81") == std::string::npos);
+        STUTTO_ASSERT(cyr.find("REDACTED") != std::string::npos);
+    }
+
+    // A-45: Single-quoted plural possessive & redact_diagnosis_summary DLL/extensionless masking
+    {
+        const std::string sq = stuttometer::redact_paths_and_usernames_in_text_with_user(
+            "Path 'C:\\Users\\Alice\\Games' Docs\\a.txt' done", "Alice");
+        STUTTO_ASSERT(sq.find("a.txt") == std::string::npos);
+
+        stuttometer::DiagnosticReport rep{};
+        rep.target_process = "MySecretGame";
+        stuttometer::Diagnosis diag{};
+        diag.summary = "Stall in MySecretGame inside custom_drv.sys";
+        stuttometer::EvidenceItem ev{};
+        ev.driver_module = "C:\\Windows\\System32\\drivers\\custom_drv.sys";
+        diag.evidence.push_back(ev);
+        const std::string masked = stuttometer::redact_diagnosis_summary(rep, diag, {});
+        STUTTO_ASSERT(masked.find("MySecretGame") == std::string::npos);
+        STUTTO_ASSERT(masked.find("custom_drv.sys") == std::string::npos);
+    }
+
+    // A-50: Console summary includes dropped_events + producer_dropped_events and resists hex/showpos
+    {
+        stuttometer::DiagnosticReport rep{};
+        rep.total_events = 100;
+        rep.dropped_events = 3;
+        rep.producer_dropped_events = 4;
+        std::ostringstream oss;
+        oss << std::hex << std::showbase << std::showpos;
+        stuttometer::JsonReporter reporter;
+        reporter.print_console_summary(rep, oss, false);
+        const std::string out = oss.str();
+        STUTTO_ASSERT(out.find("Drops: 7,") != std::string::npos);
+    }
+
+    std::cout << "  -> Phase 7 redaction & console drops PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer JSON Schema & Redaction Tests ===\n";
     try {
@@ -832,6 +903,7 @@ int main() {
         test_redact_diagnosis_summary_contract();
         test_phase5_extended_paths_and_driver_module_sanitization();
         test_console_summary_degraded_kernel_warning();
+        test_phase7_redaction_and_console_drops();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

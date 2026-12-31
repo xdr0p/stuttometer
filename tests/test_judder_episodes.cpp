@@ -746,6 +746,242 @@ static void test_judder_clean_streak_exact_boundary() {
     std::cout << "  -> judder_clean_streak exact boundary PASSED.\n";
 }
 
+static void test_judder_pause_flush_and_closing_guards() {
+    std::cout << "[TEST] Phase 5: Pause flush, out-of-order QPC & closing static-frame guards (A-39)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::RollingFrameStats stats{};
+    stuttometer::reset_frame_stats(stats, 1000);
+    uint64_t qpc = 10000000ULL;
+
+    for (int i = 0; i < 20; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+        stuttometer::push_clean_frame(stats, 16666, qpc, 0.35);
+    }
+
+    // Seed qualified judder episode (>= min_alt = 3)
+    const double seq[4] = {24.0, 9.0, 24.0, 9.0};
+    for (double d : seq) {
+        qpc += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            stats, d, qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            2.5, 10.0, true, 0.35, 50.0,
+            stuttometer::PacingProfile::CUSTOM, 3);
+    }
+    STUTTO_ASSERT(stats.judder_episode_active == 1);
+    STUTTO_ASSERT(stats.judder_episode_alternations >= 3);
+    const uint64_t last_alt_before_ooo = stats.judder_episode_last_alt_qpc;
+
+    // Out-of-order QPC alternating frame must NOT regress judder_episode_last_alt_qpc
+    const uint64_t ooo_qpc = (last_alt_before_ooo > 50000ULL) ? (last_alt_before_ooo - 50000ULL) : 1ULL;
+    (void)stuttometer::evaluate_frame_pacing(
+        stats, 24.0, ooo_qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 3);
+    STUTTO_ASSERT(stats.judder_episode_last_alt_qpc >= last_alt_before_ooo);
+    const uint64_t expected_anchor = stats.judder_episode_last_alt_qpc;
+
+    // >= 2.0s pause ceiling must emit the open qualified judder episode anchored at expected_anchor
+    const uint64_t pause_qpc = qpc + stuttometer::ms_to_qpc_delta(2500.0, qpc_freq);
+    const auto pause_res = stuttometer::evaluate_frame_pacing(
+        stats, 16.666, pause_qpc, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        2.5, 10.0, true, 0.35, 50.0,
+        stuttometer::PacingProfile::CUSTOM, 3);
+    STUTTO_ASSERT(pause_res.is_stutter);
+    STUTTO_ASSERT(pause_res.reason == stuttometer::TriggerReason::CADENCE_JUDDER);
+    STUTTO_ASSERT(pause_res.trigger_timestamp_qpc == expected_anchor);
+    STUTTO_ASSERT(stats.judder_episode_active == 0);
+    STUTTO_ASSERT(stats.sample_count == 1);
+
+    // Closing static-stutter frame in HYBRID must NOT be pushed into clean rolling durations_us
+    stuttometer::RollingFrameStats stats2{};
+    stuttometer::reset_frame_stats(stats2, 1000);
+    uint64_t qpc2 = 10000000ULL;
+    for (int i = 0; i < 20; ++i) {
+        qpc2 += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+        stuttometer::push_clean_frame(stats2, 16666, qpc2, 0.35);
+    }
+    for (double d : seq) {
+        qpc2 += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            stats2, d, qpc2, qpc_freq,
+            stuttometer::FrameTriggerMode::HYBRID,
+            5.0, 40.0, true, 0.35, 25.0,
+            stuttometer::PacingProfile::CUSTOM, 3);
+    }
+    STUTTO_ASSERT(stats2.judder_episode_active == 1);
+    const uint16_t count_before_close = stats2.sample_count;
+    qpc2 += stuttometer::ms_to_qpc_delta(600.0, qpc_freq);
+    const auto close_res = stuttometer::evaluate_frame_pacing(
+        stats2, 30.0, qpc2, qpc_freq,
+        stuttometer::FrameTriggerMode::HYBRID,
+        5.0, 40.0, true, 0.35, 25.0,
+        stuttometer::PacingProfile::CUSTOM, 3);
+    STUTTO_ASSERT(close_res.is_stutter);
+    STUTTO_ASSERT(close_res.reason == stuttometer::TriggerReason::CADENCE_JUDDER);
+    STUTTO_ASSERT(stats2.sample_count == count_before_close);
+    std::cout << "  -> Pause flush, out-of-order QPC & closing static-frame guards PASSED.\n";
+}
+
+static void test_trigger_engine_flush_pending_judder_episodes() {
+    std::cout << "[TEST] Phase 5: TriggerEngine::flush_pending_judder_episodes() (A-39)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.enable_judder_detection = true;
+    cfg.judder_min_alternations = 3;
+    cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+    stuttometer::RollingFrameStats stats{};
+    stuttometer::reset_frame_stats(stats, 1000);
+    for (int i = 0; i < 16; ++i) {
+        stuttometer::push_clean_frame(stats, 16666, 10000000ULL + static_cast<uint64_t>(i) * 166660ULL, 0.35);
+    }
+    stats.judder_episode_active = 1;
+    stats.judder_episode_alternations = 6;
+    stats.judder_episode_max_swing_q100 = 55;
+    stats.judder_episode_start_qpc = 20000000ULL;
+    stats.judder_episode_last_alt_qpc = 23000000ULL;
+    engine.inject_pacing_stats_for_test(0x1092ULL << 32 | 1ULL, stats);
+
+    const size_t flushed = engine.flush_pending_judder_episodes(24000000ULL);
+    STUTTO_ASSERT(flushed == 1);
+    STUTTO_ASSERT(engine.current_state() != stuttometer::TriggerState::ARMED);
+
+    // Second call must be idempotent (0 episodes left)
+    const size_t flushed_again = engine.flush_pending_judder_episodes(25000000ULL);
+    STUTTO_ASSERT(flushed_again == 0);
+    std::cout << "  -> TriggerEngine::flush_pending_judder_episodes() PASSED.\n";
+}
+
+static void test_collecting_post_kernel_upgrade_and_dynamic_only() {
+    std::cout << "[TEST] Phase 5: COLLECTING_POST kernel upgrade & DYNAMIC_ONLY (A-40)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t base_qpc = stuttometer::get_current_qpc();
+
+    // 1. HYBRID: DXGI trigger < 15 ms (short post window), upgraded by >= 15 ms kernel stall
+    {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_pid = 5150;
+        cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+        cfg.present_threshold_ms = 12.0;
+        cfg.window_post_ms = 10.0;
+        cfg.kernel_frame_stall_min_missed_vblanks = 1;
+        cfg.enable_kernel_frame_stall = true;
+        cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+        uint64_t ts = base_qpc;
+        for (int i = 0; i < 12; ++i) {
+            (void)engine.on_dxgi_present(5150, 1, 8.0, ts, 0x5150, 0);
+            ts += stuttometer::ms_to_qpc_delta(8.0, qpc_freq);
+        }
+        // Trigger a 13.0 ms relative spike (below PROBE_MIN_DURATION_MS = 15 ms)
+        const bool triggered = engine.on_dxgi_present(5150, 1, 13.0, ts, 0x5150, 0);
+        STUTTO_ASSERT(triggered);
+        STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
+        const bool upgraded = engine.on_kernel_frame_stall(5150, 2, 22.0, ts + stuttometer::ms_to_qpc_delta(2.0, qpc_freq), 0x5151, 0);
+        STUTTO_ASSERT(upgraded);
+    }
+
+    // 2. DYNAMIC_ONLY: kernel stall below high static threshold (50 ms) still upgrades COLLECTING_POST
+    {
+        stuttometer::TriggerConfig cfg{};
+        cfg.target_pid = 5151;
+        cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::DYNAMIC_ONLY;
+        cfg.present_threshold_ms = 50.0;
+        cfg.spike_multiplier = 2.0;
+        cfg.min_spike_delta_ms = 4.0;
+        cfg.window_post_ms = 30.0;
+        cfg.kernel_frame_stall_min_missed_vblanks = 1;
+        cfg.enable_kernel_frame_stall = true;
+        cfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+        uint64_t ts = base_qpc;
+        for (int i = 0; i < 12; ++i) {
+            (void)engine.on_dxgi_present(5151, 1, 8.0, ts, 0x5151, 0);
+            ts += stuttometer::ms_to_qpc_delta(8.0, qpc_freq);
+        }
+        const bool triggered = engine.on_dxgi_present(5151, 1, 25.0, ts, 0x5151, 0);
+        STUTTO_ASSERT(triggered);
+        STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COLLECTING_POST);
+        const bool upgraded = engine.on_kernel_frame_stall(5151, 2, 20.0, ts + stuttometer::ms_to_qpc_delta(5.0, qpc_freq), 0x5152, 0);
+        STUTTO_ASSERT(upgraded);
+    }
+    std::cout << "  -> COLLECTING_POST kernel upgrade & DYNAMIC_ONLY PASSED.\n";
+}
+
+static void test_flush_pending_judder_episodes_collecting_overload() {
+    std::cout << "[TEST] Phase R2 (#6): 2-arg flush_pending_judder_episodes(end_qpc, out_triggers)...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 4242;
+    cfg.enable_judder_detection = true;
+    cfg.judder_min_alternations = 3;
+    cfg.min_report_severity = stuttometer::ReportSeverity::WARNING;
+    cfg.window_pre_ms = 250.0;
+    cfg.window_post_ms = 30.0;
+    cfg.audio_trigger_enabled = true;
+    cfg.cooldown_ms = 5000.0;
+    stuttometer::TriggerEngine engine(cfg, qpc_freq);
+
+    // Put engine into COOLDOWN via an audio trigger + report completion to verify 2-arg flush bypasses cooldown.
+    const uint64_t now_qpc = stuttometer::get_current_qpc();
+    STUTTO_ASSERT(engine.on_audio_glitch(4242, 1, 1, now_qpc, 0));
+    stuttometer::TriggerInfo tmp_t{};
+    uint64_t f_qpc = 0, t_qpc = 0;
+    STUTTO_ASSERT(engine.poll_state(now_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq), tmp_t, f_qpc, t_qpc));
+    engine.on_report_completed(now_qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq));
+    STUTTO_ASSERT(engine.current_state() == stuttometer::TriggerState::COOLDOWN);
+
+    // Inject stream 1: WARNING-severity judder episode (8 alternations, 120% swing >= 1.0x vblank)
+    stuttometer::RollingFrameStats warn_stats{};
+    stuttometer::reset_frame_stats(warn_stats, 1000);
+    for (int i = 0; i < 16; ++i) {
+        stuttometer::push_clean_frame(warn_stats, 16666, 10000000ULL + static_cast<uint64_t>(i) * 166660ULL, 0.35);
+    }
+    warn_stats.judder_episode_active = 1;
+    warn_stats.judder_episode_alternations = 8;
+    warn_stats.judder_episode_max_swing_q100 = 120;
+    warn_stats.judder_episode_start_qpc = 20000000ULL;
+    warn_stats.judder_episode_last_alt_qpc = 25000000ULL;
+    engine.inject_pacing_stats_for_test((4242ULL << 32) | 1ULL, warn_stats);
+
+    // Inject stream 2: NORMAL-severity judder episode (3 alternations, 25% swing -> filtered)
+    stuttometer::RollingFrameStats norm_stats{};
+    stuttometer::reset_frame_stats(norm_stats, 1000);
+    for (int i = 0; i < 16; ++i) {
+        stuttometer::push_clean_frame(norm_stats, 16666, 10000000ULL + static_cast<uint64_t>(i) * 166660ULL, 0.35);
+    }
+    norm_stats.judder_episode_active = 1;
+    norm_stats.judder_episode_alternations = 3;
+    norm_stats.judder_episode_max_swing_q100 = 25;
+    norm_stats.judder_episode_start_qpc = 20000000ULL;
+    norm_stats.judder_episode_last_alt_qpc = 21000000ULL;
+    engine.inject_pacing_stats_for_test((4242ULL << 32) | 2ULL, norm_stats);
+
+    std::vector<stuttometer::TriggerEngine::FlushedTrigger> out;
+    const size_t flushed = engine.flush_pending_judder_episodes(26000000ULL, out);
+    STUTTO_ASSERT(flushed == 2);
+    STUTTO_ASSERT(out.size() == 1);
+    STUTTO_ASSERT(out[0].info.source == stuttometer::TriggerSource::FRAME_PACING_JUDDER);
+    STUTTO_ASSERT(out[0].info.reason == stuttometer::TriggerReason::CADENCE_JUDDER);
+    STUTTO_ASSERT(out[0].info.trigger_timestamp_qpc == 25000000ULL);
+    STUTTO_ASSERT(out[0].from_qpc < 25000000ULL);
+    STUTTO_ASSERT(out[0].to_qpc > 25000000ULL);
+    STUTTO_ASSERT(engine.filtered_reports() == 1);
+
+    // Idempotent second call
+    out.clear();
+    STUTTO_ASSERT(engine.flush_pending_judder_episodes(27000000ULL, out) == 0);
+    STUTTO_ASSERT(out.empty());
+    std::cout << "  -> 2-arg flush_pending_judder_episodes() PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Judder Episode Tracker Tests ===\n";
     try {
@@ -760,6 +996,10 @@ int main() {
         test_judder_micro_jitter_and_non_consecutive_blips();
         test_judder_min_alt_1_duration_fallback();
         test_judder_clean_streak_exact_boundary();
+        test_judder_pause_flush_and_closing_guards();
+        test_trigger_engine_flush_pending_judder_episodes();
+        test_collecting_post_kernel_upgrade_and_dynamic_only();
+        test_flush_pending_judder_episodes_collecting_overload();
         std::cout << ">>> All Judder Episode tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

@@ -34,6 +34,23 @@ $w = [int]($baseW * $Scale)
 $h = [int]($baseH * $Scale)
 
 $bmp = New-Object System.Drawing.Bitmap($w, $h, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$g = $null
+$fontTitle = $null
+$fontMetric = $null
+$fontBold = $null
+$fontRegular = $null
+$fontSmall = $null
+$brPri = $null
+$brLabel = $null
+$brMuted = $null
+$brDim = $null
+$brDanger = $null
+$brSoft = $null
+$sfLeft = $null
+$sfCenter = $null
+$sfRight = $null
+
+try {
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
 $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
@@ -282,23 +299,11 @@ Draw-Button "Close" $closeX $btnCloseW
 
 # Save PNG
 $bmp.Save($OutputPath, [System.Drawing.Imaging.ImageFormat]::Png)
-
-# Cleanup
-$fontTitle.Dispose()
-$fontMetric.Dispose()
-$fontBold.Dispose()
-$fontRegular.Dispose()
-$fontSmall.Dispose()
-$brPri.Dispose()
-$brLabel.Dispose()
-$brMuted.Dispose()
-$brDim.Dispose()
-$brDanger.Dispose()
-$brSoft.Dispose()
-$sfLeft.Dispose()
-$sfCenter.Dispose()
-$sfRight.Dispose()
-$g.Dispose()
-$bmp.Dispose()
+} finally {
+    # Cleanup
+    foreach ($obj in @($fontTitle, $fontMetric, $fontBold, $fontRegular, $fontSmall, $brPri, $brLabel, $brMuted, $brDim, $brDanger, $brSoft, $sfLeft, $sfCenter, $sfRight, $g, $bmp)) {
+        if ($null -ne $obj) { $obj.Dispose() }
+    }
+}
 
 Write-Host "Rendered snapshot to: $OutputPath" -ForegroundColor Green

@@ -5,6 +5,7 @@
 #include "sound_cues.hpp"
 #include "theme.hpp"
 #include "gui_state.hpp"
+#include "gui_i18n.hpp"
 #include "gui_helpers.hpp"
 #include "dark_controls.hpp"
 #include "export_utils.hpp"
@@ -41,20 +42,20 @@ static bool g_browse_dialog_open = false;
 static void update_severity_filter_tooltip() {
     const ReportSeverity active_min_sev = g_settings_config.min_report_severity;
 
-    g_sev_tooltip_text =
-        L"Filters which captured reports are displayed in the list. "
-        L"Detection sensitivity and minor-event capture are controlled by the Detection Preset in Settings.";
+    g_sev_tooltip_text = std::wstring(i18n::tr(i18n::StrId::SevTooltipBase));
 
     if (g_settings_config.list_severity_filter == ReportSeverity::ALL &&
         active_min_sev > ReportSeverity::ALL) {
-        const wchar_t* gated_label = (active_min_sev == ReportSeverity::DANGER)
-            ? L"events below Severe"
-            : L"events below Noticeable";
-        g_sev_tooltip_text += L"\nNote: The active preset gates out ";
-        g_sev_tooltip_text += gated_label;
-        g_sev_tooltip_text += L" before reporting; switch to Forensic in Settings to capture all events.";
+        const std::wstring_view gated_label = i18n::tr(
+            (active_min_sev == ReportSeverity::DANGER)
+                ? i18n::StrId::SevTooltipBelowSevere
+                : i18n::StrId::SevTooltipBelowNoticeable);
+        g_sev_tooltip_text += i18n::tr_fmt(i18n::StrId::SevTooltipNoteFmt, {gated_label});
     }
 }
+
+static bool g_session_ever_running = false;
+static void latch_armed_target(const GuiConfig& cfg);
 
 // Fixed-width geometry helper for the bottom status bar
 static RECT get_status_bar_rect(int client_width, int client_height) {
@@ -94,43 +95,81 @@ static void invalidate_inspector_header(HWND hwnd) noexcept {
     InvalidateRect(hwnd, &rc_hdr, FALSE);
 }
 
-// Extracts the status label for the bottom-left status bar, preserving diagnostic qualifiers
-static std::wstring get_status_bar_text() {
-    if (g_status_text.rfind(L"Starting", 0) == 0) return L"STARTING";
-    if (g_status_text.rfind(L"Stopping", 0) == 0) return L"STOPPING";
-    if (g_status_text.rfind(L"DEGRADED", 0) == 0 ||
-        g_status_text.rfind(L"WAITING", 0) == 0 ||
-        g_status_text == L"IDLE (Session Complete)" ||
-        g_status_text == L"IDLE (Session Complete - Degraded)" ||
-        g_status_text == L"IDLE (Ready - Last session degraded)") {
-        return g_status_text;
+// Side-effect-free localized status text builder driven strictly by session state flags (Catch 4).
+static std::wstring build_status_text_for_state(GuiSessionState state) {
+    if (g_is_target_waiting && state != GuiSessionState::STOPPING) {
+        std::wstring armed_w = !g_armed_target_name.empty()
+            ? utf8_to_wstring(g_armed_target_name)
+            : (!g_browsed_target_process_name.empty() ? utf8_to_wstring(g_browsed_target_process_name) : L"target");
+        return i18n::tr_fmt(
+            g_degraded_banner_active ? i18n::StrId::StatusWaitingArmedDegradedFmt : i18n::StrId::StatusWaitingArmedFmt,
+            {armed_w});
     }
-    size_t sp = g_status_text.find(L' ');
-    return (sp == std::wstring::npos) ? g_status_text : g_status_text.substr(0, sp);
+    switch (state) {
+        case GuiSessionState::IDLE:
+            if (g_controller && g_controller->last_start_failed()) {
+                return std::wstring(i18n::tr(i18n::StrId::StatusIdleStartFailed));
+            }
+            if (!g_stutters.empty() || g_capture_elapsed_seconds > 0) {
+                return std::wstring(i18n::tr(
+                    g_degraded_banner_active ? i18n::StrId::StatusIdleCompleteDegraded : i18n::StrId::StatusIdleComplete));
+            }
+            return std::wstring(i18n::tr(
+                g_degraded_banner_active ? i18n::StrId::StatusIdleReadyDegraded : i18n::StrId::StatusIdleReady));
+        case GuiSessionState::STARTING:
+            return std::wstring(i18n::tr(i18n::StrId::StatusStarting));
+        case GuiSessionState::RUNNING:
+            return std::wstring(i18n::tr(i18n::StrId::StatusRunning));
+        case GuiSessionState::DEGRADED_USER_ONLY:
+            return std::wstring(i18n::tr(i18n::StrId::StatusDegradedUserOnly));
+        case GuiSessionState::DEGRADED_KERNEL_ONLY:
+            return std::wstring(i18n::tr(i18n::StrId::StatusDegradedKernelOnly));
+        case GuiSessionState::STOPPING:
+            return std::wstring(i18n::tr(i18n::StrId::StatusStopping));
+    }
+    return std::wstring(i18n::tr(i18n::StrId::StatusIdleReady));
+}
+
+static void refresh_status_text_for_state(GuiSessionState state) {
+    g_status_text = build_status_text_for_state(state);
+}
+
+static std::wstring get_status_bar_text() {
+    return build_status_text_for_state(g_current_session_state);
 }
 
 static std::wstring get_trigger_mode_text() {
     if (g_settings_config.frame_trigger_mode == FrameTriggerMode::STATIC_ONLY) {
         if (!g_settings_config.present_threshold_manual) {
-            return L"Trigger Mode: Static (Auto Floor)";
+            return std::wstring(i18n::tr(i18n::StrId::ModeStaticAuto));
         }
         int fps_val = static_cast<int>(std::round((g_settings_config.present_threshold_ms > 0.0) ? (1000.0 / g_settings_config.present_threshold_ms) : 60.0));
-        return L"Trigger Mode: Static (" + std::to_wstring(fps_val) + L" FPS Floor)";
+        return i18n::tr_fmt(i18n::StrId::ModeStaticFpsFmt, {std::to_wstring(fps_val)});
     }
     switch (g_settings_config.detection_preset) {
         case DetectionPreset::BALANCED:
-            return L"Detection: Balanced";
+            return std::wstring(i18n::tr(i18n::StrId::ModeDetBalanced));
         case DetectionPreset::COMPETITIVE:
-            return L"Detection: Competitive";
+            return std::wstring(i18n::tr(i18n::StrId::ModeDetCompetitive));
         case DetectionPreset::CONSERVATIVE:
-            return L"Detection: Conservative";
+            return std::wstring(i18n::tr(i18n::StrId::ModeDetConservative));
         case DetectionPreset::FORENSIC:
-            return L"Detection: Forensic";
+            return std::wstring(i18n::tr(i18n::StrId::ModeDetForensic));
         case DetectionPreset::CUSTOM:
-            return L"Detection: Custom";
         default:
-            return L"Detection: Custom";
+            return std::wstring(i18n::tr(i18n::StrId::ModeDetCustom));
     }
+}
+
+static int measure_ui_bold_text_width(HWND hwnd, std::wstring_view text, int fallback_px) {
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return scale_dpi(fallback_px);
+    HFONT old_font = static_cast<HFONT>(SelectObject(hdc, g_font_ui_bold));
+    RECT rc{};
+    DrawTextW(hdc, text.data(), static_cast<int>(text.size()), &rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(hdc, old_font);
+    ReleaseDC(hwnd, hdc);
+    return (rc.right - rc.left) + scale_dpi(4);
 }
 
 static int get_trigger_mode_text_width(HWND hwnd) {
@@ -207,8 +246,8 @@ static void update_inspector(int selected_index) {
         const int prev_first_line = static_cast<int>(SendMessageW(g_h_edit_inspector, EM_GETFIRSTVISIBLELINE, 0, 0));
 
         std::wostringstream oss;
-        oss << L"\r\n  No stutter event selected.\r\n\r\n";
-        oss << L"  Select an entry from the list above to inspect root-cause analysis, confidence factors, and supporting evidence timeline.\r\n";
+        oss << L"\r\n  " << i18n::tr(i18n::StrId::InspectorNoSelection) << L"\r\n\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorSelectHint) << L"\r\n";
         std::deque<std::wstring> logs_copy;
         {
             std::lock_guard<std::mutex> lock(g_engine_logs_mutex);
@@ -216,7 +255,7 @@ static void update_inspector(int selected_index) {
         }
         if (!logs_copy.empty()) {
             oss << L"\r\n  ------------------------------------------------------------------------------\r\n";
-            oss << L"   ENGINE LOGS & DIAGNOSTIC MESSAGES:\r\n";
+            oss << L"   " << i18n::tr(i18n::StrId::InspectorLogsHeader) << L"\r\n";
             oss << L"  ------------------------------------------------------------------------------\r\n";
             for (const auto& log : logs_copy) {
                 oss << L"   " << log << L"\r\n";
@@ -243,20 +282,21 @@ static void update_inspector(int selected_index) {
     std::wostringstream oss;
     oss << L"\r\n";
     oss << L"  ==============================================================================\r\n";
-    oss << L"   [DIAGNOSTIC REPORT INSPECTOR] Event #" << item.id << L" | " << utf8_to_wstring(r.timestamp_utc) << L"\r\n";
+    oss << L"   " << i18n::tr_fmt(i18n::StrId::InspectorBannerFmt,
+                              {std::to_wstring(item.id), format_utc_to_local_datetime(r.timestamp_utc)}) << L"\r\n";
     oss << L"  ==============================================================================\r\n\r\n";
 
     if (effective_redact) {
-        oss << L"  TARGET PROCESS:      [REDACTED] (PID: 0, TID: 0)\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblTargetProcess) << L" [REDACTED] (PID: 0, TID: 0)\r\n";
     } else if (r.target_process.empty() && r.trigger.target_pid == 0) {
-        oss << L"  TARGET PROCESS:      System-Wide (Monitor All)\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblTargetProcess) << L" " << i18n::tr(i18n::StrId::ProcessAllSystemWide) << L"\r\n";
     } else {
-        oss << L"  TARGET PROCESS:      " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblTargetProcess) << L" " << utf8_to_wstring(r.target_process) << L" (PID: " << r.trigger.target_pid << L", TID: " << r.trigger.target_tid << L")\r\n";
     }
     if (!effective_redact && r.trigger.source == TriggerSource::AUDIO_GLITCH && r.trigger.audio_origin_pid != 0) {
-        oss << L"  AUDIO ORIGIN:        PID " << r.trigger.audio_origin_pid << L"\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblAudioOrigin) << L" PID " << r.trigger.audio_origin_pid << L"\r\n";
     }
-    oss << L"  ATTRIBUTION:         " << utf8_to_wstring(attribution_to_string(r.attribution));
+    oss << L"  " << i18n::tr(i18n::StrId::InspectorLblAttribution) << L" " << attribution_display_label(r.attribution);
     if (effective_redact || r.attribution_redacted) {
         oss << L" (REDACTED)\r\n";
     } else if (r.attribution_pid != 0) {
@@ -265,45 +305,50 @@ static void update_inspector(int selected_index) {
         oss << L" (" << utf8_to_wstring(r.attribution_process) << L")\r\n";
     }
     if (!r.frame_timeline.empty()) {
-        oss << L"  RETAINED FRAMES:     " << r.frame_timeline.size() << L"\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblRetainedFrames) << L" " << r.frame_timeline.size() << L"\r\n";
     }
-    oss << L"  TRIGGER CAUSE:       " << utf8_to_wide(display::trigger_source_display(trigger_source_to_string(r.trigger.source)))
-        << L" (" << utf8_to_wide(display::trigger_reason_display(trigger_reason_to_string(r.trigger.reason))) << L")\r\n";
+    const std::string_view src_raw = trigger_source_to_string(r.trigger.source);
+    const std::wstring_view src_loc = i18n::tr_display_source(src_raw);
+    const std::string_view rsn_raw = trigger_reason_to_string(r.trigger.reason);
+    const std::wstring_view rsn_loc = i18n::tr_display_reason(rsn_raw);
+    oss << L"  " << i18n::tr(i18n::StrId::InspectorLblTriggerCause) << L" "
+        << (!src_loc.empty() ? std::wstring(src_loc) : utf8_to_wide(display::trigger_source_display(src_raw)))
+        << L" (" << (!rsn_loc.empty() ? std::wstring(rsn_loc) : utf8_to_wide(display::trigger_reason_display(rsn_raw))) << L")\r\n";
     if (r.trigger.baseline_avg_ms > 0.0) {
-        oss << L"  BASELINE DELIVERY:   " << std::fixed << std::setprecision(1) << r.trigger.baseline_fps << L" FPS (" 
-            << r.trigger.baseline_avg_ms << L" ms/frame, " << r.trigger.spike_ratio << L"x spike)\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblBaselineDelivery) << L" " << std::fixed << std::setprecision(1) << r.trigger.baseline_fps << L" FPS ("
+            << r.trigger.baseline_avg_ms << L" ms/frame, " << r.trigger.spike_ratio << L"x)\r\n";
     }
     if (r.trigger.source == TriggerSource::FRAME_PACING_JUDDER ||
         r.trigger.reason == TriggerReason::CADENCE_JUDDER) {
-        oss << L"  JUDDER EPISODE SPAN: " << std::fixed << std::setprecision(2)
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblJudderSpan) << L" " << std::fixed << std::setprecision(2)
             << r.trigger.duration_ms << L" ms";
         if (r.trigger.judder_alternations > 0) {
-            oss << L" (" << r.trigger.judder_alternations << L" alternations";
+            oss << L" (" << r.trigger.judder_alternations << L" alt";
             if (r.trigger.judder_max_swing_q100 > 0) {
-                oss << L", peak swing " << r.trigger.judder_max_swing_q100 << L"%";
+                oss << L", " << r.trigger.judder_max_swing_q100 << L"%";
             }
             oss << L")";
         }
         oss << L"\r\n";
     } else if (r.trigger.source == TriggerSource::AUDIO_GLITCH) {
         const uint32_t gc = r.trigger.glitch_count > 0 ? r.trigger.glitch_count : 1;
-        oss << L"  AUDIO GLITCH:        x" << gc << L" buffer underrun(s)\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblAudioGlitch) << L" " << i18n::tr_fmt(i18n::StrId::GlitchCountFmt, {std::to_wstring(gc)}) << L"\r\n";
     } else {
         const double eff_thresh =
             r.present_threshold_ms + std::max(0.5, r.present_threshold_ms * 0.05);
-        oss << L"  STUTTER DURATION:    " << std::fixed << std::setprecision(2)
-            << r.trigger.duration_ms << L" ms (Nominal: " << r.present_threshold_ms
-            << L" ms, Effective: " << eff_thresh << L" ms)\r\n";
+        oss << L"  " << i18n::tr(i18n::StrId::InspectorLblStutterDuration) << L" " << std::fixed << std::setprecision(2)
+            << r.trigger.duration_ms << L" ms (" << r.present_threshold_ms
+            << L" ms / " << eff_thresh << L" ms)\r\n";
     }
-    oss << L"  CAPTURE WINDOW:      " << r.window_pre_ms << L" ms pre-trigger / " << r.window_post_ms << L" ms post-trigger\r\n";
+    oss << L"  " << i18n::tr(i18n::StrId::InspectorLblCaptureWindow) << L" -" << r.window_pre_ms << L" ms / +" << r.window_post_ms << L" ms\r\n";
     const bool report_kernel_degraded = stuttometer::is_kernel_etw_degraded(r);
 
-    oss << L"  PROVIDER TIER:       " << utf8_to_wstring(r.provider_tier)
-        << (report_kernel_degraded ? L" [DEGRADED: Kernel ETW inactive]" : L"")
+    oss << L"  " << i18n::tr(i18n::StrId::InspectorLblProviderTier) << L" " << utf8_to_wstring(r.provider_tier)
+        << (report_kernel_degraded ? L" [DEGRADED]" : L"")
         << (effective_redact ? L" [REDACTED]" : L"") << L"\r\n";
-    oss << L"  EVENT CONTEXT:       " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
+    oss << L"  " << i18n::tr(i18n::StrId::InspectorLblEventContext) << L" " << utf8_to_wstring(event_context_class_to_string(r.event_context.classification));
     if (r.event_context.classification != EventContextClass::UNCLASSIFIED) {
-        oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << L"% conf";
+        oss << L" (" << static_cast<int>(r.event_context.confidence * 100.0 + 0.5) << L"%";
         if (r.event_context.present_mode_changed) {
             oss << L", present-mode shift";
         }
@@ -316,36 +361,42 @@ static void update_inspector(int selected_index) {
 
     if (r.diagnoses.empty()) {
         oss << L"  ------------------------------------------------------------------------------\r\n";
-        oss << L"   ROOT-CAUSE DIAGNOSIS: No anomalies detected exceeding thresholds.\r\n";
+        oss << L"   " << i18n::tr(i18n::StrId::InspectorNoAnomalies) << L"\r\n";
         oss << L"  ------------------------------------------------------------------------------\r\n";
     } else {
         oss << L"  ------------------------------------------------------------------------------\r\n";
-        oss << L"   RANKED ROOT-CAUSE DIAGNOSES:\r\n";
+        oss << L"   " << i18n::tr(i18n::StrId::InspectorRankedDiagnoses) << L"\r\n";
         oss << L"  ------------------------------------------------------------------------------\r\n";
 
         const bool redact_details = effective_redact || r.attribution_redacted;
 
         for (const auto& diag : r.diagnoses) {
-            oss << L"   Rank #" << diag.rank << L": " << utf8_to_wide(display::hypothesis_display(diag.hypothesis)) << L"\r\n";
-            oss << L"   Confidence: " << std::fixed << std::setprecision(1) << (diag.confidence * 100.0) << L"%\r\n";
+            const std::wstring_view hyp_loc = i18n::tr_display_hypothesis(diag.hypothesis);
+            const std::wstring hyp_w = !hyp_loc.empty()
+                ? std::wstring(hyp_loc)
+                : utf8_to_wide(display::hypothesis_display(diag.hypothesis));
+            oss << L"   " << i18n::tr_fmt(i18n::StrId::InspectorRankFmt, {std::to_wstring(diag.rank), hyp_w}) << L"\r\n";
+            std::wostringstream c_oss;
+            c_oss << std::fixed << std::setprecision(1) << (diag.confidence * 100.0);
+            oss << L"   " << i18n::tr_fmt(i18n::StrId::InspectorConfidenceFmt, {c_oss.str()}) << L"\r\n";
             const std::string diag_summary = redact_details
                 ? redact_diagnosis_summary(r, diag, report_ids)
                 : diag.summary;
-            oss << L"   Summary:    " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
+            oss << L"   " << i18n::tr(i18n::StrId::InspectorSummaryLbl) << L" " << utf8_to_wstring(diag_summary) << L"\r\n\r\n";
 
             if (!diag.evidence.empty()) {
-                oss << L"     Supporting Evidence Timeline (" << diag.evidence.size() << L" items):\r\n";
+                oss << L"     " << i18n::tr_fmt(i18n::StrId::InspectorEvidenceHeaderFmt, {std::to_wstring(diag.evidence.size())}) << L"\r\n";
                 for (size_t i = 0; i < diag.evidence.size(); ++i) {
                     const auto& ev = diag.evidence[i];
                     const std::string mod_name = redact_details
                         ? get_redacted_module_name(ev.driver_module, true)
                         : ev.driver_module;
-                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | Module: " << utf8_to_wstring(mod_name);
+                    oss << L"     [" << (i + 1) << L"] " << utf8_to_wstring(ev.event_type) << L" | " << utf8_to_wstring(mod_name);
                     if (ev.duration_us > 0) {
-                        oss << L" | Duration: " << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
+                        oss << L" | " << std::fixed << std::setprecision(2) << (ev.duration_us / 1000.0) << L" ms";
                     }
-                    oss << L" | Core: " << static_cast<int>(ev.cpu_core);
-                    oss << L" | Offset: " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
+                    oss << L" | CPU " << static_cast<int>(ev.cpu_core);
+                    oss << L" | " << std::showpos << std::fixed << std::setprecision(2) << ev.offset_from_trigger_ms << L" ms" << std::noshowpos;
                     if (!ev.extra_info.empty()) {
                         const std::string extra = redact_details
                             ? mask_sys_tokens_in_text(redact_text_with_ids(ev.extra_info, report_ids))
@@ -360,11 +411,11 @@ static void update_inspector(int selected_index) {
     }
 
     oss << L"  ------------------------------------------------------------------------------\r\n";
-    oss << L"   FLIGHT RECORDER METRICS:\r\n";
+    oss << L"   " << i18n::tr(i18n::StrId::InspectorMetricsHeader) << L"\r\n";
     oss << L"  ------------------------------------------------------------------------------\r\n";
-    oss << L"   Total Events: " << r.total_events << L"\r\n";
+    oss << L"   " << i18n::tr_fmt(i18n::StrId::InspectorTotalEventsFmt, {std::to_wstring(r.total_events)}) << L"\r\n";
     auto fmt_kcount = [](bool active, uint64_t count) -> std::wstring {
-        return active ? std::to_wstring(count) : L"(inactive)";
+        return active ? std::to_wstring(count) : std::wstring(i18n::tr(i18n::StrId::InspectorInactiveTag));
     };
     oss << L"   DPC: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.dpc)
         << L" | ISR: " << fmt_kcount(r.provider_context.kernel_dpc_active, r.event_counts.isr)
@@ -381,6 +432,61 @@ static void update_inspector(int selected_index) {
     EnableWindow(g_h_btn_copy_card, can_card ? TRUE : FALSE);
 }
 
+static std::wstring localized_process_name(const StutterRecord& rec) {
+    if (rec.report) {
+        if (!rec.report->target_process.empty()) {
+            return utf8_to_wstring(rec.report->target_process);
+        }
+        if (rec.report->trigger.target_pid != 0) {
+            return L"PID:" + std::to_wstring(rec.report->trigger.target_pid);
+        }
+        if (rec.report->trigger.source == TriggerSource::AUDIO_GLITCH) {
+            return std::wstring(i18n::tr(i18n::StrId::ProcSystemAudio));
+        }
+        if (rec.report->trigger.source == TriggerSource::DWM_GLITCH) {
+            return std::wstring(i18n::tr(i18n::StrId::ProcDesktopDwm));
+        }
+        return std::wstring(i18n::tr(i18n::StrId::ProcSystemWide));
+    }
+    if (rec.process_name == "System Audio") return std::wstring(i18n::tr(i18n::StrId::ProcSystemAudio));
+    if (rec.process_name == "Desktop (DWM)") return std::wstring(i18n::tr(i18n::StrId::ProcDesktopDwm));
+    if (rec.process_name == "System-Wide") return std::wstring(i18n::tr(i18n::StrId::ProcSystemWide));
+    return utf8_to_wstring(rec.process_name);
+}
+
+static std::wstring localized_trigger_label(const StutterRecord& rec) {
+    if (rec.report) {
+        const std::string_view src_raw = trigger_source_to_string(rec.report->trigger.source);
+        const std::wstring_view src_loc = i18n::tr_display_source(src_raw);
+        std::wstring trig = !src_loc.empty()
+            ? std::wstring(src_loc)
+            : utf8_to_wide(display::trigger_source_display(src_raw));
+        if (rec.report->trigger.reason != TriggerReason::NONE &&
+            rec.report->trigger.reason != TriggerReason::STATIC_THRESHOLD) {
+            const std::string_view rsn_raw = trigger_reason_to_string(rec.report->trigger.reason);
+            const std::wstring_view rsn_loc = i18n::tr_display_reason(rsn_raw);
+            trig += L" (" + (!rsn_loc.empty()
+                ? std::wstring(rsn_loc)
+                : utf8_to_wide(display::trigger_reason_display(rsn_raw))) + L")";
+        }
+        if (rec.report->event_context.classification == EventContextClass::LOADING_SCREEN) {
+            trig += i18n::tr(i18n::StrId::TagLoading);
+        } else if (rec.report->event_context.classification == EventContextClass::STATE_TRANSITION) {
+            trig += i18n::tr(i18n::StrId::TagTransition);
+        }
+        return trig;
+    }
+    return utf8_to_wstring(rec.trigger_reason);
+}
+
+static std::wstring localized_hypothesis_label(const std::string& raw_hyp) {
+    const std::wstring_view loc = i18n::tr_display_hypothesis(raw_hyp);
+    if (!loc.empty()) {
+        return std::wstring(loc);
+    }
+    return utf8_to_wide(display::hypothesis_display(raw_hyp));
+}
+
 static void insert_record_into_listview(const StutterRecord& rec, int item_index) {
     LVITEMW lvi{};
     lvi.mask = LVIF_TEXT | LVIF_PARAM;
@@ -392,27 +498,21 @@ static void insert_record_into_listview(const StutterRecord& rec, int item_index
 
     ListView_InsertItem(g_h_list_stutters, &lvi);
 
-    std::wstring w_time = utf8_to_wstring(rec.timestamp);
-    if (auto t_pos = w_time.find(L'T'); t_pos != std::wstring::npos) {
-        w_time.erase(0, t_pos + 1);
-    }
-    if (!w_time.empty() && w_time.back() == L'Z') {
-        w_time.pop_back();
-    }
+    std::wstring w_time = format_utc_to_local_time(rec.timestamp);
     const bool effective_redact = g_settings_config.redact || (rec.report && rec.report->redacted);
-    std::wstring w_proc = effective_redact ? L"[REDACTED]" : utf8_to_wstring(rec.process_name);
-    std::wstring w_trig = utf8_to_wstring(rec.trigger_reason);
+    std::wstring w_proc = effective_redact ? L"[REDACTED]" : localized_process_name(rec);
+    std::wstring w_trig = localized_trigger_label(rec);
 
     std::wstring w_dur;
     if (rec.report && rec.report->trigger.source == TriggerSource::AUDIO_GLITCH) {
-        w_dur = L"Glitch (x" + std::to_wstring(rec.report->trigger.glitch_count) + L")";
+        w_dur = i18n::tr_fmt(i18n::StrId::GlitchCountFmt, {std::to_wstring(rec.report->trigger.glitch_count)});
     } else {
         std::wostringstream oss_dur;
         oss_dur << std::fixed << std::setprecision(1) << rec.duration_ms << L" ms";
         w_dur = oss_dur.str();
     }
 
-    std::wstring w_diag = utf8_to_wide(display::hypothesis_display(rec.top_hypothesis));
+    std::wstring w_diag = localized_hypothesis_label(rec.top_hypothesis);
     std::wstring w_conf = std::to_wstring(static_cast<int>(rec.confidence * 100.0 + 0.5)) + L"%";
 
     ListView_SetItemText(g_h_list_stutters, item_index, 1, w_time.data());
@@ -519,7 +619,7 @@ static void handle_new_report(
     const double vblank_ref = (report->hardware_vblank_ms > 0.0)
         ? report->hardware_vblank_ms
         : report->present_threshold_ms;
-    rec.severity = stuttometer::classify_severity(report->trigger, vblank_ref);
+    rec.severity = stuttometer::classify_severity(report->trigger, vblank_ref, report->configured_warn_ratio);
     rec.report = std::move(report);
     rec.raw_window = std::move(raw_window);
     g_stutters.push_back(std::move(rec));
@@ -548,14 +648,16 @@ static void handle_new_report(
     constexpr size_t MAX_STUTTER_HISTORY = 500;
     if (g_stutters.size() > MAX_STUTTER_HISTORY) {
         uint32_t popped_id = g_stutters.front().id;
-        g_stutters.pop_front();
 
+        // Delete ListView item 0 BEFORE popping g_stutters and re-query selection (A-53)
         LVITEMW lvi{};
         lvi.mask = LVIF_PARAM;
         lvi.iItem = 0;
         if (ListView_GetItem(g_h_list_stutters, &lvi) && static_cast<uint32_t>(lvi.lParam) == popped_id) {
             ListView_DeleteItem(g_h_list_stutters, 0);
         }
+
+        g_stutters.pop_front();
 
         if (g_selected_stutter_index > 0) {
             --g_selected_stutter_index;
@@ -573,11 +675,12 @@ static void handle_new_report(
 
     if (passes_filter) {
         int new_lv_index = ListView_GetItemCount(g_h_list_stutters);
+        const int prev_lv_sel = ListView_GetNextItem(g_h_list_stutters, -1, LVNI_SELECTED);
         insert_record_into_listview(last_rec, new_lv_index);
 
         const bool has_multi_sel = (ListView_GetSelectedCount(g_h_list_stutters) > 1);
         const bool should_follow = !has_multi_sel &&
-                                   (g_selected_stutter_index < 0 || g_selected_stutter_index == static_cast<int>(g_stutters.size() - 2));
+                                   (prev_lv_sel < 0 || prev_lv_sel == new_lv_index - 1);
         if (should_follow) {
             ListView_SetItemState(g_h_list_stutters, -1, 0, LVIS_SELECTED);
             ListView_SetItemState(g_h_list_stutters, new_lv_index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -630,7 +733,7 @@ static void clear_stutter_history() {
     reset_osd_aggregation_state();
     g_osd_toast.hide();
     if (g_current_session_state == GuiSessionState::IDLE) {
-        g_status_text = L"IDLE (Ready to monitor)";
+        refresh_status_text_for_state(GuiSessionState::IDLE);
     }
     if (had_degraded_banner && g_hwnd_main) {
         relayout_main_window();
@@ -716,7 +819,7 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
     g_cached_processes = *procs;
 
     SendMessageW(g_h_combo_process, CB_RESETCONTENT, 0, 0);
-    int all_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"All Processes (System-Wide)")));
+    int all_idx = static_cast<int>(SendMessageW(g_h_combo_process, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(i18n::tr(i18n::StrId::ProcessAllSystemWide).data())));
     SendMessageW(g_h_combo_process, CB_SETITEMDATA, all_idx, static_cast<LPARAM>(-1));
 
     // Synthetic entry insertion if browsed target is set and not currently running
@@ -762,6 +865,7 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
         SendMessageW(g_h_combo_process, CB_SETCURSEL, static_cast<WPARAM>(found_idx), 0);
         if (g_controller && g_controller->is_capturing() && !g_settings_last_target_process.empty()) {
             auto cfg = read_gui_config();
+            latch_armed_target(cfg);
             g_controller->update_target_filter(cfg.target_pid, cfg.target_process_name);
         }
     } else if (synth_idx != CB_ERR) {
@@ -793,25 +897,30 @@ static void handle_processes_updated(std::unique_ptr<ProcessList> procs) {
 }
 
 // Update session state
-static std::wstring format_etw_banner_reason(uint32_t win32_err) {
-    switch (win32_err) {
-        case ERROR_ACCESS_DENIED:
-            return L"Error 5: Access denied - run as Administrator";
-        case ERROR_ALREADY_EXISTS:
-            return L"Error 183: Session owned by another tool, e.g. WPA/PresentMon/AV";
-        case ERROR_NO_SYSTEM_RESOURCES:
-            return L"Error 1450: ETW session or system logger slot limit reached";
-        case ERROR_NOT_FOUND:
-            return L"Error 1168: Required ETW provider or schema not found";
-        default:
-            return utf8_to_wstring(format_etw_start_error(win32_err));
-    }
+static std::wstring format_etw_banner_reason(uint32_t win32_err, bool is_elevated = true, std::string_view ac_hint = {}) {
+    return i18n::format_etw_error_localized(win32_err, is_elevated, ac_hint);
 }
 
 static void sync_degraded_banner_from_controller(GuiSessionState state) {
     if (state == GuiSessionState::STARTING) {
         g_degraded_banner_active = false;
         g_degraded_banner_text.clear();
+        return;
+    }
+
+    if (state == GuiSessionState::IDLE && g_controller && g_controller->last_start_failed()) {
+        const uint32_t uerr = g_controller->last_user_start_error();
+        const uint32_t kerr = g_controller->last_kernel_start_error();
+        const uint32_t primary_err = (uerr != 0) ? uerr : kerr;
+        const bool is_elev = g_controller->last_start_was_elevated();
+        const std::string ac_hint = g_controller->last_anticheat_driver_hint();
+        const std::wstring reason = (primary_err != 0)
+            ? format_etw_banner_reason(primary_err, is_elev, ac_hint)
+            : std::wstring(i18n::tr(i18n::StrId::Unknown));
+        g_degraded_banner_active = true;
+        g_degraded_banner_text = i18n::tr_fmt(
+            i18n::StrId::BannerCaptureFailedFmt,
+            {reason});
         return;
     }
 
@@ -822,26 +931,45 @@ static void sync_degraded_banner_from_controller(GuiSessionState state) {
         (g_controller && g_controller->session_degraded_user()) ||
         (state == GuiSessionState::DEGRADED_KERNEL_ONLY);
 
-    if (show_kernel_deg) {
+    const bool show_prewarm_err =
+        (state == GuiSessionState::IDLE && g_controller && !g_controller->last_start_failed() && g_controller->prewarm_failed());
+
+    if (show_prewarm_err) {
+        const uint32_t uerr = g_controller->prewarm_user_error();
+        const uint32_t kerr = g_controller->prewarm_kernel_error();
+        const uint32_t primary_err = (uerr != 0) ? uerr : kerr;
+        const bool is_elev = is_running_as_admin();
+        const std::string ac_hint = g_controller->prewarm_anticheat_driver_hint();
+        const std::wstring reason = (primary_err != 0)
+            ? format_etw_banner_reason(primary_err, is_elev, ac_hint)
+            : std::wstring(i18n::tr(i18n::StrId::Unknown));
+        g_degraded_banner_active = true;
+        g_degraded_banner_text = i18n::tr_fmt(
+            i18n::StrId::BannerPrewarmUnavailableFmt,
+            {reason});
+    } else if (show_kernel_deg) {
         const uint32_t kerr = g_controller ? g_controller->last_kernel_start_error() : 0;
-        const wchar_t* disabled_list = stuttometer::is_full_provider_tier(g_settings_config.provider_tier)
-            ? L"DPC/ISR, Disk, CSwitch, Page Fault disabled."
-            : L"DPC/ISR, Disk, Page Fault disabled.";
+        const bool is_elev = g_controller ? g_controller->last_start_was_elevated() : true;
+        const std::string ac_hint = g_controller ? g_controller->last_anticheat_driver_hint() : std::string{};
         g_degraded_banner_active = true;
         if (kerr != 0) {
-            g_degraded_banner_text = L"Kernel ETW inactive (" + format_etw_banner_reason(kerr) +
-                L") - " + disabled_list;
+            g_degraded_banner_text = i18n::tr_fmt(
+                i18n::StrId::BannerKernelInactiveFmt,
+                {format_etw_banner_reason(kerr, is_elev, ac_hint)});
         } else {
-            g_degraded_banner_text = L"Kernel ETW consumer stopped unexpectedly - " + std::wstring(disabled_list);
+            g_degraded_banner_text = std::wstring(i18n::tr(i18n::StrId::LogKernelDegraded));
         }
     } else if (show_user_deg) {
         const uint32_t uerr = g_controller ? g_controller->last_user_start_error() : 0;
+        const bool is_elev = g_controller ? g_controller->last_start_was_elevated() : true;
+        const std::string ac_hint = g_controller ? g_controller->last_anticheat_driver_hint() : std::string{};
         g_degraded_banner_active = true;
         if (uerr != 0) {
-            g_degraded_banner_text = L"User ETW inactive (" + format_etw_banner_reason(uerr) +
-                L") - DXGI Present, Audio, DxgKrnl, DWM disabled.";
+            g_degraded_banner_text = i18n::tr_fmt(
+                i18n::StrId::BannerUserInactiveFmt,
+                {format_etw_banner_reason(uerr, is_elev, ac_hint)});
         } else {
-            g_degraded_banner_text = L"User ETW consumer stopped unexpectedly - DXGI Present, Audio, DxgKrnl, DWM disabled.";
+            g_degraded_banner_text = std::wstring(i18n::tr(i18n::StrId::LogUserDegraded));
         }
     } else {
         g_degraded_banner_active = false;
@@ -853,17 +981,38 @@ static void update_session_ui_state(GuiSessionState state) {
     GuiSessionState prev_state = g_current_session_state;
     g_current_session_state = state;
 
+    const bool startup_failed = (state == GuiSessionState::IDLE &&
+                                 prev_state == GuiSessionState::STARTING &&
+                                 !g_session_ever_running);
+
+    if (state == GuiSessionState::STARTING) {
+        g_session_ever_running = false;
+    } else if (state == GuiSessionState::RUNNING ||
+               state == GuiSessionState::DEGRADED_USER_ONLY ||
+               state == GuiSessionState::DEGRADED_KERNEL_ONLY) {
+        g_session_ever_running = true;
+    }
+
     // Play non-blocking synthesized audible confirmation cue if sound cues are enabled
     if (g_sound_cues_enabled) {
         if ((state == GuiSessionState::RUNNING || state == GuiSessionState::DEGRADED_USER_ONLY || state == GuiSessionState::DEGRADED_KERNEL_ONLY) &&
             (prev_state == GuiSessionState::IDLE || prev_state == GuiSessionState::STARTING)) {
             play_capture_sound(true);
-        } else if (state == GuiSessionState::IDLE && prev_state != GuiSessionState::IDLE) {
+        } else if (state == GuiSessionState::IDLE && prev_state != GuiSessionState::IDLE && !startup_failed) {
             play_capture_sound(false);
         }
     }
 
-    if (state == GuiSessionState::STARTING || state == GuiSessionState::RUNNING || state == GuiSessionState::DEGRADED_USER_ONLY || state == GuiSessionState::DEGRADED_KERNEL_ONLY) {
+    if (state == GuiSessionState::STARTING) {
+        // Always reset per-capture counters when entering STARTING (including rapid Stop -> Start).
+        g_capture_start_tick = GetTickCount64();
+        g_capture_elapsed_seconds = 0;
+        g_session_stutter_count = 0;
+        g_session_audio_count = 0;
+        g_session_ever_running = false;
+        reset_osd_aggregation_state();
+        update_metrics_text();
+    } else if (state == GuiSessionState::RUNNING || state == GuiSessionState::DEGRADED_USER_ONLY || state == GuiSessionState::DEGRADED_KERNEL_ONLY) {
         if (g_capture_start_tick == 0) {
             g_capture_start_tick = GetTickCount64();
             g_capture_elapsed_seconds = 0;
@@ -873,13 +1022,18 @@ static void update_session_ui_state(GuiSessionState state) {
             update_metrics_text();
         }
     } else if (state == GuiSessionState::IDLE || state == GuiSessionState::STOPPING) {
-        // If capture was manually stopped while actively attached, latch playtime
-        if (g_target_attach_tick != 0) {
-            g_capture_elapsed_seconds = (GetTickCount64() - g_target_attach_tick) / 1000;
+        if (!startup_failed) {
+            // If capture was manually stopped while actively attached, latch playtime
+            if (g_target_attach_tick != 0) {
+                g_capture_elapsed_seconds = (GetTickCount64() - g_target_attach_tick) / 1000;
+                g_target_attach_tick = 0;
+            } else if (g_capture_start_tick != 0 && g_capture_elapsed_seconds == 0 && g_armed_target_name.empty()) {
+                // System-wide ("All Processes") manual stop: latch from session start
+                g_capture_elapsed_seconds = (GetTickCount64() - g_capture_start_tick) / 1000;
+            }
+        } else {
             g_target_attach_tick = 0;
-        } else if (g_capture_start_tick != 0 && g_capture_elapsed_seconds == 0 && g_armed_target_name.empty()) {
-            // System-wide ("All Processes") manual stop: latch from session start
-            g_capture_elapsed_seconds = (GetTickCount64() - g_capture_start_tick) / 1000;
+            g_capture_elapsed_seconds = 0;
         }
         g_capture_start_tick = 0;
         reset_osd_aggregation_state();
@@ -895,6 +1049,7 @@ static void update_session_ui_state(GuiSessionState state) {
         g_is_target_waiting = false;
         g_target_attach_tick = 0;
         g_armed_target_name.clear();
+        g_session_ever_running = false;
     }
 
     const bool prev_banner_active = g_degraded_banner_active;
@@ -907,15 +1062,6 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, TRUE);
             EnableWindow(g_h_combo_process, TRUE);
             EnableWindow(g_h_btn_browse_target, TRUE);
-            if (!g_stutters.empty() || g_capture_elapsed_seconds > 0) {
-                g_status_text = g_degraded_banner_active
-                    ? L"IDLE (Session Complete - Degraded)"
-                    : L"IDLE (Session Complete)";
-            } else {
-                g_status_text = g_degraded_banner_active
-                    ? L"IDLE (Ready - Last session degraded)"
-                    : L"IDLE (Ready to monitor)";
-            }
             break;
 
         case GuiSessionState::STARTING:
@@ -924,37 +1070,17 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"Starting Trace Sessions...";
             break;
 
         case GuiSessionState::RUNNING:
+        case GuiSessionState::DEGRADED_USER_ONLY:
+        case GuiSessionState::DEGRADED_KERNEL_ONLY:
             EnableWindow(g_h_btn_start, FALSE);
             EnableWindow(g_h_btn_stop, TRUE);
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"CAPTURING (Kernel + User Active)";
             break;
-
-        case GuiSessionState::DEGRADED_USER_ONLY: {
-            EnableWindow(g_h_btn_start, FALSE);
-            EnableWindow(g_h_btn_stop, TRUE);
-            EnableWindow(g_h_btn_settings, FALSE);
-            EnableWindow(g_h_combo_process, FALSE);
-            EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (User-Only - No Kernel ETW)";
-            break;
-        }
-
-        case GuiSessionState::DEGRADED_KERNEL_ONLY: {
-            EnableWindow(g_h_btn_start, FALSE);
-            EnableWindow(g_h_btn_stop, TRUE);
-            EnableWindow(g_h_btn_settings, FALSE);
-            EnableWindow(g_h_combo_process, FALSE);
-            EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"DEGRADED (Kernel-Only - No User ETW)";
-            break;
-        }
 
         case GuiSessionState::STOPPING:
             EnableWindow(g_h_btn_start, FALSE);
@@ -962,16 +1088,10 @@ static void update_session_ui_state(GuiSessionState state) {
             EnableWindow(g_h_btn_settings, FALSE);
             EnableWindow(g_h_combo_process, FALSE);
             EnableWindow(g_h_btn_browse_target, FALSE);
-            g_status_text = L"Stopping Trace Sessions...";
             break;
     }
 
-    if (g_is_target_waiting && state != GuiSessionState::STOPPING) {
-        std::wstring armed_w = !g_armed_target_name.empty()
-            ? utf8_to_wstring(g_armed_target_name)
-            : (!g_browsed_target_process_name.empty() ? utf8_to_wstring(g_browsed_target_process_name) : L"target");
-        g_status_text = L"WAITING (Armed for " + armed_w + L")" + (g_degraded_banner_active ? L" [DEGRADED]" : L"");
-    }
+    refresh_status_text_for_state(state);
 
     if (prev_banner_active != g_degraded_banner_active && g_hwnd_main) {
         relayout_main_window();
@@ -1002,7 +1122,9 @@ static void auto_fit_listview_columns(HWND hList, int list_width) {
     const int col_conf_w   = scale_dpi(90);
 
     int total_fixed = col_id_w + col_time_w + col_proc_w + col_trig_w + col_dur_w + col_conf_w;
-    int scrollbar_w = GetSystemMetrics(SM_CXVSCROLL);
+    UINT list_dpi = GetDpiForWindow(hList);
+    if (list_dpi == 0) list_dpi = g_current_dpi ? g_current_dpi : 96;
+    int scrollbar_w = GetSystemMetricsForDpi(SM_CXVSCROLL, list_dpi);
     int col_diag_w = std::max(scale_dpi(200), list_width - total_fixed - scrollbar_w - scale_dpi(4));
 
     ListView_SetColumnWidth(hList, 0, col_id_w);
@@ -1029,7 +1151,7 @@ static void layout_controls(HWND hwnd, int width, int height) {
     const int ctrl_y = (hdr_h - ctrl_h) / 2;
 
     int x = margin;
-    const int lbl_target_w = scale_dpi(46);
+    const int lbl_target_w = (std::max)(scale_dpi(46), measure_ui_bold_text_width(hwnd, i18n::tr(i18n::StrId::LblTargetProcess), 46));
     const int combo_proc_w = scale_dpi(210);
     const int btn_browse_w = scale_dpi(70);
 
@@ -1064,7 +1186,7 @@ static void layout_controls(HWND hwnd, int width, int height) {
 
     const int mode_w = get_trigger_mode_text_width(hwnd);
     const int combo_filter_w = scale_dpi(160);
-    const int lbl_sev_w = scale_dpi(40);
+    const int lbl_sev_w = (std::max)(scale_dpi(40), measure_ui_bold_text_width(hwnd, i18n::tr(i18n::StrId::LblSeverityFilter), 40));
     const int sev_combo_x = width - margin - mode_w - scale_dpi(14) - combo_filter_w;
     const int sev_lbl_x = sev_combo_x - scale_dpi(6) - lbl_sev_w;
     MoveWindow(g_h_lbl_sev_filter, sev_lbl_x, act_y + scale_dpi(1), lbl_sev_w, ctrl_h, TRUE);
@@ -1164,21 +1286,21 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             g_controller = std::make_unique<GuiController>(hwnd);
 
             // Header Settings Button
-            g_h_btn_settings = CreateWindowExW(0, L"BUTTON", L"Settings", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
+            g_h_btn_settings = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnSettings).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SETTINGS, NULL, NULL);
             SetPropW(g_h_btn_settings, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SendMessageW(g_h_btn_settings, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetPropW(g_h_btn_settings, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SetWindowSubclass(g_h_btn_settings, DarkButtonSubclassProc, IDC_BTN_SETTINGS, 0);
 
             // Header Session Summary Button
-            g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", L"Session Summary", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
+            g_h_btn_session_summary = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnBenchmark).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_SESSION_SUMMARY, NULL, NULL);
             SetPropW(g_h_btn_session_summary, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SetPropW(g_h_btn_session_summary, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_session_summary, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_session_summary, DarkButtonSubclassProc, IDC_BTN_SESSION_SUMMARY, 0);
 
             // Configuration Controls
-            g_h_lbl_target = CreateWindowExW(0, L"STATIC", L"Target:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_target = CreateWindowExW(0, L"STATIC", i18n::tr(i18n::StrId::LblTargetProcess).data(), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_target);
 
@@ -1192,26 +1314,26 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SetWindowSubclass(g_h_combo_process, DarkComboSubclassProc, 0, 0);
 
             // Browse Target Button
-            g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", L"Browse", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
+            g_h_btn_browse_target = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::Browse).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_BROWSE_TARGET, NULL, NULL);
             SetPropW(g_h_btn_browse_target, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             SetPropW(g_h_btn_browse_target, L"OnHeader", reinterpret_cast<HANDLE>(1));
             SendMessageW(g_h_btn_browse_target, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             SetWindowSubclass(g_h_btn_browse_target, DarkButtonSubclassProc, IDC_BTN_BROWSE_TARGET, 0);
 
             // Action Buttons
-            g_h_btn_start = CreateWindowExW(0, L"BUTTON", L"Start", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_START, NULL, NULL);
+            g_h_btn_start = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnStart).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_START, NULL, NULL);
             SetPropW(g_h_btn_start, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::PrimaryEmerald));
 
-            g_h_btn_stop = CreateWindowExW(0, L"BUTTON", L"Stop", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_STOP, NULL, NULL);
+            g_h_btn_stop = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnStop).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_STOP, NULL, NULL);
             SetPropW(g_h_btn_stop, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::DangerRed));
             EnableWindow(g_h_btn_stop, FALSE);
 
-            g_h_btn_clear = CreateWindowExW(0, L"BUTTON", L"Clear", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLEAR, NULL, NULL);
+            g_h_btn_clear = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnClear).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_CLEAR, NULL, NULL);
             SetPropW(g_h_btn_clear, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::SecondarySlate));
             EnableWindow(g_h_btn_clear, FALSE);
 
             // Severity Filter Combobox (Positioned on Configuration Card)
-            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", L"Show:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
+            g_h_lbl_sev_filter = CreateWindowExW(0, L"STATIC", i18n::tr(i18n::StrId::LblSeverityFilter).data(), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd, NULL, NULL, NULL);
             SendMessageW(g_h_lbl_sev_filter, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
             apply_control_dark_theme(g_h_lbl_sev_filter);
 
@@ -1219,9 +1341,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             SendMessageW(g_h_combo_sev_filter, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)-1, (LPARAM)scale_dpi(20));
             SendMessageW(g_h_combo_sev_filter, CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)scale_dpi(22));
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"All Events");
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"Noticeable & Severe");
-            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)L"Severe Only");
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)i18n::tr(i18n::StrId::FilterAll).data());
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)i18n::tr(i18n::StrId::FilterWarningDanger).data());
+            SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)i18n::tr(i18n::StrId::FilterDangerOnly).data());
             int sev_idx = 1;
             if (g_settings_config.list_severity_filter == ReportSeverity::ALL) sev_idx = 0;
             else if (g_settings_config.list_severity_filter == ReportSeverity::DANGER) sev_idx = 2;
@@ -1246,22 +1368,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             }
 
             // Inspector Header Action Buttons
-            g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", L"Copy Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
+            g_h_btn_copy_card = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnCopyCard).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_CARD, NULL, NULL);
             SetPropW(g_h_btn_copy_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_copy_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy_card, FALSE);
 
-            g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", L"Export Card", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
+            g_h_btn_export_card = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnExportCard).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_CARD, NULL, NULL);
             SetPropW(g_h_btn_export_card, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_export_card, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export_card, FALSE);
 
-            g_h_btn_copy = CreateWindowExW(0, L"BUTTON", L"Copy JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
+            g_h_btn_copy = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnCopyJson).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_COPY_JSON, NULL, NULL);
             SetPropW(g_h_btn_copy, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_copy, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_copy, FALSE);
 
-            g_h_btn_export = CreateWindowExW(0, L"BUTTON", L"Export JSON", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
+            g_h_btn_export = CreateWindowExW(0, L"BUTTON", i18n::tr(i18n::StrId::BtnExportJson).data(), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_BTN_EXPORT_JSON, NULL, NULL);
             SetPropW(g_h_btn_export, L"BtnStyle", reinterpret_cast<HANDLE>(BtnStyle::QuickAction));
             SetPropW(g_h_btn_export, L"OnHeader", reinterpret_cast<HANDLE>(1));
             EnableWindow(g_h_btn_export, FALSE);
@@ -1299,31 +1421,32 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             struct ColumnDef {
                 int fmt;
                 int width_px;
-                wchar_t title[32]; // Fixed stack buffer bounds column names at compile time with zero heap allocation
+                std::wstring_view title;
             };
             ColumnDef cols[] = {
                 { LVCFMT_CENTER, scale_dpi(42),  L"#" },
-                { LVCFMT_LEFT,   scale_dpi(105), L"Time (UTC)" },
-                { LVCFMT_LEFT,   scale_dpi(145), L"Target Process" },
-                { LVCFMT_LEFT,   scale_dpi(175), L"Trigger Reason" },
-                { LVCFMT_LEFT,   scale_dpi(105), L"Duration" },
-                { LVCFMT_LEFT,   scale_dpi(280), L"Primary Culprit / Hypothesis" },
-                { LVCFMT_LEFT,   scale_dpi(90),  L"Confidence" }
+                { LVCFMT_LEFT,   scale_dpi(105), i18n::tr(i18n::StrId::ColTime) },
+                { LVCFMT_LEFT,   scale_dpi(145), i18n::tr(i18n::StrId::ColProcess) },
+                { LVCFMT_LEFT,   scale_dpi(175), i18n::tr(i18n::StrId::ColReason) },
+                { LVCFMT_LEFT,   scale_dpi(105), i18n::tr(i18n::StrId::ColDuration) },
+                { LVCFMT_LEFT,   scale_dpi(280), i18n::tr(i18n::StrId::ColHypothesis) },
+                { LVCFMT_LEFT,   scale_dpi(90),  i18n::tr(i18n::StrId::ColConfidence) }
             };
 
             for (size_t i = 0; i < std::size(cols); ++i) {
+                std::wstring title_buf(cols[i].title);
                 LVCOLUMNW col{};
                 col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
                 col.fmt = cols[i].fmt;
                 col.cx = cols[i].width_px;
-                col.pszText = cols[i].title; // Stack-local wchar_t[] matches LPWSTR directly with zero casts
+                col.pszText = title_buf.data();
                 ListView_InsertColumn(g_h_list_stutters, static_cast<int>(i), &col);
             }
 
             // Inspector Multi-line Viewer (Clean High-Contrast Monospace Dark Pane)
             g_h_edit_inspector = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)IDC_EDIT_INSPECTOR, NULL, NULL);
             SendMessageW(g_h_edit_inspector, WM_SETFONT, (WPARAM)g_font_mono, TRUE);
-            SendMessageW(g_h_edit_inspector, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
+            SendMessageW(g_h_edit_inspector, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(scale_dpi(10), scale_dpi(10)));
             apply_control_dark_theme(g_h_edit_inspector);
             SetWindowSubclass(g_h_edit_inspector, ReportInspectorSubclassProc, IDC_EDIT_INSPECTOR, 0);
 
@@ -1342,6 +1465,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             layout_controls(hwnd, init_rc.right, init_rc.bottom);
 
             update_inspector(-1);
+            g_controller->apply_prewarm_policy_async(
+                g_settings_config.prewarm_etw_sessions,
+                !stuttometer::is_minimal_provider_tier(g_settings_config.provider_tier));
             g_controller->enumerate_graphical_processes_async();
             return 0;
         }
@@ -1454,12 +1580,12 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 SetBkMode(mem_dc, TRANSPARENT);
                 SelectObject(mem_dc, g_font_ui_bold);
 
-                std::wstring insp_label = L"Diagnostic Report Inspector";
+                std::wstring insp_label(i18n::tr(i18n::StrId::InspectorHeaderTitle));
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
                     const auto& hdr_rec = g_stutters[g_selected_stutter_index];
                     const bool hdr_redacted = g_settings_config.redact || (hdr_rec.report && hdr_rec.report->redacted);
-                    const std::string& hdr_proc = hdr_redacted ? std::string("Process_REDACTED") : hdr_rec.process_name;
-                    insp_label = L"Event #" + std::to_wstring(hdr_rec.id) + L" - " + utf8_to_wstring(hdr_proc);
+                    const std::wstring hdr_proc = hdr_redacted ? L"Process_REDACTED" : localized_process_name(hdr_rec);
+                    insp_label = i18n::tr_fmt(i18n::StrId::InspectorEventTitleFmt, {std::to_wstring(hdr_rec.id), hdr_proc});
                 }
 
                 // Calculate action buttons start boundary matching layout_controls (4 buttons x 96px + gaps)
@@ -1469,21 +1595,25 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 if (g_selected_stutter_index >= 0 && g_selected_stutter_index < static_cast<int>(g_stutters.size())) {
                     const auto& rec = g_stutters[g_selected_stutter_index];
-                    std::wstring tag_text = utf8_to_wstring(attribution_to_string(rec.report ? rec.report->attribution : AttributionTag::UNKNOWN));
-                    COLORREF tag_color = get_attribution_color(rec.report ? rec.report->attribution : AttributionTag::UNKNOWN);
+                    const AttributionTag rec_attr = rec.report ? rec.report->attribution : AttributionTag::UNKNOWN;
+                    std::wstring tag_text = attribution_display_label(rec_attr);
+                    COLORREF tag_color = get_attribution_color(rec_attr);
 
-                    wchar_t conf_text[32];
-                    swprintf_s(conf_text, L"%.1f%% Conf", rec.confidence * 100.0);
+                    wchar_t conf_num[32]{};
+                    swprintf_s(conf_num, L"%.1f", rec.confidence * 100.0);
+                    std::wstring conf_text = i18n::tr_fmt(i18n::StrId::InspectorConfBadgeFmt, {conf_num});
                     COLORREF conf_color = COLOR_TEXT_LABEL;
 
-                    std::wstring frames_text = std::to_wstring(rec.report ? rec.report->frame_timeline.size() : 0) + L" Frames";
+                    std::wstring frames_text = i18n::tr_fmt(
+                        i18n::StrId::InspectorFramesBadgeFmt,
+                        {std::to_wstring(rec.report ? rec.report->frame_timeline.size() : 0)});
 
                     RECT rc_calc{};
                     DrawTextW(mem_dc, tag_text.c_str(), -1, &rc_calc, DT_CALCRECT | DT_SINGLELINE);
                     int w_tag = (rc_calc.right - rc_calc.left) + scale_dpi(16);
 
                     rc_calc = {0, 0, 0, 0};
-                    DrawTextW(mem_dc, conf_text, -1, &rc_calc, DT_CALCRECT | DT_SINGLELINE);
+                    DrawTextW(mem_dc, conf_text.c_str(), -1, &rc_calc, DT_CALCRECT | DT_SINGLELINE);
                     int w_conf = (rc_calc.right - rc_calc.left) + scale_dpi(16);
 
                     rc_calc = {0, 0, 0, 0};
@@ -1509,7 +1639,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     RECT b_conf_rc = { cur_bx, badge_y, cur_bx + w_conf, badge_y + badge_h };
                     RoundRect(mem_dc, b_conf_rc.left, b_conf_rc.top, b_conf_rc.right, b_conf_rc.bottom, scale_dpi(4), scale_dpi(4));
                     SetTextColor(mem_dc, conf_color);
-                    DrawTextW(mem_dc, conf_text, -1, &b_conf_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(mem_dc, conf_text.c_str(), -1, &b_conf_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     cur_bx += w_conf + gap_b;
 
                     RECT b_tag_rc = { cur_bx, badge_y, cur_bx + w_tag, badge_y + badge_h };
@@ -1607,9 +1737,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             switch (wmId) {
                 case IDC_BTN_SESSION_SUMMARY: {
                     if (g_controller) {
-                        ShowBenchmarkView(hwnd, g_controller->get_session_benchmark(), g_settings_config.redact, []() {
-                            return g_controller && g_controller->is_capturing();
-                        });
+                        ShowBenchmarkView(
+                            hwnd,
+                            g_controller->get_session_benchmark(),
+                            g_settings_config.redact,
+                            []() {
+                                return g_controller && g_controller->is_capturing();
+                            },
+                            []() {
+                                clear_stutter_history();
+                            });
                         if (!IsWindow(hwnd)) return 0;
                     }
                     break;
@@ -1617,8 +1754,17 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 case IDC_BTN_SETTINGS: {
                     if (g_controller && g_controller->is_busy()) break;
+                    const bool prev_prewarm = g_settings_config.prewarm_etw_sessions;
+                    const std::string prev_tier = g_settings_config.provider_tier;
                     ShowSettingsDialog(hwnd);
                     if (!IsWindow(hwnd)) return 0;
+                    if (g_controller &&
+                        (prev_prewarm != g_settings_config.prewarm_etw_sessions ||
+                         prev_tier != g_settings_config.provider_tier)) {
+                        g_controller->apply_prewarm_policy_async(
+                            g_settings_config.prewarm_etw_sessions,
+                            !stuttometer::is_minimal_provider_tier(g_settings_config.provider_tier));
+                    }
                     update_severity_filter_tooltip();
                     if (g_h_sev_tooltip) {
                         SendMessageW(g_h_sev_tooltip, TTM_SETMAXTIPWIDTH, 0, static_cast<LPARAM>(scale_dpi(360)));
@@ -1631,9 +1777,10 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
                 case IDC_BTN_START: {
                     auto cfg = read_gui_config();
-                    latch_armed_target(cfg);
-                    if (!g_controller->start_session_async(cfg)) {
-                        MessageBoxW(hwnd, L"Capture session is already active or starting.", L"Capture Notice", MB_OK | MB_ICONINFORMATION);
+                    if (g_controller->start_session_async(cfg)) {
+                        latch_armed_target(cfg);
+                    } else {
+                        MessageBoxW(hwnd, i18n::tr(i18n::StrId::MsgCaptureAlreadyActive).data(), i18n::tr(i18n::StrId::MsgCaptureNoticeTitle).data(), MB_OK | MB_ICONINFORMATION);
                     }
                     break;
                 }
@@ -1678,11 +1825,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                             pDlg->SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
                         }
                         COMDLG_FILTERSPEC filters[] = {
-                            { L"Executable files (*.exe)", L"*.exe" },
-                            { L"All files (*.*)", L"*.*" }
+                            { i18n::tr(i18n::StrId::BrowseExeFilter).data(), L"*.exe" },
+                            { i18n::tr(i18n::StrId::BrowseAllFilter).data(), L"*.*" }
                         };
                         pDlg->SetFileTypes(ARRAYSIZE(filters), filters);
-                        pDlg->SetTitle(L"Select Target Executable");
+                        pDlg->SetTitle(i18n::tr(i18n::StrId::BrowseTargetTitle).data());
 
                         struct BrowseDialogGuard {
                             bool& flag;
@@ -1863,7 +2010,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                             return CDRF_NOTIFYITEMDRAW;
 
                         case CDDS_ITEMPREPAINT:
-                            // Attribution stripe removed — no POSTPAINT notification requested.
+                            // Attribution stripe removed - no POSTPAINT notification requested.
                             return CDRF_NOTIFYSUBITEMDRAW;
 
                         case CDDS_SUBITEM | CDDS_ITEMPREPAINT: {
@@ -1898,22 +2045,22 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         case WM_TIMER: {
             if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_copy)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_copy, L"Copy JSON");
+                SetWindowTextW(g_h_btn_copy, i18n::tr(i18n::StrId::BtnCopyJson).data());
                 InvalidateRect(g_h_btn_copy, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_copy_card)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_copy_card, L"Copy Card");
+                SetWindowTextW(g_h_btn_copy_card, i18n::tr(i18n::StrId::BtnCopyCard).data());
                 InvalidateRect(g_h_btn_copy_card, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_export)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_export, L"Export JSON");
+                SetWindowTextW(g_h_btn_export, i18n::tr(i18n::StrId::BtnExportJson).data());
                 InvalidateRect(g_h_btn_export, NULL, TRUE);
                 return 0;
             } else if (wParam == reinterpret_cast<UINT_PTR>(g_h_btn_export_card)) {
                 KillTimer(hwnd, wParam);
-                SetWindowTextW(g_h_btn_export_card, L"Export Card");
+                SetWindowTextW(g_h_btn_export_card, i18n::tr(i18n::StrId::BtnExportCard).data());
                 InvalidateRect(g_h_btn_export_card, NULL, TRUE);
                 return 0;
             }
@@ -1973,8 +2120,9 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                 auto cur_state = g_controller->current_state();
                 if (cur_state == GuiSessionState::IDLE) {
                     auto cfg = read_gui_config();
-                    latch_armed_target(cfg);
-                    g_controller->start_session_async(cfg);
+                    if (g_controller->start_session_async(cfg)) {
+                        latch_armed_target(cfg);
+                    }
                 } else if (g_controller->is_capturing()) {
                     g_controller->stop_session_async();
                 }
@@ -1984,11 +2132,132 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 
         // Custom Stuttometer Notifications
         case WM_STUTTO_STATE_CHANGE: {
-            const auto state = g_controller
-                ? g_controller->current_state()
-                : static_cast<GuiSessionState>(wParam);
+            // Dispatch sequentially using wParam so rapid Stop -> Start coalescing never skips STARTING.
+            const auto state = static_cast<GuiSessionState>(wParam);
             update_session_ui_state(state);
             return 0;
+        }
+
+        case WM_STUTTO_LANGUAGE_CHANGED: {
+            UINT main_dpi = GetDpiForWindow(hwnd);
+            if (main_dpi == 0) main_dpi = 96;
+            create_theme_fonts(main_dpi);
+            apply_fonts_to_main_controls();
+
+            if (g_h_lbl_target) SetWindowTextW(g_h_lbl_target, i18n::tr(i18n::StrId::LblTargetProcess).data());
+            if (g_h_lbl_sev_filter) SetWindowTextW(g_h_lbl_sev_filter, i18n::tr(i18n::StrId::LblSeverityFilter).data());
+            if (g_h_btn_settings) SetWindowTextW(g_h_btn_settings, i18n::tr(i18n::StrId::BtnSettings).data());
+            if (g_h_btn_session_summary) SetWindowTextW(g_h_btn_session_summary, i18n::tr(i18n::StrId::BtnBenchmark).data());
+            if (g_h_btn_browse_target) SetWindowTextW(g_h_btn_browse_target, i18n::tr(i18n::StrId::Browse).data());
+            if (g_h_btn_start) SetWindowTextW(g_h_btn_start, i18n::tr(i18n::StrId::BtnStart).data());
+            if (g_h_btn_stop) SetWindowTextW(g_h_btn_stop, i18n::tr(i18n::StrId::BtnStop).data());
+            if (g_h_btn_clear) SetWindowTextW(g_h_btn_clear, i18n::tr(i18n::StrId::BtnClear).data());
+            if (g_h_btn_export) { KillTimer(hwnd, reinterpret_cast<UINT_PTR>(g_h_btn_export)); SetWindowTextW(g_h_btn_export, i18n::tr(i18n::StrId::BtnExportJson).data()); }
+            if (g_h_btn_copy) { KillTimer(hwnd, reinterpret_cast<UINT_PTR>(g_h_btn_copy)); SetWindowTextW(g_h_btn_copy, i18n::tr(i18n::StrId::BtnCopyJson).data()); }
+            if (g_h_btn_copy_card) { KillTimer(hwnd, reinterpret_cast<UINT_PTR>(g_h_btn_copy_card)); SetWindowTextW(g_h_btn_copy_card, i18n::tr(i18n::StrId::BtnCopyCard).data()); }
+            if (g_h_btn_export_card) { KillTimer(hwnd, reinterpret_cast<UINT_PTR>(g_h_btn_export_card)); SetWindowTextW(g_h_btn_export_card, i18n::tr(i18n::StrId::BtnExportCard).data()); }
+
+            if (g_h_combo_sev_filter) {
+                const int cur_sev = static_cast<int>(SendMessageW(g_h_combo_sev_filter, CB_GETCURSEL, 0, 0));
+                SendMessageW(g_h_combo_sev_filter, CB_RESETCONTENT, 0, 0);
+                SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)i18n::tr(i18n::StrId::FilterAll).data());
+                SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)i18n::tr(i18n::StrId::FilterWarningDanger).data());
+                SendMessageW(g_h_combo_sev_filter, CB_ADDSTRING, 0, (LPARAM)i18n::tr(i18n::StrId::FilterDangerOnly).data());
+                SendMessageW(g_h_combo_sev_filter, CB_SETCURSEL, (cur_sev >= 0 && cur_sev <= 2) ? cur_sev : 1, 0);
+            }
+
+            if (g_h_combo_process) {
+                const int cur_proc = static_cast<int>(SendMessageW(g_h_combo_process, CB_GETCURSEL, 0, 0));
+                if (SendMessageW(g_h_combo_process, CB_GETCOUNT, 0, 0) > 0) {
+                    const LPARAM item0_data = SendMessageW(g_h_combo_process, CB_GETITEMDATA, 0, 0);
+                    SendMessageW(g_h_combo_process, CB_DELETESTRING, 0, 0);
+                    const int idx = static_cast<int>(SendMessageW(
+                        g_h_combo_process, CB_INSERTSTRING, 0,
+                        (LPARAM)i18n::tr(i18n::StrId::ProcessAllSystemWide).data()));
+                    if (idx >= 0) {
+                        SendMessageW(g_h_combo_process, CB_SETITEMDATA, idx, item0_data);
+                    }
+                    if (cur_proc == 0) {
+                        SendMessageW(g_h_combo_process, CB_SETCURSEL, 0, 0);
+                    }
+                }
+            }
+
+            if (g_h_list_stutters) {
+                const std::wstring_view col_titles[] = {
+                    L"#",
+                    i18n::tr(i18n::StrId::ColTime),
+                    i18n::tr(i18n::StrId::ColProcess),
+                    i18n::tr(i18n::StrId::ColReason),
+                    i18n::tr(i18n::StrId::ColDuration),
+                    i18n::tr(i18n::StrId::ColHypothesis),
+                    i18n::tr(i18n::StrId::ColConfidence)
+                };
+                for (int ci = 0; ci < 7; ++ci) {
+                    std::wstring title(col_titles[ci]);
+                    LVCOLUMNW col{};
+                    col.mask = LVCF_TEXT;
+                    col.pszText = title.data();
+                    ListView_SetColumn(g_h_list_stutters, ci, &col);
+                }
+                const int item_count = ListView_GetItemCount(g_h_list_stutters);
+                for (int i = 0; i < item_count; ++i) {
+                    LVITEMW lvi{};
+                    lvi.mask = LVIF_PARAM;
+                    lvi.iItem = i;
+                    if (!ListView_GetItem(g_h_list_stutters, &lvi)) continue;
+                    const uint32_t id = static_cast<uint32_t>(lvi.lParam);
+                    for (const auto& rec : g_stutters) {
+                        if (rec.id == id) {
+                            const bool effective_redact = g_settings_config.redact || (rec.report && rec.report->redacted);
+                            std::wstring w_proc = effective_redact ? L"[REDACTED]" : localized_process_name(rec);
+                            std::wstring w_trig = localized_trigger_label(rec);
+                            std::wstring w_dur;
+                            if (rec.report && rec.report->trigger.source == TriggerSource::AUDIO_GLITCH) {
+                                w_dur = i18n::tr_fmt(i18n::StrId::GlitchCountFmt, {std::to_wstring(rec.report->trigger.glitch_count)});
+                            } else {
+                                std::wostringstream oss_dur;
+                                oss_dur << std::fixed << std::setprecision(1) << rec.duration_ms << L" ms";
+                                w_dur = oss_dur.str();
+                            }
+                            std::wstring w_diag = localized_hypothesis_label(rec.top_hypothesis);
+                            ListView_SetItemText(g_h_list_stutters, i, 2, w_proc.data());
+                            ListView_SetItemText(g_h_list_stutters, i, 3, w_trig.data());
+                            ListView_SetItemText(g_h_list_stutters, i, 4, w_dur.data());
+                            ListView_SetItemText(g_h_list_stutters, i, 5, w_diag.data());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            update_metrics_text();
+            update_severity_filter_tooltip();
+            sync_degraded_banner_from_controller(g_current_session_state);
+            refresh_status_text_for_state(g_current_session_state);
+            update_inspector(g_selected_stutter_index);
+            relayout_main_window();
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            return 0;
+        }
+
+        case WM_STUTTO_PREWARM_STATUS: {
+            const bool prev_banner = g_degraded_banner_active;
+            sync_degraded_banner_from_controller(g_current_session_state);
+            if (prev_banner != g_degraded_banner_active || g_degraded_banner_active) {
+                relayout_main_window();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_POWERBROADCAST: {
+            if ((wParam == PBT_APMRESUMESUSPEND || wParam == PBT_APMRESUMEAUTOMATIC) &&
+                g_controller && !g_controller->is_busy() && g_settings_config.prewarm_etw_sessions) {
+                g_controller->apply_prewarm_policy_async(
+                    true, !stuttometer::is_minimal_provider_tier(g_settings_config.provider_tier));
+            }
+            return DefWindowProcW(hwnd, uMsg, wParam, lParam);
         }
 
         case WM_STUTTO_TRIGGER: {
@@ -2000,7 +2269,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
                     const double vblank_ref = (report->hardware_vblank_ms > 0.0)
                         ? report->hardware_vblank_ms
                         : report->present_threshold_ms;
-                    const auto sev = stuttometer::classify_severity(report->trigger, vblank_ref);
+                    const auto sev = stuttometer::classify_severity(report->trigger, vblank_ref, report->configured_warn_ratio);
                     if (stuttometer::meets_min_severity(sev, g_settings_config.min_osd_severity)) {
                         const uint64_t now_tick = GetTickCount64();
                         const uint64_t cooldown_ms = static_cast<uint64_t>(std::max(100.0, g_settings_config.cooldown_ms));
@@ -2051,10 +2320,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_STUTTO_TARGET_ATTACHED: {
+            if (!g_controller || !g_controller->is_capturing()) return 0;
             g_is_target_waiting = false;
             g_target_attach_tick = GetTickCount64();
             reset_osd_aggregation_state();
-            update_session_ui_state(g_controller ? g_controller->current_state() : g_current_session_state);
+            update_session_ui_state(g_controller->current_state());
             update_metrics_text();
 
             invalidate_status_pill(hwnd);
@@ -2063,6 +2333,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
 
         case WM_STUTTO_TARGET_DETACHED: {
+            if (!g_controller || !g_controller->is_capturing()) return 0;
             // Latch active gameplay duration from attach tick if attached
             if (g_target_attach_tick > 0) {
                 g_capture_elapsed_seconds = (GetTickCount64() - g_target_attach_tick) / 1000;
@@ -2077,9 +2348,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             update_metrics_text();
 
             // Auto-finish the capture session on target exit
-            if (g_controller && g_controller->is_capturing()) {
-                g_controller->stop_session_async();
-            }
+            g_controller->stop_session_async();
             return 0;
         }
 
@@ -2159,7 +2428,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPar
             }
 
             MSG msg;
-            while (PeekMessageW(&msg, hwnd, WM_STUTTO_STATE_CHANGE, WM_STUTTO_TARGET_DETACHED, PM_REMOVE)) {
+            while (PeekMessageW(&msg, hwnd, WM_STUTTO_STATE_CHANGE, WM_STUTTO_LANGUAGE_CHANGED, PM_REMOVE)) {
                 if (msg.message == WM_STUTTO_TRIGGER && msg.lParam) {
                     delete reinterpret_cast<TriggerGuiPayload*>(msg.lParam);
                 } else if (msg.message == WM_STUTTO_METRICS && msg.lParam) {
@@ -2239,6 +2508,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
 
     stuttometer::gui::init_process_dark_mode();
 
+    // Load user settings before initial window sizing so persisted ui_scale and ui_language apply on first paint
+    stuttometer::gui::load_user_settings();
+    stuttometer::gui::i18n::apply_config_language(stuttometer::gui::g_settings_config.ui_language);
+
+    UINT init_dpi = GetDpiForSystem();
+    if (init_dpi == 0) {
+        init_dpi = 96;
+        HDC screen = GetDC(NULL);
+        if (screen) {
+            init_dpi = GetDeviceCaps(screen, LOGPIXELSY);
+            ReleaseDC(NULL, screen);
+        }
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -2248,8 +2531,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     wc.hbrBackground = NULL; // Handled in WM_PAINT to eliminate flicker
     wc.lpszClassName = L"StuttometerMainWindowClass";
 
-    HICON hIconBig = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
-    HICON hIconSmall = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    HICON hIconBig = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetricsForDpi(SM_CXICON, init_dpi), GetSystemMetricsForDpi(SM_CYICON, init_dpi), LR_DEFAULTCOLOR);
+    HICON hIconSmall = (HICON)LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetricsForDpi(SM_CXSMICON, init_dpi), GetSystemMetricsForDpi(SM_CYSMICON, init_dpi), LR_DEFAULTCOLOR);
     if (!hIconBig) hIconBig = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
     if (!hIconSmall) hIconSmall = hIconBig;
 
@@ -2262,19 +2547,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     stuttometer::gui::CardRenderer::shutdown();
         if (SUCCEEDED(hr_com)) CoUninitialize();
         return 1;
-    }
-
-    // Load user settings before initial window sizing so persisted ui_scale applies on first paint
-    stuttometer::gui::load_user_settings();
-
-    UINT init_dpi = GetDpiForSystem();
-    if (init_dpi == 0) {
-        init_dpi = 96;
-        HDC screen = GetDC(NULL);
-        if (screen) {
-            init_dpi = GetDeviceCaps(screen, LOGPIXELSY);
-            ReleaseDC(NULL, screen);
-        }
     }
 
     // Query work area before sizing so ui_scale can be clamped to fit the screen

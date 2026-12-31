@@ -23,8 +23,8 @@ void apply_detection_preset(DetectionPreset p, TriggerConfig& trig, GuiConfig& g
             trig.min_report_severity = ReportSeverity::WARNING;
             trig.judder_min_alternations = 3;
             trig.judder_swing_ratio = 0.35;
-            trig.dwm_min_missed_vblanks = 1;
-            trig.kernel_frame_stall_min_missed_vblanks = 1;
+            trig.dwm_min_missed_vblanks = 2;
+            trig.kernel_frame_stall_min_missed_vblanks = 2;
             break;
         case DetectionPreset::CONSERVATIVE:
             trig.pacing_profile = PacingProfile::CONSERVATIVE;

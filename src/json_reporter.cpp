@@ -281,6 +281,7 @@ bool JsonReporter::save_to_file(const DiagnosticReport& report, const std::files
 
 void JsonReporter::print_console_summary(const DiagnosticReport& report, std::ostream& out, bool redact) const {
     StreamStateRestorer restorer(out);
+    out << std::dec << std::noshowbase << std::noshowpos;
 
     const std::string proc_name = redact ? "Process_REDACTED" : report.target_process;
 
@@ -314,7 +315,8 @@ void JsonReporter::print_console_summary(const DiagnosticReport& report, std::os
     } else {
         out << " Duration       : " << std::fixed << std::setprecision(2) << report.trigger.duration_ms << " ms\n";
     }
-    out << " Captured Events: " << report.total_events << " events (Drops: " << report.dropped_events 
+    out << " Captured Events: " << report.total_events
+        << " events (Drops: " << (report.dropped_events + report.producer_dropped_events)
         << ", Upstream ETW Loss: " << report.etw_events_lost << ")\n";
     if (is_kernel_etw_degraded(report)) {
         if (is_full_provider_tier(report.provider_tier)) {

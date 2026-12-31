@@ -19,6 +19,7 @@ namespace stuttometer::detail::severity {
     inline constexpr double VRAM_BASE_CONFIDENCE      = 0.15;
     inline constexpr double SMI_CAP_WITH_CSWITCH      = 0.35;
     inline constexpr double SMI_CAP_WITHOUT_CSWITCH   = 0.30;
+    inline constexpr double EXTERNAL_PID_SECONDARY_CONFIDENCE_CAP = 0.55;
 
     namespace smi {
         inline constexpr double AUTO_SCALE_FLOOR_MS    = 16.67;

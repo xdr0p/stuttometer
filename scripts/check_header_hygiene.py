@@ -31,6 +31,8 @@ BANNED_WIN32_HEADERS = {
     "winuser.h",
     "windef.h",
     "winnt.h",
+    "winerror.h",
+    "wingdi.h",
     "guiddef.h",
     "cguid.h",
     "winsock2.h",
@@ -50,6 +52,19 @@ BANNED_WIN32_HEADERS = {
     "mmsystem.h",
     "gdiplus.h",
     "objidl.h",
+    "dxgi.h",
+    "d3d12.h",
+    "fileapi.h",
+    "handleapi.h",
+    "processthreadsapi.h",
+    "synchapi.h",
+    "sysinfoapi.h",
+    "memoryapi.h",
+    "libloaderapi.h",
+    "errhandlingapi.h",
+    "profileapi.h",
+    "securitybaseapi.h",
+    "stringapiset.h",
 }
 
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"]+)[>"]', re.MULTILINE)
@@ -64,6 +79,8 @@ def join_continuations(text: str) -> str:
 def strip_comments_preserving_literals(text: str) -> str:
     """Single-pass C++ lexer that strips // and /* */ comments while preserving
     string literals, character literals, and raw string literals."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
     src = join_continuations(text)
     out: list[str] = []
     n = len(src)
@@ -127,11 +144,15 @@ def strip_comments_preserving_literals(text: str) -> str:
                         end_marker = ")" + delim + '"'
                         end_pos = src.find(end_marker, paren_pos + 1)
                         if end_pos != -1:
-                            out.append(src[i : end_pos + len(end_marker)])
+                            # Replace raw-string contents with spaces (preserving newlines) so
+                            # embedded #include lines never trigger false positives.
+                            raw_slice = src[i : end_pos + len(end_marker)]
+                            out.append("".join("\n" if ch_r == "\n" else " " for ch_r in raw_slice))
                             i = end_pos + len(end_marker)
                             continue
                         else:
-                            out.append(src[i:])
+                            raw_slice = src[i:]
+                            out.append("".join("\n" if ch_r == "\n" else " " for ch_r in raw_slice))
                             break
 
         # Regular string literal: "..."
@@ -140,9 +161,11 @@ def strip_comments_preserving_literals(text: str) -> str:
             i += 1
             while i < n:
                 c = src[i]
+                if c == "\n":
+                    break
                 out.append(c)
                 i += 1
-                if c == "\\" and i < n:
+                if c == "\\" and i < n and src[i] != "\n":
                     out.append(src[i])
                     i += 1
                 elif c == '"':
@@ -184,9 +207,11 @@ def strip_comments_preserving_literals(text: str) -> str:
             i += 1
             while i < n:
                 c = src[i]
+                if c == "\n":
+                    break
                 out.append(c)
                 i += 1
-                if c == "\\" and i < n:
+                if c == "\\" and i < n and src[i] != "\n":
                     out.append(src[i])
                     i += 1
                 elif c == "'":
@@ -217,6 +242,8 @@ def resolve_local_include(
         current_file.parent / inc_name,
         INCLUDE_ROOT / inc_name,
         SCAN_ROOT / inc_name,
+        REPO_ROOT / "src" / inc_name,
+        REPO_ROOT / "src" / "gui" / inc_name,
     ]
     for cand in candidates:
         if cand.is_file():
@@ -271,6 +298,9 @@ def run_self_test() -> int:
         "constexpr char8_t j = u8'x';\n// #include <windows.h>\n",
         'const char* s = "\\"#include <windows.h>\\"";\n',
         'const char* r = R"delim(#include <windows.h>)delim";\n',
+        'const char* mr = R"(\n#include <windows.h>\n#include <d3d12.h>\n)";\n',
+        '\ufeff// BOM-prefixed header comment\n// #include <windows.h>\n',
+        'const char* uq = "unterminated\n// #include <windows.h>\n',
     ]
     for idx, case in enumerate(commented_cases):
         if has_banned_include(case):
@@ -288,13 +318,22 @@ def run_self_test() -> int:
         "constexpr char g = '\\'';\n#include <windows.h>\n",
         "constexpr char* p = nullptr; /* don't hide */\n#include <windows.h>\n",
         "#\\\ninclude <windows.h>\n",
+        'const char* uq = "unterminated\n#include <windows.h>\n',
+        '\ufeff#include <winerror.h>\n',
+        'const char* mr = R"(\n#include <windows.h>\n)";\n#include <dxgi.h>\n',
     ]
     for idx, case in enumerate(live_cases):
         if not has_banned_include(case):
             print(f"Self-test FAILED: missed banned include on case {idx}: {case!r}", file=sys.stderr)
             return 1
 
-    print(f"Header hygiene self-test PASSED ({len(commented_cases)} negative, {len(live_cases)} positive cases).")
+    # Verify src/ include escape detection
+    _, esc = resolve_local_include(SCAN_ROOT / "dummy.hpp", "gui/theme.hpp")
+    if esc is None:
+        print("Self-test FAILED: expected src/gui/theme.hpp to be flagged as escape", file=sys.stderr)
+        return 1
+
+    print(f"Header hygiene self-test PASSED ({len(commented_cases)} negative, {len(live_cases)} positive cases + src/ escape check).")
     return 0
 
 
@@ -315,7 +354,7 @@ def main() -> int:
     escape_violations: list[tuple[str, str, str]] = []
 
     for hdr in headers:
-        raw = hdr.read_text(encoding="utf-8", errors="replace")
+        raw = hdr.read_text(encoding="utf-8-sig", errors="replace")
         cleaned = strip_comments_preserving_literals(raw)
         direct_banned: list[str] = []
         local_deps: list[pathlib.Path] = []

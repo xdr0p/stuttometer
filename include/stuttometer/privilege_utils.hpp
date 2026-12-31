@@ -32,7 +32,11 @@ bool is_running_as_admin();
 std::string get_os_build_string();
 
 // Check and enable SeSystemprofilePrivilege for kernel ETW tracing
-bool enable_system_profile_privilege();
+bool enable_system_profile_privilege(uint32_t* out_err = nullptr);
+
+// Detect loaded kernel anti-cheat driver basename hint (empty if none detected).
+// Called only on elevated ERROR_ACCESS_DENIED paths.
+std::string detect_loaded_anticheat_driver_hint();
 
 // Validate Windows OS version is Windows 10/11 x64 (build >= 19041)
 bool is_supported_windows_build();
@@ -108,6 +112,7 @@ bool matches_process_name(std::string_view actual, std::string_view target) noex
 std::string utf16_to_utf8(std::wstring_view wstr);
 std::wstring utf8_to_utf16(std::string_view str);
 [[nodiscard]] std::string get_current_username();
+[[nodiscard]] std::string redact_unicode_username_utf8(std::string_view text, std::string_view username);
 
 // Process ID to process name resolver with TTL cache
 std::string get_process_name_by_pid(uint32_t pid);
@@ -120,7 +125,8 @@ void rotate_directory_by_prefix(
     const std::filesystem::path& dir,
     const std::string& filename_prefix,
     const std::string& extension,
-    size_t max_count
+    size_t max_count,
+    const std::filesystem::path& exclude_path = {}
 );
 
 } // namespace stuttometer

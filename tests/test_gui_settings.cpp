@@ -957,8 +957,8 @@ static void test_v2_non_balanced_presets_preserve_without_judder_alt() {
         const GuiConfig out = deser(j);
         STUTTO_ASSERT(out.detection_preset == DetectionPreset::COMPETITIVE);
         STUTTO_ASSERT(out.judder_min_alternations == 3);
-        STUTTO_ASSERT(out.dwm_min_missed_vblanks == 1);
-        STUTTO_ASSERT(out.kernel_frame_stall_min_missed_vblanks == 1);
+        STUTTO_ASSERT(out.dwm_min_missed_vblanks == 2);
+        STUTTO_ASSERT(out.kernel_frame_stall_min_missed_vblanks == 2);
     }
 
     // 2. v2 CONSERVATIVE (absent judder_min_alternations) -> preserved with expected preset defaults
@@ -1081,6 +1081,92 @@ static void test_phase6_gui_config_hardening() {
     std::cout << "  -> PASSED\n";
 }
 
+static void test_phase3_gui_config_hardening_and_v6_fields() {
+    std::cout << "[TEST] Phase 3 GuiConfig hardening & schema-v6 additive fields...\n";
+    uint32_t vk = 0, mods = 0;
+    bool snd = false, adv = false;
+    std::string proc, browsed;
+
+    // A-21: Explicit "custom" preset with "auto_adaptive" profile + divergent spike_multiplier promotes to PacingProfile::CUSTOM
+    {
+        nlohmann::json j = {
+            {"settings_version", CURRENT_SETTINGS_VERSION},
+            {"detection_preset", "custom"},
+            {"pacing_profile", "auto_adaptive"},
+            {"spike_multiplier", 3.5}
+        };
+        GuiConfig cfg;
+        deserialize_gui_settings_from_json(j, cfg, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(cfg.detection_preset == DetectionPreset::CUSTOM);
+        STUTTO_ASSERT(cfg.pacing_profile == PacingProfile::CUSTOM);
+        STUTTO_ASSERT(std::abs(cfg.spike_multiplier - 3.5) < 1e-9);
+    }
+
+    // A-51: Out-of-range preset field does not demote preset; out-of-range smi_severity_threshold_ms does not infer manual
+    {
+        TriggerConfig expected_tc{};
+        GuiConfig expected_gc{};
+        apply_detection_preset(DetectionPreset::COMPETITIVE, expected_tc, expected_gc);
+
+        nlohmann::json j = {
+            {"settings_version", CURRENT_SETTINGS_VERSION},
+            {"detection_preset", "competitive"},
+            {"spike_multiplier", 999.0},
+            {"smi_severity_threshold_ms", 500.0}
+        };
+        GuiConfig cfg;
+        deserialize_gui_settings_from_json(j, cfg, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(cfg.detection_preset == DetectionPreset::COMPETITIVE);
+        STUTTO_ASSERT(std::abs(cfg.spike_multiplier - expected_gc.spike_multiplier) < 1e-9);
+        STUTTO_ASSERT(cfg.smi_threshold_manual == false);
+    }
+
+    // A-51: v1 migration with pacing_profile="conservative" classifies as CUSTOM (not BALANCED)
+    {
+        nlohmann::json j = {
+            {"settings_version", 1},
+            {"spike_multiplier", 2.0},
+            {"min_spike_delta_ms", 4.0},
+            {"judder_swing_ratio", 0.35},
+            {"pacing_profile", "conservative"}
+        };
+        GuiConfig cfg;
+        deserialize_gui_settings_from_json(j, cfg, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(cfg.detection_preset == DetectionPreset::CUSTOM);
+    }
+
+    // DEC-7: ui_language & prewarm_etw_sessions additive schema-v6 round-trip & defaults
+    {
+        for (const char* lang : {"auto", "en", "ru", "zh-CN"}) {
+            GuiConfig cfg;
+            cfg.ui_language = lang;
+            cfg.prewarm_etw_sessions = false;
+            auto j = serialize_gui_settings_to_json(cfg, vk, mods, snd, adv, "", "");
+            STUTTO_ASSERT(j["settings_version"] == CURRENT_SETTINGS_VERSION);
+            STUTTO_ASSERT(j["ui_language"] == lang);
+            STUTTO_ASSERT(j["prewarm_etw_sessions"] == false);
+
+            GuiConfig out;
+            deserialize_gui_settings_from_json(j, out, vk, mods, snd, adv, proc, browsed);
+            STUTTO_ASSERT(out.ui_language == lang);
+            STUTTO_ASSERT(out.prewarm_etw_sessions == false);
+        }
+
+        // Invalid ui_language falls back to "auto"; absent prewarm_etw_sessions defaults to true
+        nlohmann::json j_invalid = {
+            {"settings_version", CURRENT_SETTINGS_VERSION},
+            {"ui_language", "klingon"}
+        };
+        GuiConfig out_inv;
+        out_inv.prewarm_etw_sessions = false;
+        deserialize_gui_settings_from_json(j_invalid, out_inv, vk, mods, snd, adv, proc, browsed);
+        STUTTO_ASSERT(out_inv.ui_language == "auto");
+        STUTTO_ASSERT(out_inv.prewarm_etw_sessions == true);
+    }
+
+    std::cout << "  -> PASSED\n";
+}
+
 int main() {
     std::cout << "========================================\n";
     std::cout << "Running test_gui_settings (18 scenarios)\n";
@@ -1105,6 +1191,7 @@ int main() {
         test_custom_preset_preserves_severity_and_vblanks();
         test_v2_non_balanced_presets_preserve_without_judder_alt();
         test_phase6_gui_config_hardening();
+        test_phase3_gui_config_hardening_and_v6_fields();
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << "\n";
         return 1;

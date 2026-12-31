@@ -2,6 +2,8 @@
 #include "stuttometer/flight_recorder.hpp"
 #include "stuttometer/constants.hpp"
 #include "stuttometer/fixed_table.hpp"
+#include "stuttometer/internal/set_associative_cache.hpp"
+#include "stuttometer/internal/wait_free_seqlock_table.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include <iostream>
@@ -194,7 +196,7 @@ static void test_trigger_engine_watchdog_zero_post_window() {
 }
 
 static void test_fixed_table_concurrent_lookup_seqlock() {
-    std::cout << "[TEST] Running FixedInFlightTable concurrent lookup() seqlock torn-read validation...\n";
+    std::cout << "[TEST] Running FixedInFlightTable Single-Inserter + concurrent evict_stale() + lookup() seqlock test...\n";
 
     struct DummyVal {
         uint64_t timestamp;
@@ -207,41 +209,54 @@ static void test_fixed_table_concurrent_lookup_seqlock() {
     std::atomic<bool> stop_flag{false};
     std::atomic<uint64_t> successful_lookups{0};
     std::atomic<uint64_t> torn_reads_detected{0};
+    std::atomic<uint64_t> writer_clock{1000};
 
-    constexpr int NUM_WRITERS = 4;
     constexpr int NUM_READERS = 4;
-    constexpr int OPS = 5000;
+    constexpr uint64_t MIN_OPS = 5000;
+    constexpr uint64_t TARGET_LOOKUPS = 1000;
 
-    std::vector<std::thread> threads;
+    // Single-Inserter writer stays active until both MIN_OPS and TARGET_LOOKUPS are reached (fixes Issue #13 flakiness)
+    std::thread writer([&]() {
+        uint64_t i = 0;
+        while (i < MIN_OPS || successful_lookups.load(std::memory_order_acquire) < TARGET_LOOKUPS) {
+            const uint64_t key = (i % 64) + 1;
+            const uint64_t ts = 1000ULL + i;
+            writer_clock.store(ts, std::memory_order_release);
+            const uint32_t pid = static_cast<uint32_t>(1000 + (i % 100));
+            const uint32_t tid = static_cast<uint32_t>(i & 0xFFFFFFFFU);
+            DummyVal val{ ts, pid, tid, ts ^ pid ^ tid };
 
-    // Writers: constantly insert, update, and erase entries
-    for (int t = 0; t < NUM_WRITERS; ++t) {
-        threads.emplace_back([&table, &stop_flag, t]() {
-            for (int i = 0; i < OPS && !stop_flag.load(std::memory_order_relaxed); ++i) {
-                const uint64_t key = (i % 64) + 1;
-                const uint64_t ts = 1000ULL + i;
-                const uint32_t pid = static_cast<uint32_t>(t * 1000 + (i % 100));
-                const uint32_t tid = static_cast<uint32_t>(i);
-                DummyVal val{ ts, pid, tid, ts ^ pid ^ tid };
+            table.insert(key, val);
 
-                table.insert(key, val);
-
-                if (i % 5 == 0) {
-                    DummyVal out{};
-                    table.find_and_erase(key, out);
-                }
+            if (i % 5 == 0) {
+                DummyVal out{};
+                table.find_and_erase(key, out);
             }
-        });
-    }
+            ++i;
+            if (i >= 500000) {
+                break;
+            }
+        }
+    });
 
-    // Readers: continuously call lookup() and verify data integrity
+    // Concurrent tombstone-only evictor (Single-Inserter + Evictor contract)
+    std::thread evictor([&]() {
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            const uint64_t now = writer_clock.load(std::memory_order_acquire);
+            table.evict_stale(now, 128, [](const DummyVal& v) { return v.timestamp; });
+            std::this_thread::yield();
+        }
+    });
+
+    // Concurrent readers continuously call lookup() and verify checksum integrity
+    std::vector<std::thread> readers;
+    readers.reserve(NUM_READERS);
     for (int r = 0; r < NUM_READERS; ++r) {
-        threads.emplace_back([&table, &stop_flag, &successful_lookups, &torn_reads_detected]() {
-            while (!stop_flag.load(std::memory_order_relaxed)) {
+        readers.emplace_back([&]() {
+            while (!stop_flag.load(std::memory_order_acquire)) {
                 for (uint64_t k = 1; k <= 64; ++k) {
                     DummyVal out{};
                     if (table.lookup(k, out)) {
-                        // Validate that the struct was not torn (checksum matches internal fields)
                         if (out.checksum != (out.timestamp ^ out.pid ^ out.tid)) {
                             torn_reads_detected.fetch_add(1, std::memory_order_relaxed);
                         } else {
@@ -253,19 +268,15 @@ static void test_fixed_table_concurrent_lookup_seqlock() {
         });
     }
 
-    // Join writers first
-    for (int t = 0; t < NUM_WRITERS; ++t) {
-        threads[t].join();
-    }
+    writer.join();
     stop_flag.store(true, std::memory_order_release);
-
-    // Join readers
-    for (int r = NUM_WRITERS; r < NUM_WRITERS + NUM_READERS; ++r) {
-        threads[r].join();
+    evictor.join();
+    for (auto& rd : readers) {
+        rd.join();
     }
 
     STUTTO_ASSERT(torn_reads_detected.load() == 0);
-    STUTTO_ASSERT(successful_lookups.load() > 0);
+    STUTTO_ASSERT(successful_lookups.load() >= TARGET_LOOKUPS);
     std::cout << "  -> FixedInFlightTable seqlock lookup() PASSED ("
               << successful_lookups.load() << " atomic reads verified, 0 torn reads).\n";
 }
@@ -433,29 +444,44 @@ static void test_driver_symbol_resolver_thread_safety() {
 }
 
 static void test_fixed_table_aba_turnover_safety() {
-    std::cout << "[TEST] Running FixedInFlightTable rapid ABA turnover & probe advance test...\n";
+    std::cout << "[TEST] Running FixedInFlightTable Single-Inserter ABA turnover + concurrent evictor/readers test...\n";
 
     stuttometer::FixedInFlightTable<uint64_t, 64> table;
-    constexpr int NUM_THREADS = 8;
-    constexpr int ITERS = 5000;
+    constexpr int ITERS = 10000;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> cur_ts{1};
 
-    std::vector<std::thread> workers;
-    workers.reserve(NUM_THREADS);
+    std::thread evictor([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            table.evict_stale(cur_ts.load(std::memory_order_acquire), 16, [](const uint64_t& v) { return v; });
+            std::this_thread::yield();
+        }
+    });
 
-    // Threads rapidly cycle the same small set of colliding keys
-    for (int t = 0; t < NUM_THREADS; ++t) {
-        workers.emplace_back([&table, t]() {
-            for (int i = 0; i < ITERS; ++i) {
-                const uint64_t key = (i % 8) * 64 + (t % 4);
-                table.insert(key, static_cast<uint64_t>(i));
-                uint64_t out = 0;
-                table.find_and_erase(key, out);
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 3; ++r) {
+        readers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                for (uint64_t k = 1; k <= 32; ++k) {
+                    uint64_t out = 0;
+                    (void)table.lookup(k * 64, out);
+                }
             }
         });
     }
 
-    for (auto& w : workers) {
-        w.join();
+    for (int i = 1; i <= ITERS; ++i) {
+        const uint64_t key = ((i % 16) + 1) * 64ULL;
+        cur_ts.store(static_cast<uint64_t>(i), std::memory_order_release);
+        table.insert(key, static_cast<uint64_t>(i));
+        uint64_t out = 0;
+        table.find_and_erase(key, out);
+    }
+
+    stop.store(true, std::memory_order_release);
+    evictor.join();
+    for (auto& rd : readers) {
+        rd.join();
     }
 
     std::cout << "  -> FixedInFlightTable ABA turnover & probe collision recovery PASSED.\n";
@@ -1063,6 +1089,223 @@ static void test_fixed_table_active_pin_and_zero_empty_recovery() {
     std::cout << "  -> Pinned-active tombstone sweep & zero-empty ring recovery PASSED.\n";
 }
 
+static void test_flight_recorder_concurrent_lapping_checksum() {
+    std::cout << "[TEST] Running FlightRecorder concurrent lapping Boehm seqlock checksum & drop-count test...\n";
+
+    stuttometer::FlightRecorder recorder(64, 10000000ULL);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> global_seq{1};
+
+    auto writer_fn = [&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const uint64_t s = global_seq.fetch_add(1, std::memory_order_relaxed);
+            stuttometer::EtwEventRecord rec{};
+            rec.qpc_timestamp = 1000000ULL + s;
+            rec.auxiliary_data = s ^ 0xA5A5A5A55A5A5A5AULL;
+            rec.payload.routine_addr = (s * 0x9E3779B97F4A7C15ULL) ^ 0xCAFEBABEDEADBEEFULL;
+            rec.duration_us = static_cast<uint32_t>(s ^ 0x13579BDFU);
+            rec.pid = static_cast<uint32_t>((s * 3) & 0xFFFFFFFFU);
+            rec.tid = static_cast<uint32_t>((s * 7) & 0xFFFFFFFFU);
+            rec.category = static_cast<uint16_t>((s % 20) + 1);
+            rec.flags = static_cast<uint16_t>((s * 13) & 0xFFFFU);
+            rec.event_id = static_cast<uint16_t>((s * 17) & 0xFFFFU);
+            rec.cpu_index = static_cast<uint8_t>(s & 0xFFU);
+            rec.opcode = static_cast<uint8_t>((s >> 8) & 0xFFU);
+            recorder.push(rec);
+        }
+    };
+
+    std::thread w1(writer_fn);
+    std::thread w2(writer_fn);
+
+    // Wait for writers to start populating the ring before taking concurrent snapshots
+    while (global_seq.load(std::memory_order_acquire) < 128) {
+        std::this_thread::yield();
+    }
+
+    uint64_t total_verified = 0;
+    uint64_t total_drops = 0;
+    std::vector<stuttometer::EtwEventRecord> snap;
+    for (int iter = 0; iter < 500; ++iter) {
+        const uint64_t cur = global_seq.load(std::memory_order_relaxed);
+        const uint64_t hi = 1000000ULL + cur + 1000ULL;
+        const uint64_t lo = (hi > 2000ULL) ? (hi - 2000ULL) : 0ULL;
+        uint64_t drops = 0;
+        recorder.snapshot(lo, hi, snap, &drops);
+        total_drops += drops;
+        for (const auto& rec : snap) {
+            STUTTO_ASSERT(rec.qpc_timestamp >= 1000000ULL);
+            const uint64_t s = rec.qpc_timestamp - 1000000ULL;
+            STUTTO_ASSERT(rec.auxiliary_data == (s ^ 0xA5A5A5A55A5A5A5AULL));
+            STUTTO_ASSERT(rec.payload.routine_addr == ((s * 0x9E3779B97F4A7C15ULL) ^ 0xCAFEBABEDEADBEEFULL));
+            STUTTO_ASSERT(rec.duration_us == static_cast<uint32_t>(s ^ 0x13579BDFU));
+            STUTTO_ASSERT(rec.pid == static_cast<uint32_t>((s * 3) & 0xFFFFFFFFU));
+            STUTTO_ASSERT(rec.tid == static_cast<uint32_t>((s * 7) & 0xFFFFFFFFU));
+            STUTTO_ASSERT(rec.category == static_cast<uint16_t>((s % 20) + 1));
+            STUTTO_ASSERT(rec.flags == static_cast<uint16_t>((s * 13) & 0xFFFFU));
+            STUTTO_ASSERT(rec.event_id == static_cast<uint16_t>((s * 17) & 0xFFFFU));
+            STUTTO_ASSERT(rec.cpu_index == static_cast<uint8_t>(s & 0xFFU));
+            STUTTO_ASSERT(rec.opcode == static_cast<uint8_t>((s >> 8) & 0xFFU));
+            ++total_verified;
+        }
+    }
+
+    stop.store(true, std::memory_order_release);
+    w1.join();
+    w2.join();
+
+    STUTTO_ASSERT(total_verified > 0 || total_drops > 0);
+    std::cout << "  -> Concurrent lapping checksum PASSED (verified=" << total_verified
+              << ", reader_drops=" << total_drops << ", producer_drops="
+              << recorder.total_dropped_events() << ").\n";
+}
+
+static void test_wait_free_seqlock_table_checksum_stress() {
+    std::cout << "[TEST] Running WaitFreeSeqlockTable Boehm C++20 concurrent checksum stress test...\n";
+
+    struct Payload64 {
+        uint64_t seq{0};
+        uint64_t w1{0};
+        uint64_t w2{0};
+        uint64_t w3{0};
+        uint64_t w4{0};
+        uint64_t w5{0};
+        uint64_t w6{0};
+        uint64_t checksum{0};
+    };
+    static_assert(sizeof(Payload64) == 64);
+
+    stuttometer::internal::WaitFreeSeqlockTable<Payload64, 64, 4> table;
+    STUTTO_ASSERT(!table.insert(0, Payload64{}));
+    STUTTO_ASSERT(table.insertion_failures() == 1);
+    Payload64 dummy{};
+    STUTTO_ASSERT(!table.lookup(0, dummy));
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> verified{0};
+    std::atomic<uint64_t> torn{0};
+
+    std::thread writer([&]() {
+        for (uint64_t i = 1; i <= 40000 || verified.load(std::memory_order_acquire) < 2000; ++i) {
+            const uint64_t key = (i % 48) + 1;
+            Payload64 p{};
+            p.seq = i;
+            p.w1 = i * 3ULL;
+            p.w2 = i * 7ULL;
+            p.w3 = i ^ 0xA5A5A5A55A5A5A5AULL;
+            p.w4 = i * 13ULL;
+            p.w5 = i * 17ULL;
+            p.w6 = key;
+            p.checksum = p.seq ^ p.w1 ^ p.w2 ^ p.w3 ^ p.w4 ^ p.w5 ^ p.w6;
+            STUTTO_ASSERT(table.insert(key, p));
+            if (i >= 300000) break;
+        }
+    });
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                for (uint64_t k = 1; k <= 48; ++k) {
+                    Payload64 out{};
+                    if (table.lookup(k, out)) {
+                        const uint64_t expected = out.seq ^ out.w1 ^ out.w2 ^ out.w3 ^ out.w4 ^ out.w5 ^ out.w6;
+                        if (out.checksum != expected || out.w6 != k) {
+                            torn.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            verified.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    writer.join();
+    stop.store(true, std::memory_order_release);
+    for (auto& rd : readers) rd.join();
+
+    STUTTO_ASSERT(torn.load() == 0);
+    STUTTO_ASSERT(verified.load() >= 2000);
+
+    // Post-quiescence clear() resets all entries and insertion_failures
+    table.clear();
+    STUTTO_ASSERT(table.insertion_failures() == 0);
+    for (uint64_t k = 1; k <= 48; ++k) {
+        STUTTO_ASSERT(!table.lookup(k, dummy));
+    }
+
+    std::cout << "  -> WaitFreeSeqlockTable checksum stress PASSED ("
+              << verified.load() << " reads verified, 0 torn).\n";
+}
+
+static void test_fixed_table_pinned_active_find_and_erase_tombstone_saturation() {
+    std::cout << "[TEST] Running FixedInFlightTable pinned-active find_and_erase() tombstone saturation test (AUDIT-05)...\n";
+    stuttometer::FixedInFlightTable<uint64_t, 64> table;
+
+    // Pin 4 active keys so active_count_ never reaches 0
+    for (uint64_t pk = 1; pk <= 4; ++pk) {
+        STUTTO_ASSERT(table.insert(900000 + pk, pk * 100));
+    }
+
+    // Repeatedly insert + find_and_erase transient keys WITHOUT ever calling evict_stale().
+    // tombstones_created_ must trigger maybe_sweep_tombstones() so the table never wedges.
+    for (uint64_t round = 0; round < 20; ++round) {
+        for (uint64_t k = 1; k <= 50; ++k) {
+            const uint64_t key = 1000 + round * 100 + k;
+            STUTTO_ASSERT(table.insert(key, key));
+        }
+        for (uint64_t k = 1; k <= 50; ++k) {
+            const uint64_t key = 1000 + round * 100 + k;
+            uint64_t out = 0;
+            STUTTO_ASSERT(table.find_and_erase(key, out) && out == key);
+        }
+    }
+
+    STUTTO_ASSERT(table.insertion_failures() == 0);
+    for (uint64_t pk = 1; pk <= 4; ++pk) {
+        uint64_t val = 0;
+        STUTTO_ASSERT(table.lookup(900000 + pk, val) && val == pk * 100);
+    }
+    std::cout << "  -> Pinned-active find_and_erase() tombstone saturation PASSED.\n";
+}
+
+static void test_set_associative_cache_upsert_peek_erase_if_for_each() {
+    std::cout << "[TEST] Running SetAssociativeCache upsert/peek/erase_if/for_each unit tests...\n";
+    stuttometer::internal::SetAssociativeCache<uint64_t, 16, 4> cache;
+
+    // Key 0 rejected
+    STUTTO_ASSERT(!cache.upsert(0, 42, [](uint64_t& v) { v += 1; }));
+    STUTTO_ASSERT(cache.insertion_failures() == 1);
+
+    // Upsert new key + in-place update existing key
+    STUTTO_ASSERT(cache.upsert(10, 100, [](uint64_t& v) { v += 5; }));
+    uint64_t val = 0;
+    STUTTO_ASSERT(cache.peek(10, val) && val == 105);
+    STUTTO_ASSERT(cache.upsert(10, 999, [](uint64_t& v) { v += 10; }));
+    STUTTO_ASSERT(cache.peek(10, val) && val == 115);
+
+    // for_each visits all occupied entries
+    STUTTO_ASSERT(cache.insert(20, 200));
+    STUTTO_ASSERT(cache.insert(30, 300));
+    uint64_t sum = 0;
+    size_t count = 0;
+    cache.for_each([&](uint64_t /*k*/, uint64_t& v) {
+        sum += v;
+        ++count;
+    });
+    STUTTO_ASSERT(count == 3 && sum == 615);
+
+    // erase_if removes matching entries only
+    const size_t erased = cache.erase_if([](const uint64_t& v) { return v >= 200; });
+    STUTTO_ASSERT(erased == 2);
+    STUTTO_ASSERT(cache.peek(10, val) && val == 115);
+    STUTTO_ASSERT(!cache.peek(20, val));
+    STUTTO_ASSERT(!cache.peek(30, val));
+
+    std::cout << "  -> SetAssociativeCache upsert/peek/erase_if/for_each PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Flight Recorder & Concurrency Tests ===\n";
     try {
@@ -1089,6 +1332,10 @@ int main() {
         test_flight_recorder_exact_capacity_and_zero_guard();
         test_fixed_table_tombstone_reclamation_and_bounded_lookup();
         test_fixed_table_active_pin_and_zero_empty_recovery();
+        test_flight_recorder_concurrent_lapping_checksum();
+        test_wait_free_seqlock_table_checksum_stress();
+        test_fixed_table_pinned_active_find_and_erase_tombstone_saturation();
+        test_set_associative_cache_upsert_peek_erase_if_for_each();
         std::cout << ">>> All Flight Recorder tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

@@ -35,6 +35,8 @@ constexpr UINT WM_STUTTO_PROCESSES_UPDATED   = WM_USER + 104; // LPARAM: Process
 constexpr UINT WM_STUTTO_LOG                 = WM_USER + 105; // LPARAM: std::string* (caller takes ownership)
 constexpr UINT WM_STUTTO_TARGET_ATTACHED     = WM_USER + 106; // WPARAM: uint32_t pid
 constexpr UINT WM_STUTTO_TARGET_DETACHED     = WM_USER + 107; // WPARAM: uint32_t pid
+constexpr UINT WM_STUTTO_PREWARM_STATUS      = WM_USER + 108; // Scalar notification: pre-warm state changed
+constexpr UINT WM_STUTTO_LANGUAGE_CHANGED    = WM_USER + 109; // Active UI language changed; refresh live surfaces
 
 enum class GuiSessionState : uint32_t {
     IDLE = 0,
@@ -104,7 +106,10 @@ public:
     // Update target PID/process while running
     void update_target_filter(uint32_t pid, const std::string& process_name);
 
-    // Clean shutdown: stops and joins all threads, drains queue
+    // Apply persistent ETW pre-warm policy asynchronously (on launch, settings save, or resume)
+    void apply_prewarm_policy_async(bool enabled, bool include_kernel);
+
+    // Clean shutdown: stops and joins all threads, drains queue, tears down pre-warmed sessions
     void shutdown();
 
     GuiSessionState current_state() const noexcept {
@@ -143,6 +148,29 @@ public:
     [[nodiscard]] bool session_degraded_user() const noexcept {
         return session_degraded_user_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool last_start_failed() const noexcept {
+        return last_start_failed_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool last_start_was_elevated() const noexcept {
+        return last_start_was_elevated_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::string last_anticheat_driver_hint() const {
+        std::lock_guard<std::mutex> lock(state_notify_mutex_);
+        return last_anticheat_driver_hint_;
+    }
+    [[nodiscard]] bool prewarm_failed() const noexcept {
+        return prewarm_failed_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t prewarm_user_error() const noexcept {
+        return prewarm_user_error_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t prewarm_kernel_error() const noexcept {
+        return prewarm_kernel_error_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::string prewarm_anticheat_driver_hint() const {
+        std::lock_guard<std::mutex> lock(state_notify_mutex_);
+        return prewarm_anticheat_driver_hint_;
+    }
 
 private:
     void session_worker_loop(GuiConfig config);
@@ -157,21 +185,32 @@ private:
 
     HWND hwnd_{nullptr};
     std::atomic<GuiSessionState> state_{GuiSessionState::IDLE};
-    std::mutex state_notify_mutex_; // Strictly leaf lock serializing (state_ update + PostMessage)
+    mutable std::mutex state_notify_mutex_; // Strictly leaf lock serializing (state_ update + PostMessage)
     std::atomic<bool> stop_worker_requested_{false};
     std::atomic<uint32_t> last_kernel_start_error_{0};
     std::atomic<uint32_t> last_user_start_error_{0};
     std::atomic<bool> session_degraded_kernel_{false};
     std::atomic<bool> session_degraded_user_{false};
+    std::atomic<bool> last_start_failed_{false};
+    std::atomic<bool> last_start_was_elevated_{false};
+    std::string last_anticheat_driver_hint_;
+    std::atomic<bool> prewarm_failed_{false};
+    std::atomic<uint32_t> prewarm_user_error_{0};
+    std::atomic<uint32_t> prewarm_kernel_error_{0};
+    std::string prewarm_anticheat_driver_hint_;
+    std::atomic<bool> prewarm_policy_enabled_{true};
+    std::atomic<bool> shutting_down_{false};
     std::atomic<uint64_t> gui_activated_seq_{0};
     std::atomic<bool> is_enumerating_{false};
     std::atomic<bool> cancel_enumeration_{false};
 
     std::thread session_thread_;
+    std::thread prewarm_thread_;
     std::thread process_enum_thread_;
     std::mutex worker_mutex_;
 
     std::unique_ptr<GuiLogRedirector> log_redirector_;
+    std::unique_ptr<EtwSessionManager> persistent_session_mgr_;
     ProcessWatcher watcher_;
     std::mutex watcher_lifecycle_mutex_;
     bool watcher_stopping_{false};
@@ -180,6 +219,9 @@ private:
     std::shared_ptr<SessionBenchmark> session_benchmark_;
     std::unique_ptr<TriggerEngine> active_trigger_engine_;
     std::mutex trigger_engine_mutex_;
+    uint32_t desired_target_pid_{0};
+    std::string desired_target_name_;
+    bool has_desired_target_override_{false};
     std::atomic<bool> present_threshold_manual_{false};
     PacingProfile active_pacing_profile_{PacingProfile::AUTO_ADAPTIVE};
     FrameTriggerMode active_frame_trigger_mode_{FrameTriggerMode::HYBRID};

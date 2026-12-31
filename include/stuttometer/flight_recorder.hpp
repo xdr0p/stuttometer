@@ -25,9 +25,12 @@ class FlightRecorder {
 public:
     // Slot is strictly 64 bytes (1 CPU cache line)
     struct alignas(64) Slot {
-        std::atomic<uint64_t> sequence{0}; // Offset 0 (8 bytes)
-        EtwEventRecord record{};           // Offset 8 (56 bytes)
+        std::atomic<uint64_t> sequence{0};   // Offset 0 (8 bytes)
+        std::atomic<uint64_t> payload[7]{};  // Offset 8 (56 bytes, Boehm C++20 seqlock words)
     };
+    static_assert(sizeof(EtwEventRecord) == 7 * sizeof(uint64_t),
+                  "EtwEventRecord must be exactly 7 x 64-bit words");
+    static_assert(offsetof(Slot, payload) == 8, "Slot::payload must sit at offset 8");
     static_assert(sizeof(Slot) == 64, "Slot must be strictly 64 bytes");
     static_assert(alignof(Slot) == 64, "Slot must be 64-byte aligned");
     static_assert(std::atomic<uint64_t>::is_always_lock_free,

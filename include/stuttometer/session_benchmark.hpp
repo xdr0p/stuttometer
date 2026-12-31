@@ -151,6 +151,7 @@ struct BenchmarkSummary {
     double static_floor_ms{0.0};
     double estimated_binding_floor_ms{0.0};
     BindingFloorSource binding_floor_source{BindingFloorSource::NONE};
+    uint8_t detected_fg_multiplier{0};
     PeriodicTrend periodic_trend{};
 
     std::string to_json() const;
@@ -199,7 +200,8 @@ public:
     void update_pacing_telemetry(
         double baseline_ms,
         double effective_mult,
-        double effective_delta
+        double effective_delta,
+        uint8_t fg_multiplier = 0
     ) noexcept;
 
     BenchmarkSummary get_summary(bool redact = false) const;
@@ -253,8 +255,10 @@ private:
     std::atomic<double> present_threshold_ms_{DEFAULT_60HZ_VBLANK_MS};
     std::atomic<double> spike_multiplier_{2.0};
     std::atomic<double> min_spike_delta_ms_{4.0};
+    std::atomic<uint64_t> telemetry_seq_{0};
     std::atomic<bool> has_live_telemetry_{false};
     std::atomic<uint32_t> live_telemetry_epoch_{0};
+    std::atomic<uint8_t> live_fg_multiplier_{0};
     std::atomic<double> live_baseline_ms_{0.0};
     std::atomic<double> live_effective_mult_{2.0};
     std::atomic<double> live_effective_delta_{4.0};

@@ -140,6 +140,8 @@ void OsdToast::recreate_fonts(UINT dpi) noexcept {
         if (dpi == 0) dpi = 96;
         current_dpi_ = dpi;
         font_scale_ = g_ui_scale;
+        font_lang_ = i18n::active_language();
+        const wchar_t* ui_font = i18n::ui_font_family();
 
         if (font_title_) { DeleteObject(font_title_); font_title_ = nullptr; }
         if (font_main_)  { DeleteObject(font_main_);  font_main_  = nullptr; }
@@ -147,13 +149,13 @@ void OsdToast::recreate_fonts(UINT dpi) noexcept {
 
         font_title_ = CreateFontW(-scale_px(13, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, ui_font);
         font_main_  = CreateFontW(-scale_px(11, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, ui_font);
         font_sub_   = CreateFontW(-scale_px(10, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, ui_font);
     } catch (...) {
     }
 }
@@ -253,6 +255,7 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
         current_data_.attribution = report.attribution;
         current_data_.present_threshold_ms = report.present_threshold_ms;
         current_data_.hardware_vblank_ms = report.hardware_vblank_ms;
+        current_data_.configured_warn_ratio = report.configured_warn_ratio;
         current_data_.trigger = report.trigger;
 
         if (report.redacted) {
@@ -260,17 +263,18 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
         } else if (!report.target_process.empty()) {
             current_data_.process_name = report.target_process;
         } else if (report.trigger.source == TriggerSource::AUDIO_GLITCH) {
-            current_data_.process_name = "System Audio";
+            current_data_.process_name = utf16_to_utf8(i18n::tr(i18n::StrId::ProcSystemAudio));
         } else if (report.trigger.source == TriggerSource::DWM_GLITCH) {
-            current_data_.process_name = "Desktop (DWM)";
+            current_data_.process_name = utf16_to_utf8(i18n::tr(i18n::StrId::ProcDesktopDwm));
         } else {
-            current_data_.process_name = "System-Wide";
+            current_data_.process_name = utf16_to_utf8(i18n::tr(i18n::StrId::ProcSystemWide));
         }
 
         if (report.redacted || report.attribution_redacted) {
             current_data_.culprit = get_redacted_module_name(report.attribution_process, true);
         } else {
-            current_data_.culprit = report.attribution_process.empty() ? "Unattributed" : report.attribution_process;
+            // Leave empty when unattributed so render() cleanly skips the prefix in all languages (Catch 3).
+            current_data_.culprit = report.attribution_process;
         }
 
         if (!report.diagnoses.empty()) {
@@ -283,7 +287,7 @@ void OsdToast::show(const DiagnosticReport& report, uint32_t duration_ms, OsdPos
             current_data_.summary = std::move(sum);
         } else {
             current_data_.confidence = 0.0;
-            current_data_.summary = "No diagnosis hypothesis";
+            current_data_.summary = utf16_to_utf8(i18n::tr(i18n::StrId::OsdNoDiagnosis));
         }
 
         display_duration_ms_ = duration_ms > 0 ? duration_ms : 3500;
@@ -361,7 +365,7 @@ void OsdToast::update_position(OsdPosition position, uint32_t target_pid) noexce
         }
 
         UINT dpi = query_monitor_dpi(hMon, hwnd_);
-        if (dpi != current_dpi_ || font_scale_ != g_ui_scale) {
+        if (dpi != current_dpi_ || font_scale_ != g_ui_scale || font_lang_ != i18n::active_language()) {
             recreate_fonts(dpi);
         }
 
@@ -414,7 +418,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         const double vblank_ref = (current_data_.hardware_vblank_ms > 0.0)
             ? current_data_.hardware_vblank_ms
             : current_data_.present_threshold_ms;
-        MetricSeverity sev = classify_severity(current_data_.trigger, vblank_ref);
+        MetricSeverity sev = classify_severity(current_data_.trigger, vblank_ref, current_data_.configured_warn_ratio);
         COLORREF col_severity = get_severity_color(sev);
         HBRUSH br_stripe = get_severity_brush(sev);
         std::wstring attr_tag = attribution_display_label(current_data_.attribution);
@@ -458,11 +462,11 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         std::wstring callout_str;
         if (current_data_.source == TriggerSource::AUDIO_GLITCH) {
             uint32_t cnt = current_data_.glitch_count > 0 ? current_data_.glitch_count : 1;
-            callout_str = L"AUDIO GLITCH (x" + std::to_wstring(cnt) + L")";
+            callout_str = i18n::tr_fmt(i18n::StrId::OsdAudioGlitchFmt, {std::to_wstring(cnt)});
         } else {
             std::wstringstream dss;
-            dss << std::fixed << std::setprecision(1) << current_data_.duration_ms << L" ms STUTTER";
-            callout_str = dss.str();
+            dss << std::fixed << std::setprecision(1) << current_data_.duration_ms << L" ms";
+            callout_str = dss.str() + L" " + std::wstring(i18n::tr(i18n::StrId::OsdStutterDetected));
         }
 
         SetTextColor(mem_dc, col_severity);
@@ -474,7 +478,7 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
         SetTextColor(mem_dc, col_text_sec);
 
         std::wstring diag_w;
-        if (!current_data_.culprit.empty() && current_data_.culprit != "Unattributed") {
+        if (!current_data_.culprit.empty()) {
             diag_w = utf8_to_wide(current_data_.culprit) + L": ";
         }
         diag_w += utf8_to_wide(current_data_.summary);
@@ -492,8 +496,8 @@ void OsdToast::render(HDC hdc, const RECT& rc) noexcept {
 
         if (current_data_.confidence > 0.0) {
             std::wstringstream css;
-            css << std::fixed << std::setprecision(0) << std::round(current_data_.confidence * 100.0) << L"% CONF";
-            std::wstring conf_str = css.str();
+            css << std::fixed << std::setprecision(0) << std::round(current_data_.confidence * 100.0);
+            std::wstring conf_str = i18n::tr_fmt(i18n::StrId::OsdConfidenceFmt, {css.str()});
 
             SetTextColor(mem_dc, col_text_sec);
             RECT rc_conf = { width - pad_right - conf_w, r3_top, width - pad_right, r3_bot };

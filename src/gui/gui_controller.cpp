@@ -1,5 +1,6 @@
 #include "gui_controller.hpp"
 #include "gui_state.hpp"
+#include "gui_i18n.hpp"
 #include "stuttometer/session_bundle.hpp"
 #include "stuttometer/constants.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
@@ -8,6 +9,9 @@
 #include <algorithm>
 #include <iomanip>
 #include <set>
+#include <syncstream>
+#include <tlhelp32.h>
+#include <unordered_map>
 
 namespace stuttometer::gui {
 
@@ -108,13 +112,82 @@ GuiController::GuiController(HWND main_hwnd)
 {
     log_redirector_ = std::make_unique<GuiLogRedirector>(main_hwnd);
     session_benchmark_ = std::make_shared<SessionBenchmark>(get_qpc_frequency());
+    persistent_session_mgr_ = std::make_unique<EtwSessionManager>();
 }
 
 GuiController::~GuiController() {
     shutdown();
 }
 
+void GuiController::apply_prewarm_policy_async(bool enabled, bool include_kernel) {
+    prewarm_policy_enabled_.store(enabled, std::memory_order_release);
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(worker_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (prewarm_thread_.joinable()) {
+            prewarm_thread_.join();
+        }
+        prewarm_thread_ = std::thread([this, enabled, include_kernel]() {
+            if (shutting_down_.load(std::memory_order_acquire) || !persistent_session_mgr_) {
+                return;
+            }
+            if (!enabled) {
+                if (!shutting_down_.load(std::memory_order_acquire) &&
+                    persistent_session_mgr_->shutdown_sessions_if_idle()) {
+                    prewarm_failed_.store(false, std::memory_order_release);
+                    prewarm_user_error_.store(0, std::memory_order_release);
+                    prewarm_kernel_error_.store(0, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> sl(state_notify_mutex_);
+                        prewarm_anticheat_driver_hint_.clear();
+                    }
+                    if (hwnd_ && IsWindow(hwnd_) && !shutting_down_.load(std::memory_order_acquire)) {
+                        PostMessageW(hwnd_, WM_STUTTO_PREWARM_STATUS, 0, 0);
+                    }
+                }
+                return;
+            }
+
+            if (is_busy() || shutting_down_.load(std::memory_order_acquire)) {
+                return;
+            }
+            const auto res = persistent_session_mgr_->prewarm_sessions(include_kernel);
+            if (is_busy() || shutting_down_.load(std::memory_order_acquire)) {
+                return;
+            }
+            const uint32_t uerr = persistent_session_mgr_->user_start_error();
+            const uint32_t kerr = persistent_session_mgr_->kernel_start_error();
+            const bool failed = (res == SessionStartResult::FAILED ||
+                                 res == SessionStartResult::DEGRADED_USER_ONLY ||
+                                 res == SessionStartResult::DEGRADED_KERNEL_ONLY);
+            std::string ac_hint;
+            if (failed && is_running_as_admin() &&
+                (uerr == ERROR_ACCESS_DENIED || kerr == ERROR_ACCESS_DENIED)) {
+                ac_hint = detect_loaded_anticheat_driver_hint();
+            }
+            prewarm_user_error_.store(uerr, std::memory_order_release);
+            prewarm_kernel_error_.store(kerr, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> sl(state_notify_mutex_);
+                prewarm_anticheat_driver_hint_ = std::move(ac_hint);
+            }
+            prewarm_failed_.store(failed, std::memory_order_release);
+            if (hwnd_ && IsWindow(hwnd_) && !shutting_down_.load(std::memory_order_acquire)) {
+                PostMessageW(hwnd_, WM_STUTTO_PREWARM_STATUS, failed ? 1 : 0, 0);
+            }
+        });
+    } catch (const std::exception& ex) {
+        std::cerr << "[STUTTOMETER] Error: Failed to start ETW pre-warm thread: " << ex.what() << "\n";
+    }
+}
+
 void GuiController::shutdown() {
+    shutting_down_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
         watcher_stopping_ = true;
@@ -131,9 +204,16 @@ void GuiController::shutdown() {
         if (session_thread_.joinable()) {
             session_thread_.join();
         }
+        if (prewarm_thread_.joinable()) {
+            prewarm_thread_.join();
+        }
         if (process_enum_thread_.joinable()) {
             process_enum_thread_.join();
         }
+    }
+
+    if (persistent_session_mgr_) {
+        persistent_session_mgr_->shutdown_sessions();
     }
 
     log_redirector_.reset();
@@ -189,29 +269,55 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
         std::lock_guard<std::mutex> lock(self->trigger_engine_mutex_);
         return self->active_trigger_engine_ ? self->active_trigger_engine_->active_target_pid() : 0;
     };
+    cb.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+        auto* self = static_cast<GuiController*>(ud);
+        std::lock_guard<std::mutex> lock(self->trigger_engine_mutex_);
+        if (!self->active_trigger_engine_) return false;
+        if (!self->active_trigger_engine_->confirm_attached_pid(pid)) return false;
+        if (self->session_benchmark_) {
+            self->session_benchmark_->retarget(pid);
+        }
+        self->sync_target_foreground_for_engine(self->active_trigger_engine_.get(), pid, /*latch_ever_focused=*/true);
+        if (self->session_benchmark_) {
+            self->active_trigger_engine_->set_benchmark_sink(self->session_benchmark_.get());
+        }
+        if (self->hwnd_ && IsWindow(self->hwnd_)) {
+            PostMessageW(self->hwnd_, WM_STUTTO_TARGET_ATTACHED, static_cast<WPARAM>(pid), 0);
+        }
+        return true;
+    };
+    cb.get_transition_epoch = [](void* ud) -> uint64_t {
+        auto* self = static_cast<GuiController*>(ud);
+        std::lock_guard<std::mutex> lock(self->trigger_engine_mutex_);
+        return self->active_trigger_engine_ ? self->active_trigger_engine_->target_transition_epoch() : 0;
+    };
     cb.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
         auto* self = static_cast<GuiController*>(ud);
         self->refresh_display_timing_for_pid(pid);
-        std::string log_msg = "[WATCHER] Attached to " + std::string(name) + " (PID " + std::to_string(pid) + ")";
+        const std::wstring log_w = i18n::tr_fmt(
+            i18n::StrId::LogWatcherAttachedFmt,
+            {utf8_to_wstring(name), std::to_wstring(pid)});
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
-            auto* p_msg = new std::string(std::move(log_msg));
+            auto* p_msg = new std::string(utf16_to_utf8(log_w));
             if (!PostMessage(self->hwnd_, WM_STUTTO_LOG, 0, reinterpret_cast<LPARAM>(p_msg))) {
                 delete p_msg;
             }
         } else {
-            append_engine_log(utf8_to_wstring(log_msg));
+            append_engine_log(log_w);
         }
     };
     cb.on_detach_success = [](uint32_t /*pid*/, std::string_view name, void* ud) {
         auto* self = static_cast<GuiController*>(ud);
-        std::string log_msg = "[WATCHER] Target closed - session complete (" + std::string(name) + ")";
+        const std::wstring log_w = i18n::tr_fmt(
+            i18n::StrId::LogWatcherDetachedFmt,
+            {utf8_to_wstring(name)});
         if (self->hwnd_ && IsWindow(self->hwnd_)) {
-            auto* p_msg = new std::string(std::move(log_msg));
+            auto* p_msg = new std::string(utf16_to_utf8(log_w));
             if (!PostMessage(self->hwnd_, WM_STUTTO_LOG, 0, reinterpret_cast<LPARAM>(p_msg))) {
                 delete p_msg;
             }
         } else {
-            append_engine_log(utf8_to_wstring(log_msg));
+            append_engine_log(log_w);
         }
     };
     return cb;
@@ -232,6 +338,22 @@ bool GuiController::start_session_async(const GuiConfig& config) {
     last_user_start_error_.store(0, std::memory_order_release);
     session_degraded_kernel_.store(false, std::memory_order_release);
     session_degraded_user_.store(false, std::memory_order_release);
+    last_start_failed_.store(false, std::memory_order_release);
+    last_start_was_elevated_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> wl(watcher_lifecycle_mutex_);
+        watcher_stopping_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> sl(state_notify_mutex_);
+        last_anticheat_driver_hint_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> tl(trigger_engine_mutex_);
+        desired_target_pid_ = config.target_pid;
+        desired_target_name_ = config.target_process_name;
+        has_desired_target_override_ = false;
+    }
     {
         std::lock_guard<std::mutex> state_lock(state_notify_mutex_);
         state_.store(GuiSessionState::STARTING, std::memory_order_release);
@@ -358,12 +480,21 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
     if (!is_capturing()) {
         return;
     }
-    bool should_stop_watcher = false;
+    // Always stop the old watcher BEFORE acquiring trigger_engine_mutex_ and retargeting,
+    // preventing spurious detach/freeze/auto-stop callbacks mid-switch (A-22).
+    {
+        std::lock_guard<std::mutex> wlock(watcher_lifecycle_mutex_);
+        watcher_.stop();
+    }
+
     bool should_start_watcher = false;
     {
         std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+        desired_target_pid_ = pid;
+        desired_target_name_ = process_name;
+        has_desired_target_override_ = true;
         if (active_trigger_engine_) {
-            active_trigger_engine_->update_target_pid(pid, (pid == 0 && !process_name.empty()));
+            active_trigger_engine_->update_target_pid_and_name(pid, process_name, (pid == 0 && !process_name.empty()));
         }
         if (pid == 0 && process_name.empty()) {
             // Monitor-all mode: Detach sink FIRST, then retarget to 0 (Resolves S-9-1)
@@ -374,7 +505,6 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
                 session_benchmark_->retarget(0);
             }
             sync_target_foreground_for_engine(active_trigger_engine_.get(), 0, /*latch_ever_focused=*/false);
-            should_stop_watcher = true;
         } else {
             // Targeted or waiting mode: Retarget & sync foreground FIRST, then attach sink
             if (session_benchmark_) {
@@ -390,10 +520,7 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
         }
     }
 
-    if (should_stop_watcher) {
-        std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
-        watcher_.stop();
-    } else if (should_start_watcher) {
+    if (should_start_watcher) {
         std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
         if (!watcher_stopping_ && is_capturing()) {
             watcher_.start(process_name, make_watcher_callbacks(), /* exact_match_only= */ true, pid);
@@ -427,8 +554,15 @@ void GuiController::refresh_display_timing_for_pid(uint32_t pid) noexcept {
 
 void GuiController::session_worker_loop(GuiConfig config) {
     try {
-        if (!enable_system_profile_privilege()) {
-            std::cerr << "[STUTTOMETER] Warning: Failed to enable SeSystemProfilePrivilege. Kernel session may be degraded.\n";
+        const bool is_admin = is_running_as_admin();
+        last_start_was_elevated_.store(is_admin, std::memory_order_release);
+        if (!is_admin) {
+            std::osyncstream(std::cerr) << utf16_to_utf8(i18n::tr(i18n::StrId::LogNotElevatedWarning)) << "\n";
+        }
+        uint32_t priv_err = 0;
+        if (!enable_system_profile_privilege(&priv_err)) {
+            std::osyncstream(std::cerr) << "[STUTTOMETER] Warning: Failed to enable SeSystemProfilePrivilege (Error "
+                                        << priv_err << "). Kernel session may be degraded.\n";
         }
 
         const uint64_t qpc_freq = get_qpc_frequency();
@@ -440,6 +574,13 @@ void GuiController::session_worker_loop(GuiConfig config) {
         trig_config.present_threshold_ms = config.present_threshold_ms;
         trig_config.audio_trigger_enabled = config.enable_audio;
         trig_config.cooldown_ms = config.cooldown_ms;
+        {
+            std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+            if (has_desired_target_override_) {
+                config.target_pid = desired_target_pid_;
+                config.target_process_name = desired_target_name_;
+            }
+        }
         trig_config.target_pid = config.target_pid;
         trig_config.target_process_name = config.target_process_name;
         trig_config.frame_trigger_mode = config.frame_trigger_mode;
@@ -512,22 +653,69 @@ void GuiController::session_worker_loop(GuiConfig config) {
         }
         FlightRecorder flight_recorder(slots);
 
-        auto session_mgr = std::make_unique<EtwSessionManager>(flight_recorder, *engine_ptr, etw_config);
-        session_mgr->set_target_pid(engine_ptr->active_target_pid());
-
-        const auto start_result = session_mgr->start();
-        last_kernel_start_error_.store(session_mgr->kernel_start_error(), std::memory_order_release);
-        last_user_start_error_.store(session_mgr->user_start_error(), std::memory_order_release);
-        if (start_result == SessionStartResult::FAILED) {
-            std::cerr << "[STUTTOMETER] Error: Failed to start ETW trace sessions.\n";
-            session_mgr.reset();
+        EtwSessionManager* session_mgr = persistent_session_mgr_.get();
+        if (!session_mgr) {
             finish_session_idle();
             return;
         }
 
+        // Declared strictly after flight_recorder so every exit path calls end_capture()
+        // (or shutdown_sessions() when pre-warm policy is OFF) BEFORE flight_recorder unwinds
+        // and BEFORE finish_session_idle() destroys active_trigger_engine_.
+        struct CaptureSessionGuard {
+            EtwSessionManager* mgr{nullptr};
+            std::atomic<bool>* keep_warm{nullptr};
+            bool active{false};
+            void finish() noexcept {
+                if (!active || !mgr) return;
+                active = false;
+                if (keep_warm && keep_warm->load(std::memory_order_acquire)) {
+                    mgr->end_capture();
+                } else {
+                    mgr->shutdown_sessions();
+                }
+            }
+            ~CaptureSessionGuard() noexcept {
+                finish();
+            }
+        } capture_guard{session_mgr, &prewarm_policy_enabled_, false};
+
+        session_mgr->set_target_pid(engine_ptr->active_target_pid());
+        const auto start_result = session_mgr->begin_capture(flight_recorder, *engine_ptr, etw_config);
+        capture_guard.active = (start_result != SessionStartResult::FAILED);
+        const uint32_t kerr = session_mgr->kernel_start_error();
+        const uint32_t uerr = session_mgr->user_start_error();
+        last_kernel_start_error_.store(kerr, std::memory_order_release);
+        last_user_start_error_.store(uerr, std::memory_order_release);
+        std::string ac_hint;
+        if (start_result != SessionStartResult::SUCCESS &&
+            is_admin &&
+            (kerr == ERROR_ACCESS_DENIED || uerr == ERROR_ACCESS_DENIED)) {
+            ac_hint = detect_loaded_anticheat_driver_hint();
+            std::lock_guard<std::mutex> sl(state_notify_mutex_);
+            last_anticheat_driver_hint_ = ac_hint;
+        }
+        if (start_result == SessionStartResult::FAILED) {
+            last_start_failed_.store(true, std::memory_order_release);
+            std::osyncstream(std::cerr) << "[STUTTOMETER] Error: Failed to start ETW trace sessions (User: "
+                                        << format_etw_start_error(uerr, is_admin)
+                                        << ", Kernel: " << format_etw_start_error(kerr, is_admin)
+                                        << (ac_hint.empty() ? std::string{} : (", driver hint: " + ac_hint))
+                                        << ").\n";
+            finish_session_idle();
+            return;
+        }
+
+        prewarm_failed_.store(false, std::memory_order_release);
+        prewarm_user_error_.store(0, std::memory_order_release);
+        prewarm_kernel_error_.store(0, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> sl(state_notify_mutex_);
+            prewarm_anticheat_driver_hint_.clear();
+        }
+
         if (stop_worker_requested_.load(std::memory_order_acquire)) {
-            session_mgr->stop();
-            session_mgr.reset();
+            capture_guard.finish();
             finish_session_idle();
             return;
         }
@@ -552,22 +740,30 @@ void GuiController::session_worker_loop(GuiConfig config) {
         if (!started_ok) {
             session_degraded_kernel_.store(false, std::memory_order_release);
             session_degraded_user_.store(false, std::memory_order_release);
-            session_mgr->stop();
-            session_mgr.reset();
+            capture_guard.finish();
             finish_session_idle();
             return;
         }
 
     DriverSymbolResolver driver_resolver;
     CorrelatorThresholds thresholds = session_helpers::make_correlator_thresholds(config);
-    CorrelationEngine correlator(driver_resolver, thresholds, session_mgr.get());
+    CorrelationEngine correlator(driver_resolver, thresholds, session_mgr);
 
     // Dedicated background thread for asynchronous process name watcher (zero jitter on trigger loop)
     {
+        uint32_t watch_pid = config.target_pid;
+        std::string watch_name = config.target_process_name;
+        {
+            std::lock_guard<std::mutex> tl(trigger_engine_mutex_);
+            if (has_desired_target_override_) {
+                watch_pid = desired_target_pid_;
+                watch_name = desired_target_name_;
+            }
+        }
         std::lock_guard<std::mutex> lock(watcher_lifecycle_mutex_);
         watcher_stopping_ = false;
-        if (!config.target_process_name.empty() && !stop_worker_requested_.load(std::memory_order_acquire) && is_capturing()) {
-            watcher_.start(config.target_process_name, make_watcher_callbacks(), /* exact_match_only= */ true, config.target_pid);
+        if (!watch_name.empty() && !stop_worker_requested_.load(std::memory_order_acquire) && is_capturing()) {
+            watcher_.start(watch_name, make_watcher_callbacks(), /* exact_match_only= */ true, watch_pid);
         }
     }
 
@@ -576,7 +772,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(config.output_dir), ec);
         if (ec) {
-            std::cerr << "[STUTTOMETER] Error: Failed to create auto-save directory: " << ec.message() << "\n";
+            std::cerr << utf16_to_utf8(i18n::tr_fmt(i18n::StrId::LogAutoSaveDirFailedFmt, {utf8_to_wstring(ec.message())})) << "\n";
             config.output_dir.clear();
         } else if (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE) {
             std::string output_dir_utf8 = utf16_to_utf8(config.output_dir);
@@ -592,12 +788,12 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 {"output_dir", output_dir_utf8}
             };
             if (bundle_writer.open_in_dir(std::filesystem::path(config.output_dir), cfg_snap, config.redact)) {
-                std::cout << "[STUTTOMETER] Auto-saving session bundle enabled.\n";
+                std::cout << utf16_to_utf8(i18n::tr(i18n::StrId::LogAutoSaveBundleEnabled)) << "\n";
             } else {
-                std::cerr << "[STUTTOMETER] Warning: Failed to open session bundle file.\n";
+                std::cerr << utf16_to_utf8(i18n::tr(i18n::StrId::LogAutoSaveBundleFailed)) << "\n";
             }
         } else {
-            std::cout << "[STUTTOMETER] Auto-saving reports to directory enabled.\n";
+            std::cout << utf16_to_utf8(i18n::tr(i18n::StrId::LogAutoSaveReportsEnabled)) << "\n";
         }
     }
 
@@ -673,7 +869,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 session_mgr->stop_user_session();
             }
             if (!session_mgr->is_kernel_session_active() && !session_mgr->is_user_session_active()) {
-                std::cerr << "[STUTTOMETER] Error: All active ETW trace consumers terminated unexpectedly.\n";
+                std::cerr << utf16_to_utf8(i18n::tr(i18n::StrId::LogAllConsumersStopped)) << "\n";
                 stop_worker_requested_.store(true, std::memory_order_release);
             } else {
                 auto cur = state_.load(std::memory_order_acquire);
@@ -759,7 +955,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
                     .judder_swing_ratio = config.judder_swing_ratio,
                     .enable_transition_salience = config.enable_transition_salience,
                     .dwm_pid = session_mgr->dwm_pid(),
-                    .correlation_post_ms = config.window_post_ms
+                    .correlation_post_ms = config.window_post_ms,
+                    .configured_warn_ratio = resolve_configured_warn_ratio(
+                        trig_config.pacing_profile, trig_config.spike_multiplier)
                 };
 
                 auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
@@ -820,9 +1018,108 @@ void GuiController::session_worker_loop(GuiConfig config) {
         watcher_.stop();
     }
 
-    // Teardown ETW sessions (joins threads off the UI thread)
-    session_mgr->stop();
-    session_mgr.reset();
+    // Snapshot session-level provider & cache diagnostics BEFORE end_capture() clears them.
+    const ProviderContext final_p_ctx_base = session_helpers::build_provider_context(*session_mgr, etw_config);
+    const uint64_t final_unpaired_evicts = session_mgr->unpaired_evictions();
+    const uint64_t final_ins_failures = session_mgr->insertion_failures();
+    const uint32_t final_dwm_pid = session_mgr->dwm_pid();
+
+    // End capture (keeps persistent sessions warm when prewarm_policy_enabled_ is true)
+    capture_guard.finish();
+    std::vector<TriggerEngine::FlushedTrigger> flushed_judder;
+    double final_present_thresh = trig_config.present_threshold_ms;
+    double final_vblank_ms = trig_config.vblank_interval_ms;
+    {
+        std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
+        if (active_trigger_engine_) {
+            final_present_thresh = active_trigger_engine_->present_threshold_ms();
+            final_vblank_ms = active_trigger_engine_->vblank_interval_ms();
+            active_trigger_engine_->flush_pending_judder_episodes(get_current_qpc(), flushed_judder);
+        }
+    }
+
+    for (const auto& ft : flushed_judder) {
+        try {
+            uint64_t drops = 0;
+            flight_recorder.snapshot(ft.from_qpc, ft.to_qpc, snapshot_buffer, &drops);
+
+            ProviderContext p_ctx = final_p_ctx_base;
+            p_ctx.etw_events_lost_delta = (p_ctx.etw_events_lost >= last_report_events_lost)
+                ? (p_ctx.etw_events_lost - last_report_events_lost)
+                : p_ctx.etw_events_lost;
+            p_ctx.etw_buffers_lost_delta = (p_ctx.etw_buffers_lost >= last_report_buffers_lost)
+                ? (p_ctx.etw_buffers_lost - last_report_buffers_lost)
+                : p_ctx.etw_buffers_lost;
+            last_report_events_lost = p_ctx.etw_events_lost;
+            last_report_buffers_lost = p_ctx.etw_buffers_lost;
+
+            const double effective_post_ms = (ft.to_qpc > ft.info.trigger_timestamp_qpc)
+                ? qpc_delta_to_ms(ft.to_qpc - ft.info.trigger_timestamp_qpc, qpc_freq)
+                : config.window_post_ms;
+
+            CorrelateOptions correlate_opts{
+                .window_pre_ms = config.window_pre_ms,
+                .window_post_ms = effective_post_ms,
+                .present_threshold_ms = final_present_thresh,
+                .hardware_vblank_ms = final_vblank_ms,
+                .provider_tier = config.provider_tier,
+                .redact = config.redact,
+                .judder_swing_ratio = config.judder_swing_ratio,
+                .enable_transition_salience = config.enable_transition_salience,
+                .dwm_pid = final_dwm_pid,
+                .correlation_post_ms = config.window_post_ms,
+                .configured_warn_ratio = resolve_configured_warn_ratio(
+                    trig_config.pacing_profile, trig_config.spike_multiplier)
+            };
+
+            auto report = correlator.correlate(
+                snapshot_buffer, ft.info, qpc_freq, correlate_opts, p_ctx,
+                drops, final_unpaired_evicts, final_ins_failures, flight_recorder.total_dropped_events());
+
+            if (!config.output_dir.empty()) {
+                const uint32_t seq_idx = report_count;
+                const uint64_t flush_qpc = get_current_qpc();
+                const bool use_bundle = (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE);
+                const bool bundle_open = bundle_writer.is_open();
+                async_writer.enqueue([report_copy = report,
+                                      output_dir = config.output_dir,
+                                      use_bundle,
+                                      bundle_open,
+                                      seq_idx,
+                                      flush_qpc,
+                                      redact = config.redact,
+                                      &reporter,
+                                      &per_trigger_remapper,
+                                      &bundle_writer]() {
+                    if (use_bundle) {
+                        if (bundle_open && bundle_writer.is_open() && !bundle_writer.write_report(report_copy, redact)) {
+                            std::cerr << "[STUTTOMETER] Warning: Failed to append report to session bundle.\n";
+                        }
+                    } else {
+                        session_helpers::save_per_trigger_reports(
+                            report_copy, std::filesystem::path(output_dir), seq_idx, flush_qpc, redact, reporter,
+                            "[STUTTOMETER] Warning: ", redact ? &per_trigger_remapper : nullptr);
+                    }
+                });
+            }
+            ++report_count;
+
+            if (session_benchmark_) {
+                session_benchmark_->ingest_report(report);
+            }
+
+            if (!shutting_down_.load(std::memory_order_acquire) && hwnd_ && IsWindow(hwnd_)) {
+                auto payload = std::make_unique<TriggerGuiPayload>();
+                payload->report = std::move(report);
+                payload->raw_window = snapshot_buffer;
+                if (PostMessage(hwnd_, WM_STUTTO_TRIGGER, 0, reinterpret_cast<LPARAM>(payload.get()))) {
+                    payload.release();
+                }
+            }
+        } catch (const std::exception& ex) {
+            std::cerr << "[STUTTOMETER] Exception during flushed judder correlation: " << ex.what() << "\n";
+        }
+    }
 
     // Drain any queued report writes before closing the session bundle
     async_writer.stop();
@@ -880,6 +1177,8 @@ struct EnumContext {
     std::atomic<bool>* cancel_flag{nullptr};
     ProcessList list;
     std::set<uint32_t> seen_pids;
+    std::unordered_map<DWORD, std::wstring> toolhelp_fallback_map;
+    bool toolhelp_loaded{false};
 };
 
 BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
@@ -921,25 +1220,49 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
     if (lr == 0 || result_len == 0) return TRUE;
     title_buf[std::size(title_buf) - 1] = L'\0';
 
+    std::wstring exe_name;
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProcess) return TRUE;
+    if (hProcess) {
+        std::wstring full_path(4096, L'\0');
+        DWORD path_size = static_cast<DWORD>(full_path.size());
+        if (QueryFullProcessImageNameW(hProcess, 0, full_path.data(), &path_size)) {
+            full_path.resize(path_size);
+            size_t last_slash = full_path.find_last_of(L"\\/");
+            exe_name = (last_slash != std::wstring::npos) ? full_path.substr(last_slash + 1) : full_path;
+        }
+        CloseHandle(hProcess);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        // Lazy Toolhelp32 fallback for anti-cheat / PPL processes (A-25)
+        if (!ctx->toolhelp_loaded) {
+            ctx->toolhelp_loaded = true;
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W pe{};
+                pe.dwSize = sizeof(pe);
+                if (Process32FirstW(snap, &pe)) {
+                    do {
+                        if (pe.th32ProcessID != 0 && pe.th32ProcessID != 4) {
+                            ctx->toolhelp_fallback_map.emplace(pe.th32ProcessID, pe.szExeFile);
+                        }
+                    } while (Process32NextW(snap, &pe));
+                }
+                CloseHandle(snap);
+            }
+        }
+        auto it = ctx->toolhelp_fallback_map.find(pid);
+        if (it != ctx->toolhelp_fallback_map.end()) {
+            exe_name = it->second;
+        }
+    }
 
-    std::wstring full_path(4096, L'\0');
-    DWORD path_size = static_cast<DWORD>(full_path.size());
-    if (QueryFullProcessImageNameW(hProcess, 0, full_path.data(), &path_size)) {
-        full_path.resize(path_size);
-        size_t last_slash = full_path.find_last_of(L"\\/");
-        std::wstring exe_name = (last_slash != std::wstring::npos) ? full_path.substr(last_slash + 1) : full_path;
-
+    if (!exe_name.empty()) {
         ProcessEntry entry;
         entry.pid = pid;
-        entry.name = exe_name;
+        entry.name = std::move(exe_name);
         entry.window_title = std::wstring(title_buf);
-
         ctx->seen_pids.insert(pid);
         ctx->list.push_back(std::move(entry));
     }
-    CloseHandle(hProcess);
 
     return TRUE;
 }

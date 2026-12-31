@@ -1,4 +1,5 @@
 #include "export_utils.hpp"
+#include "gui_i18n.hpp"
 #include "gui_state.hpp"
 #include "gui_helpers.hpp"
 #include "card_renderer.hpp"
@@ -140,7 +141,7 @@ void copy_session_bundle(HWND hwnd) {
         ok = copy_utf8_to_clipboard(hwnd, json);
     }
 
-    show_button_feedback(hwnd, g_h_btn_copy, ok ? L"Copied \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
+    show_button_feedback(hwnd, g_h_btn_copy, i18n::tr(ok ? i18n::StrId::FeedbackCopied : i18n::StrId::FeedbackFailed).data(), gui_constants::BUTTON_FEEDBACK_MS);
 }
 
 void export_session_bundle(HWND hwnd) {
@@ -155,7 +156,7 @@ void export_session_bundle(HWND hwnd) {
     const std::wstring default_name = make_session_default_filename();
     wchar_t filename_buf[MAX_PATH]{};
     wcsncpy_s(filename_buf, default_name.c_str(), _TRUNCATE);
-    if (prompt_save_file(hwnd, L"JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0", L"json", filename_buf)) {
+    if (prompt_save_file(hwnd, i18n::tr(i18n::StrId::ExportFilterJson).data(), L"json", filename_buf)) {
         if (!IsWindow(hwnd)) {
             return;
         }
@@ -173,7 +174,7 @@ void export_session_bundle(HWND hwnd) {
             &config_snapshot,
             &raw_windows
         );
-        show_button_feedback(hwnd, g_h_btn_export, ok ? L"Exported \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
+        show_button_feedback(hwnd, g_h_btn_export, i18n::tr(ok ? i18n::StrId::FeedbackExported : i18n::StrId::FeedbackFailed).data(), gui_constants::BUTTON_FEEDBACK_MS);
     }
 }
 
@@ -190,7 +191,7 @@ void copy_selected_report_card(HWND hwnd) {
     opts.redact = g_settings_config.redact;
     bool ok = CardRenderer::copy_card_to_clipboard(hwnd, *item.report, opts);
 
-    show_button_feedback(hwnd, g_h_btn_copy_card, ok ? L"Copied \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
+    show_button_feedback(hwnd, g_h_btn_copy_card, i18n::tr(ok ? i18n::StrId::FeedbackCopied : i18n::StrId::FeedbackFailed).data(), gui_constants::BUTTON_FEEDBACK_MS);
 }
 
 void export_selected_report_card(HWND hwnd) {
@@ -204,14 +205,14 @@ void export_selected_report_card(HWND hwnd) {
     }
     const DiagnosticReport report_copy = *item.report;
     wchar_t filename_buf[MAX_PATH] = L"stutto_card.png";
-    if (prompt_save_file(hwnd, L"PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0", L"png", filename_buf)) {
+    if (prompt_save_file(hwnd, i18n::tr(i18n::StrId::ExportFilterPng).data(), L"png", filename_buf)) {
         if (!IsWindow(hwnd)) {
             return;
         }
         CardRenderOptions opts;
         opts.redact = g_settings_config.redact;
         bool ok = CardRenderer::save_card_to_png(report_copy, std::filesystem::path(filename_buf), opts);
-        show_button_feedback(hwnd, g_h_btn_export_card, ok ? L"Exported \u2713" : L"Failed \u2715", gui_constants::BUTTON_FEEDBACK_MS);
+        show_button_feedback(hwnd, g_h_btn_export_card, i18n::tr(ok ? i18n::StrId::FeedbackExported : i18n::StrId::FeedbackFailed).data(), gui_constants::BUTTON_FEEDBACK_MS);
     }
 }
 

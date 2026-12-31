@@ -69,7 +69,7 @@ inline bool is_id_boundary_match(std::string_view text, size_t match_pos, size_t
 }
 
 inline constexpr bool is_id_marker_sep(char c) noexcept {
-    return c == ' ' || c == ':' || c == '=' || c == '#' || c == '-' || c == '_';
+    return c == ' ' || c == '\t' || c == ':' || c == '=' || c == '#' || c == '-' || c == '_' || c == '(' || c == '[';
 }
 
 inline size_t match_id_marker_at(std::string_view text, size_t pos) noexcept {
@@ -89,7 +89,8 @@ inline size_t match_id_marker_at(std::string_view text, size_t pos) noexcept {
                 break;
             }
         }
-        if (match && is_id_marker_sep(text[pos + marker.size()])) {
+        const char next = text[pos + marker.size()];
+        if (match && (is_id_marker_sep(next) || std::isdigit(static_cast<unsigned char>(next)))) {
             return marker.size();
         }
     }

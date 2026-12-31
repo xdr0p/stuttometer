@@ -2932,6 +2932,174 @@ int main() {
             std::cout << "  -> TriggerEngine unfocused gating, refocus reset & Monitor-All immunity PASSED.\n";
         }
 
+        // Phase 5 C-04: Symmetric native-refresh judder (60 Hz & 200 Hz) (A-02)
+        {
+            std::cout << "[TEST] Phase 5: Symmetric native-refresh judder (60 Hz & 200 Hz) (A-02)...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+
+            // 60 Hz: effective_static_threshold_ms = 17.5035 ms, baseline 16.67 ms, alternating 22.0 / 11.34 ms
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 1000);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    ts += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                    stuttometer::push_clean_frame(stats, 16670, ts, 0.35);
+                }
+                bool saw_static_during_active = false;
+                for (int i = 0; i < 12; ++i) {
+                    const double d = (i % 2 == 0) ? 22.0 : 11.34;
+                    ts += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+                    const bool was_active = (stats.judder_episode_active == 1);
+                    const auto res = stuttometer::evaluate_frame_pacing(
+                        stats, d, ts, qpc_freq,
+                        stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 17.5035,
+                        stuttometer::PacingProfile::CUSTOM, 3);
+                    if (was_active && res.reason == stuttometer::TriggerReason::STATIC_THRESHOLD) {
+                        saw_static_during_active = true;
+                    }
+                }
+                STUTTO_ASSERT(stats.judder_episode_active == 1);
+                STUTTO_ASSERT(stats.judder_episode_alternations >= 3);
+                STUTTO_ASSERT(!saw_static_during_active);
+            }
+
+            // 200 Hz: effective_static_threshold_ms = 5.5 ms, baseline 5.0 ms, alternating 7.5 / 2.5 ms
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 1000);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    ts += stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+                    stuttometer::push_clean_frame(stats, 5000, ts, 0.35);
+                }
+                bool saw_static_during_active = false;
+                for (int i = 0; i < 12; ++i) {
+                    const double d = (i % 2 == 0) ? 7.5 : 2.5;
+                    ts += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+                    const bool was_active = (stats.judder_episode_active == 1);
+                    const auto res = stuttometer::evaluate_frame_pacing(
+                        stats, d, ts, qpc_freq,
+                        stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 1.5, true, 0.35, 5.5,
+                        stuttometer::PacingProfile::CUSTOM, 3);
+                    if (was_active && res.reason == stuttometer::TriggerReason::STATIC_THRESHOLD) {
+                        saw_static_during_active = true;
+                    }
+                }
+                STUTTO_ASSERT(stats.judder_episode_active == 1);
+                STUTTO_ASSERT(stats.judder_episode_alternations >= 3);
+                STUTTO_ASSERT(!saw_static_during_active);
+            }
+            std::cout << "  -> Symmetric native-refresh judder (60 Hz & 200 Hz) PASSED.\n";
+        }
+
+        // Phase 5 C-04: 1:1 alternating clean-frame ratio guard (A-02)
+        {
+            std::cout << "[TEST] Phase 5: 1:1 alternating clean-frame ratio guard (A-02)...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+            stuttometer::RollingFrameStats stats{};
+            stuttometer::reset_frame_stats(stats, 1000);
+            uint64_t ts = 10'000'000ULL;
+            for (int i = 0; i < 20; ++i) {
+                ts += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                stuttometer::push_clean_frame(stats, 16670, ts, 0.35);
+            }
+            // Feed 1:1 alternating 33.33 / 16.67 ms frames; candidate must clear rather than
+            // accumulating past MAX_CLEAN_FRAMES_BEFORE_STALE_CLEAR.
+            for (int i = 0; i < 16; ++i) {
+                const double d = (i % 2 == 0) ? 33.33 : 16.67;
+                ts += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+                (void)stuttometer::evaluate_frame_pacing(
+                    stats, d, ts, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 17.5035,
+                    stuttometer::PacingProfile::CUSTOM, 5);
+            }
+            STUTTO_ASSERT(stats.candidate_count < 8);
+            std::cout << "  -> 1:1 alternating clean-frame ratio guard PASSED.\n";
+        }
+
+        // Phase 5 C-04: HYBRID static ceiling lift parity (30-45 FPS VRR & HIGH_REFRESH 30 FPS) (B-05 / F-03)
+        {
+            std::cout << "[TEST] Phase 5: HYBRID static ceiling lift parity (B-05 / F-03)...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+
+            // 30-45 FPS VRR: baseline 28.0 ms, 60 Hz static floor 17.5035 ms, mult=2.0, delta=8.0
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 1000);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    ts += stuttometer::ms_to_qpc_delta(28.0, qpc_freq);
+                    stuttometer::push_clean_frame(stats, 28000, ts, 0.35);
+                }
+                ts += stuttometer::ms_to_qpc_delta(42.0, qpc_freq);
+                const auto mid = stuttometer::evaluate_frame_pacing(
+                    stats, 42.0, ts, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 8.0, false, 0.35, 17.5035,
+                    stuttometer::PacingProfile::CUSTOM, 5);
+                STUTTO_ASSERT(!mid.is_stutter);
+                STUTTO_ASSERT(mid.reason == stuttometer::TriggerReason::NONE);
+
+                ts += stuttometer::ms_to_qpc_delta(60.0, qpc_freq);
+                const auto hi = stuttometer::evaluate_frame_pacing(
+                    stats, 60.0, ts, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 8.0, false, 0.35, 17.5035,
+                    stuttometer::PacingProfile::CUSTOM, 5);
+                STUTTO_ASSERT(hi.is_stutter);
+                STUTTO_ASSERT(hi.reason == stuttometer::TriggerReason::RELATIVE_SPIKE);
+            }
+
+            // HIGH_REFRESH 30 FPS: baseline 33.33 ms, static floor 17.5035 ms, mult=1.4, delta=1.5
+            // Lifted ceiling must be 33.33 * 1.4 = 46.662 ms (not 33.33 + 1.5 = 34.83 ms).
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 1000);
+                uint64_t ts = 10'000'000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    ts += stuttometer::ms_to_qpc_delta(33.33, qpc_freq);
+                    stuttometer::push_clean_frame(stats, 33330, ts, 0.35);
+                }
+                ts += stuttometer::ms_to_qpc_delta(40.0, qpc_freq);
+                const auto res = stuttometer::evaluate_frame_pacing(
+                    stats, 40.0, ts, qpc_freq,
+                    stuttometer::FrameTriggerMode::HYBRID,
+                    1.4, 1.5, false, 0.35, 17.5035,
+                    stuttometer::PacingProfile::CUSTOM, 5);
+                STUTTO_ASSERT(!res.is_stutter);
+                STUTTO_ASSERT(res.reason == stuttometer::TriggerReason::NONE);
+            }
+            std::cout << "  -> HYBRID static ceiling lift parity PASSED.\n";
+        }
+
+        // Phase 5 C-04: refocus_epoch preserved across >= 2.0 s pause reset (A-10)
+        {
+            std::cout << "[TEST] Phase 5: refocus_epoch preserved across >= 2.0 s pause reset (A-10)...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+            stuttometer::RollingFrameStats stats{};
+            stuttometer::reset_frame_stats(stats, 1000);
+            uint64_t ts = 10'000'000ULL;
+            for (int i = 0; i < 12; ++i) {
+                ts += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                stuttometer::push_clean_frame(stats, 16670, ts, 0.35);
+            }
+            stats.refocus_epoch = 3;
+            ts += stuttometer::ms_to_qpc_delta(2500.0, qpc_freq);
+            const auto res = stuttometer::evaluate_frame_pacing(
+                stats, 16.67, ts, qpc_freq,
+                stuttometer::FrameTriggerMode::HYBRID,
+                2.0, 4.0, true, 0.35, 17.5035,
+                stuttometer::PacingProfile::CUSTOM, 5);
+            STUTTO_ASSERT(!res.is_stutter);
+            STUTTO_ASSERT(stats.sample_count == 1);
+            STUTTO_ASSERT(stats.refocus_epoch == 3);
+            std::cout << "  -> refocus_epoch preservation across pause PASSED.\n";
+        }
+
         std::cout << "\n>>> ALL 48 FRAME PACING UNIT TESTS PASSED SUCCESSFULLY! <<<\n";
         test_evaluate_frame_pacing_zero_allocations();
         {
@@ -2961,6 +3129,337 @@ int main() {
             }
             STUTTO_ASSERT(recorder.current_head() == 1);
             std::cout << "  -> Hot-path zero-allocation check (FlightRecorder, FixedInFlightTable, SessionBenchmark) PASSED.\n";
+        }
+
+        // Phase 9 (B-02): Frame Generation burst aggregator & non-FG torture tests
+        {
+            std::cout << "[TEST] Validating Phase 9 Frame Generation burst aggregator (FG-01..FG-15)...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+
+            // 1. DLSS FG 2x (short-first AND long-first cold start): 0 false triggers, lock-in at 2x,
+            //    65 ms and 1,083 ms (>655.35 ms) stalls fire with un-divided stall_disp.
+            for (int phase = 0; phase < 2; ++phase) {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                uint8_t last_mult = 0;
+                for (int i = 0; i < 40; ++i) {
+                    const double f = ((i + phase) % 2 == 0) ? 24.95 : 0.5;
+                    qpc += stuttometer::ms_to_qpc_delta(f, qpc_freq);
+                    auto r = stuttometer::evaluate_frame_pacing(
+                        stats, f, qpc, qpc_freq,
+                        stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67,
+                        stuttometer::PacingProfile::AUTO_ADAPTIVE
+                    );
+                    STUTTO_ASSERT(!r.is_stutter);
+                    last_mult = r.fg_multiplier;
+                }
+                // Close trailing buffered short frame if loop ended mid-tuple (phase == 0).
+                if (stuttometer::fg_get_short_streak(stats) > 0) {
+                    qpc += stuttometer::ms_to_qpc_delta(24.95, qpc_freq);
+                    auto r_close = stuttometer::evaluate_frame_pacing(
+                        stats, 24.95, qpc, qpc_freq,
+                        stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67,
+                        stuttometer::PacingProfile::AUTO_ADAPTIVE
+                    );
+                    STUTTO_ASSERT(!r_close.is_stutter);
+                    last_mult = r_close.fg_multiplier;
+                }
+                STUTTO_ASSERT(last_mult == 2);
+
+                // Inject 65 ms stutter tuple (0.5 + 65.0)
+                qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                auto r_s = stuttometer::evaluate_frame_pacing(
+                    stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(r_s.fg_burst_buffered);
+                qpc += stuttometer::ms_to_qpc_delta(65.0, qpc_freq);
+                auto r_l = stuttometer::evaluate_frame_pacing(
+                    stats, 65.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(r_l.is_stutter);
+                STUTTO_ASSERT(r_l.duration_ms > 50.0 && r_l.duration_ms < 56.0);
+
+                // Inject 1,083 ms hitch (> 655.35 ms u16 cap) -> must NEVER wrap (FG-15)
+                qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                auto r_s2 = stuttometer::evaluate_frame_pacing(
+                    stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(r_s2.fg_burst_buffered);
+                qpc += stuttometer::ms_to_qpc_delta(1083.0, qpc_freq);
+                auto r_l2 = stuttometer::evaluate_frame_pacing(
+                    stats, 1083.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(r_l2.is_stutter);
+                STUTTO_ASSERT(r_l2.duration_ms > 1060.0);
+            }
+
+            // 2. Blackwell MFG 3x & 4x: 0 false triggers, lock-in at N, real 80 ms stall fires
+            for (uint8_t N : { uint8_t{3}, uint8_t{4} }) {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                const double s_ms = (N == 3) ? 0.4 : 0.3;
+                const double l_ms = (N == 3) ? 30.0 : 35.0;
+                uint8_t last_mult = 0;
+                for (int t = 0; t < 20; ++t) {
+                    for (uint8_t k = 0; k < N; ++k) {
+                        const double f = (k == 0) ? l_ms : s_ms;
+                        qpc += stuttometer::ms_to_qpc_delta(f, qpc_freq);
+                        auto r = stuttometer::evaluate_frame_pacing(
+                            stats, f, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                            2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                        STUTTO_ASSERT(!r.is_stutter);
+                        last_mult = r.fg_multiplier;
+                    }
+                }
+                if (stuttometer::fg_get_short_streak(stats) > 0) {
+                    qpc += stuttometer::ms_to_qpc_delta(l_ms, qpc_freq);
+                    auto r_close = stuttometer::evaluate_frame_pacing(
+                        stats, l_ms, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    STUTTO_ASSERT(!r_close.is_stutter);
+                    last_mult = r_close.fg_multiplier;
+                }
+                STUTTO_ASSERT(last_mult == N);
+
+                for (uint8_t k = 0; k < N - 1; ++k) {
+                    qpc += stuttometer::ms_to_qpc_delta(s_ms, qpc_freq);
+                    auto rs = stuttometer::evaluate_frame_pacing(
+                        stats, s_ms, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    STUTTO_ASSERT(rs.fg_burst_buffered);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(80.0, qpc_freq);
+                auto rl = stuttometer::evaluate_frame_pacing(
+                    stats, 80.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(rl.is_stutter);
+                STUTTO_ASSERT(rl.fg_tuple_count == N);
+                STUTTO_ASSERT(rl.duration_ms > 50.0);
+            }
+
+            // 3. Non-FG burst abort (FG-01): 4th consecutive short frame aborts burst cleanly
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                for (int i = 0; i < 16; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 16.67, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                }
+                for (int s = 0; s < 3; ++s) {
+                    qpc += stuttometer::ms_to_qpc_delta(1.5, qpc_freq);
+                    auto rs = stuttometer::evaluate_frame_pacing(
+                        stats, 1.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    STUTTO_ASSERT(rs.fg_burst_buffered);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(1.5, qpc_freq);
+                auto r4 = stuttometer::evaluate_frame_pacing(
+                    stats, 1.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(!r4.fg_burst_buffered);
+                STUTTO_ASSERT(r4.fg_aborted_short_count == 3);
+                STUTTO_ASSERT(stuttometer::fg_get_mult(stats) == 0);
+            }
+
+            // 4. Non-FG pre-lock seed safety guard (FG-07): stray 1.0 ms + 80 ms real stutter MUST fire
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                for (int i = 0; i < 16; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 16.67, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(1.0, qpc_freq);
+                (void)stuttometer::evaluate_frame_pacing(
+                    stats, 1.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                qpc += stuttometer::ms_to_qpc_delta(80.0, qpc_freq);
+                auto rs = stuttometer::evaluate_frame_pacing(
+                    stats, 80.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(rs.is_stutter);
+                STUTTO_ASSERT(stuttometer::fg_get_mult(stats) == 0);
+            }
+
+            // 5. High-refresh judder non-interference (FG-06): 200/240/360 Hz judder keeps fg_mult == 0
+            struct JudCase { double lo; double hi; };
+            for (const auto& jc : { JudCase{2.5, 7.5}, JudCase{1.8, 6.53}, JudCase{1.2, 4.35} }) {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                for (int i = 0; i < 30; ++i) {
+                    const double f = (i % 2 == 0) ? jc.lo : jc.hi;
+                    qpc += stuttometer::ms_to_qpc_delta(f, qpc_freq);
+                    auto r = stuttometer::evaluate_frame_pacing(
+                        stats, f, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    STUTTO_ASSERT(r.fg_multiplier == 0);
+                    STUTTO_ASSERT(!r.fg_burst_buffered);
+                }
+            }
+
+            // 6. Mid-tuple normal-frame abort & FG-toggle-off decay (4 normal frames clear lock)
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    qpc += stuttometer::ms_to_qpc_delta(24.95, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 24.95, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                }
+                STUTTO_ASSERT(stuttometer::fg_get_mult(stats) == 2);
+
+                // Mid-tuple abort: short 1.2 ms (< 3.0 && < 0.30*12.7) followed by 3.2 ms (not short, < 3.0*1.2)
+                qpc += stuttometer::ms_to_qpc_delta(1.2, qpc_freq);
+                auto rs = stuttometer::evaluate_frame_pacing(
+                    stats, 1.2, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(rs.fg_burst_buffered);
+                qpc += stuttometer::ms_to_qpc_delta(3.2, qpc_freq);
+                auto ra = stuttometer::evaluate_frame_pacing(
+                    stats, 3.2, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                STUTTO_ASSERT(ra.fg_aborted_short_count == 1);
+
+                // 3 more normal frames -> total 4 normal frames clears FG lock completely
+                for (int n = 0; n < 3; ++n) {
+                    qpc += stuttometer::ms_to_qpc_delta(12.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 12.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                }
+                STUTTO_ASSERT(stuttometer::fg_get_mult(stats) == 0);
+                STUTTO_ASSERT(stats.fg_tuple_ema_10us == 0);
+            }
+
+            // 7. Dynamic 160 -> 80 -> 160 FPS FG shift adaptation (zero livelock)
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 1000000ULL;
+                // 160 Hz FG 2x (0.5 + 12.0 ms -> ~6.25 ms displayed)
+                for (int i = 0; i < 20; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    qpc += stuttometer::ms_to_qpc_delta(12.0, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 12.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                }
+                // Drop to 80 Hz FG 2x (0.5 + 24.5 ms -> ~12.5 ms displayed) -> promotes cleanly
+                for (int i = 0; i < 70; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    qpc += stuttometer::ms_to_qpc_delta(24.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 24.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                }
+                STUTTO_ASSERT(stuttometer::calculate_mean_ms(stats) > 10.0);
+                // Jump back up to 160 Hz FG 2x -> closing-long stays unlocked & slides EMA
+                for (int i = 0; i < 30; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    qpc += stuttometer::ms_to_qpc_delta(12.0, qpc_freq);
+                    auto r = stuttometer::evaluate_frame_pacing(
+                        stats, 12.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 16.67, stuttometer::PacingProfile::AUTO_ADAPTIVE);
+                    STUTTO_ASSERT(!r.is_stutter);
+                }
+                STUTTO_ASSERT(stuttometer::calculate_mean_ms(stats) < 10.5);
+            }
+
+            // 8. End-to-end TriggerEngine -> SessionBenchmark: detected_fg_multiplier, STATIC_ONLY, unfocused preservation
+            {
+                stuttometer::TriggerConfig tcfg{};
+                tcfg.target_pid = 5150;
+                tcfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+                tcfg.present_threshold_ms = 16.67;
+                tcfg.min_report_severity = stuttometer::ReportSeverity::ALL;
+                stuttometer::TriggerEngine engine(tcfg, qpc_freq);
+                stuttometer::SessionBenchmark bench(qpc_freq);
+                bench.retarget(5150);
+                engine.set_benchmark_sink(&bench);
+                engine.set_target_foreground(true, true, 5150);
+                bench.set_target_foreground(true, true, 5150);
+
+                uint64_t qpc = 10000000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    (void)engine.on_dxgi_present(5150, 1, 0.5, qpc, 1, 0);
+                    qpc += stuttometer::ms_to_qpc_delta(24.95, qpc_freq);
+                    (void)engine.on_dxgi_present(5150, 1, 24.95, qpc, 1, 0);
+                }
+                auto sum = bench.get_summary(false);
+                STUTTO_ASSERT(sum.detected_fg_multiplier == 2);
+                STUTTO_ASSERT(sum.total_frames == 40);
+
+                // Unfocused frames must still be preserved (unfocused_frames_excluded increments)
+                engine.set_target_foreground(false, true, 5150);
+                bench.set_target_foreground(false, true, 5150);
+                qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                (void)engine.on_dxgi_present(5150, 1, 16.67, qpc, 1, 0);
+                auto sum2 = bench.get_summary(false);
+                STUTTO_ASSERT(sum2.unfocused_frames_excluded >= 1);
+            }
+
+            // 9. Phase R2 (#7b): Step 2 judder close on a closing FG 2x tuple populates fg_tuple_count == 2
+            {
+                stuttometer::RollingFrameStats stats{};
+                stuttometer::reset_frame_stats(stats, 0);
+                uint64_t qpc = 10000000ULL;
+                for (int i = 0; i < 16; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(16.666, qpc_freq);
+                    stuttometer::push_clean_frame(stats, 16666, qpc, 0.35);
+                }
+                // Inject a qualified open judder episode that ended > 500 ms ago
+                stats.judder_episode_active = 1;
+                stats.judder_episode_alternations = 5;
+                stats.judder_episode_max_swing_q100 = 55;
+                stats.judder_episode_start_qpc = qpc - stuttometer::ms_to_qpc_delta(900.0, qpc_freq);
+                stats.judder_episode_last_alt_qpc = qpc - stuttometer::ms_to_qpc_delta(600.0, qpc_freq);
+
+                // Feed a 2x FG tuple: 0.5 ms short + 32.8 ms closing long (avg = 16.65 ms, closes judder via gap >= 500ms)
+                qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                auto r_short = stuttometer::evaluate_frame_pacing(
+                    stats, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                STUTTO_ASSERT(r_short.fg_burst_buffered);
+
+                qpc += stuttometer::ms_to_qpc_delta(32.8, qpc_freq);
+                auto r_close = stuttometer::evaluate_frame_pacing(
+                    stats, 32.8, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                STUTTO_ASSERT(r_close.is_stutter);
+                STUTTO_ASSERT(r_close.reason == stuttometer::TriggerReason::CADENCE_JUDDER);
+                STUTTO_ASSERT(r_close.fg_tuple_count == 2);
+                STUTTO_ASSERT(std::abs(r_close.fg_effective_frame_ms - 16.65) < 0.05);
+                STUTTO_ASSERT(r_close.duration_ms >= 290.0 && r_close.duration_ms <= 310.0);
+            }
+
+            std::cout << "  -> Phase 9 Frame Generation burst aggregator tests PASSED.\n";
         }
         return 0;
     } catch (const std::exception& e) {

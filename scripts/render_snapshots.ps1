@@ -295,13 +295,25 @@ if (-not (Test-Path $cardTestExe)) {
     throw "Required executable not found: $cardTestExe. Build Release targets before running render_snapshots.ps1."
 }
 Write-Host "Rendering Visual Card via CardRenderer engine..." -ForegroundColor Cyan
-$env:STUTTO_DUMP_CARD_DIR = $assetsPath
-& $cardTestExe | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Remove-Item Env:\STUTTO_DUMP_CARD_DIR -ErrorAction SilentlyContinue
-    throw "test_card_renderer failed during snapshot generation with exit code $LASTEXITCODE"
+$prevDumpDir = $env:STUTTO_DUMP_CARD_DIR
+try {
+    $env:STUTTO_DUMP_CARD_DIR = $assetsPath
+    $output = & $cardTestExe 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "test_card_renderer failed during snapshot generation with exit code $LASTEXITCODE"
+    }
+} finally {
+    if ($null -eq $prevDumpDir) {
+        Remove-Item Env:\STUTTO_DUMP_CARD_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:STUTTO_DUMP_CARD_DIR = $prevDumpDir
+    }
 }
-Remove-Item Env:\STUTTO_DUMP_CARD_DIR
+$expectedCard = Join-Path $assetsPath "dummy_card_game_engine.png"
+if (-not (Test-Path $expectedCard)) {
+    throw "Expected rendered card missing after test_card_renderer: $expectedCard"
+}
 # Clean up unreferenced auxiliary cards to keep repo clean
 Remove-Item -Path "$assetsPath\dummy_card_audio_glitch.png", "$assetsPath\dummy_card_contention.png", "$assetsPath\dummy_card_dwm.png" -ErrorAction SilentlyContinue
 

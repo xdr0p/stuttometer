@@ -71,7 +71,7 @@ public:
     );
 
     bool write_report(const DiagnosticReport& report, bool redact = false);
-    bool write_summary(const BenchmarkSummary& summary);
+    bool write_summary(const BenchmarkSummary& summary, bool redact = false);
     bool write_cli_summary(uint64_t reports_total, double duration_ms);
 
     void close();
@@ -85,6 +85,7 @@ private:
     IdRemapper remapper_;
     bool redact_{false};
     bool redact_addresses_{false};
+    bool any_report_redacted_{false};
 };
 
 /**

@@ -15,7 +15,15 @@
 
 namespace stuttometer {
 
-NdjsonWriter::NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::path base_path, size_t max_bytes, size_t max_files, size_t ring_capacity)
+NdjsonWriter::NdjsonWriter(
+    std::FILE* file,
+    bool owns_file,
+    std::filesystem::path base_path,
+    size_t max_bytes,
+    size_t max_files,
+    size_t ring_capacity,
+    std::function<NdjsonMetaSnapshot()> initial_meta_source
+)
     : ring_capacity_((ring_capacity >= 2 && (ring_capacity & (ring_capacity - 1)) == 0) ? ring_capacity : DEFAULT_RING_CAPACITY)
     , ring_mask_(ring_capacity_ - 1)
     , file_(file)
@@ -23,11 +31,28 @@ NdjsonWriter::NdjsonWriter(std::FILE* file, bool owns_file, std::filesystem::pat
     , base_path_(std::move(base_path))
     , max_bytes_(max_bytes)
     , max_files_(std::max<size_t>(1, max_files))
+    , meta_source_(std::move(initial_meta_source))
 {
     try {
         ring_ = std::make_unique<Cell[]>(ring_capacity_);
         for (size_t i = 0; i < ring_capacity_; ++i) {
             ring_[i].sequence.store(i, std::memory_order_relaxed);
+        }
+        // Emit line-1 meta synchronously BEFORE launching worker_thread_ (A-20)
+        if (meta_source_) {
+            try {
+                emit_meta_line();
+            } catch (const std::exception& ex) {
+                io_errors_.fetch_add(1, std::memory_order_relaxed);
+                if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                    std::cerr << "[NDJSON] Error: Exception in initial emit_meta_line: " << ex.what() << "\n";
+                }
+            } catch (...) {
+                io_errors_.fetch_add(1, std::memory_order_relaxed);
+                if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                    std::cerr << "[NDJSON] Error: Unknown exception in initial emit_meta_line.\n";
+                }
+            }
         }
         worker_thread_ = std::thread(&NdjsonWriter::worker_loop, this);
     } catch (...) {
@@ -40,7 +65,8 @@ std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
     const std::filesystem::path& base_path,
     size_t max_bytes_per_file,
     size_t max_files,
-    size_t ring_capacity
+    size_t ring_capacity,
+    std::function<NdjsonMetaSnapshot()> initial_meta_source
 ) {
     if (base_path.has_parent_path()) {
         std::error_code ec;
@@ -55,14 +81,18 @@ std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_file(
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file_guard(f, &std::fclose);
     (void)std::setvbuf(file_guard.get(), nullptr, _IOFBF, 256 * 1024);
     auto writer = std::unique_ptr<NdjsonWriter>(
-        new NdjsonWriter(file_guard.get(), true, base_path, max_bytes_per_file, max_files, ring_capacity));
+        new NdjsonWriter(file_guard.get(), true, base_path, max_bytes_per_file, max_files, ring_capacity, std::move(initial_meta_source)));
     file_guard.release();
     return writer;
 }
 
-std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_stream(std::FILE* stream, size_t ring_capacity) {
+std::unique_ptr<NdjsonWriter> NdjsonWriter::create_for_stream(
+    std::FILE* stream,
+    size_t ring_capacity,
+    std::function<NdjsonMetaSnapshot()> initial_meta_source
+) {
     if (!stream) return nullptr;
-    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(stream, false, {}, 0, 0, ring_capacity));
+    return std::unique_ptr<NdjsonWriter>(new NdjsonWriter(stream, false, {}, 0, 0, ring_capacity, std::move(initial_meta_source)));
 }
 
 NdjsonWriter::~NdjsonWriter() {
@@ -306,8 +336,11 @@ void NdjsonWriter::rotate_files() {
                     }
                 } else {
                     (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
+                    // Preserve actual_size on "ab" fallback so 2 * max_bytes_ cap is enforced accurately (A-49)
+                    current_file_bytes_ = (actual_size <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
+                        ? static_cast<size_t>(actual_size)
+                        : (std::numeric_limits<size_t>::max)();
                 }
-                current_file_bytes_ = 0;
             } else {
                 if (!rotation_error_logged_.exchange(true, std::memory_order_relaxed)) {
                     std::cerr << "[NDJSON] Error: Rotation rename persistently failed for " << format_base_path_utf8()
@@ -342,22 +375,12 @@ void NdjsonWriter::rotate_files() {
             std::cerr << "[NDJSON] Error: Exception during file rotation (" << format_base_path_utf8()
                       << "): " << ex.what() << "\n";
         }
-        // Attempt fallback reopen only if base_path_ is not already open (prevents FILE* leak).
-        if (!file_) {
-#if defined(_WIN32)
-            file_ = _wfopen(base_path_.c_str(), L"wb");
-#else
-            file_ = std::fopen(base_path_.string().c_str(), "wb");
-#endif
-            if (!file_) {
-                io_errors_.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                (void)std::setvbuf(file_, nullptr, _IOFBF, 256 * 1024);
-                current_file_bytes_ = 0;
-                try {
-                    emit_meta_line();
-                } catch (...) {}
-            }
+        // Never reopen "wb" if rename did not occur (A-49): leave file closed on exception.
+    } catch (...) {
+        io_errors_.fetch_add(1, std::memory_order_relaxed);
+        if (!rotate_exception_logged_.exchange(true, std::memory_order_relaxed)) {
+            std::cerr << "[NDJSON] Error: Unknown exception during file rotation (" << format_base_path_utf8()
+                      << ").\n";
         }
     }
 }
@@ -405,6 +428,23 @@ void NdjsonWriter::worker_loop() {
             if (dequeue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                 EtwEventRecord rec = cell.record;
                 cell.sequence.store(pos + ring_mask_ + 1, std::memory_order_release);
+
+                // Re-check meta_resync_pending_ immediately before writing each dequeued record (A-20)
+                if (meta_resync_pending_.exchange(false, std::memory_order_acquire)) {
+                    try {
+                        emit_meta_line();
+                    } catch (const std::exception& ex) {
+                        io_errors_.fetch_add(1, std::memory_order_relaxed);
+                        if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                            std::cerr << "[NDJSON] Error: Exception in emit_meta_line: " << ex.what() << "\n";
+                        }
+                    } catch (...) {
+                        io_errors_.fetch_add(1, std::memory_order_relaxed);
+                        if (!io_error_logged_.exchange(true, std::memory_order_relaxed)) {
+                            std::cerr << "[NDJSON] Error: Unknown exception in emit_meta_line.\n";
+                        }
+                    }
+                }
 
                 const std::string_view cat_sv = category_to_string(static_cast<EventCategory>(rec.category));
                 uint64_t payload_u64 = 0;

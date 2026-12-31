@@ -143,6 +143,7 @@ add_executable(stuttometer_gui WIN32
   src/gui/main_gui.cpp
   src/gui/sound_cues.cpp
   src/gui/theme.cpp
+  src/gui/gui_i18n.cpp
   src/gui/gui_state.cpp
   src/gui/dark_controls.cpp
   src/gui/gui_helpers.cpp
@@ -317,6 +318,7 @@ add_executable(test_card_renderer
   tests/test_card_renderer.cpp
   src/gui/card_renderer.cpp
   src/gui/theme.cpp
+  src/gui/gui_i18n.cpp
   src/gui/osd_toast.cpp
 )
 target_include_directories(test_card_renderer
@@ -398,6 +400,7 @@ add_executable(test_gui_helpers
   tests/test_gui_helpers.cpp
   src/gui/sound_cues.cpp
   src/gui/theme.cpp
+  src/gui/gui_i18n.cpp
   src/gui/dark_controls.cpp
   src/gui/gui_helpers.cpp
 )

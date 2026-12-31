@@ -51,37 +51,59 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
             }
         }
 
-        // Check for NT device / object-namespace paths, e.g. "\Device\HarddiskVolume3\...", "\??\...", "\SystemRoot\..."
+        // Check for NT device / object-namespace / registry / volume-less Users paths & file:/smb: URIs (A-17)
         bool is_nt_path = false;
         size_t nt_min_end = 0;
-        if (i < text.size() && text[i] == '\\' &&
-            (i == 0 || (!std::isalnum(static_cast<unsigned char>(text[i - 1])) && text[i - 1] != '\\'))) {
-            auto starts_with_ci = [&](std::string_view pfx) {
-                if (i + pfx.size() > text.size()) return false;
-                for (size_t k = 0; k < pfx.size(); ++k) {
-                    if (std::tolower(static_cast<unsigned char>(text[i + k])) !=
-                        std::tolower(static_cast<unsigned char>(pfx[k]))) {
-                        return false;
-                    }
+        auto starts_with_ci_at = [&](size_t pos, std::string_view pfx) -> bool {
+            if (pos + pfx.size() > text.size()) return false;
+            for (size_t k = 0; k < pfx.size(); ++k) {
+                if (std::tolower(static_cast<unsigned char>(text[pos + k])) !=
+                    std::tolower(static_cast<unsigned char>(pfx[k]))) {
+                    return false;
                 }
-                return true;
-            };
-            if (starts_with_ci("\\Device\\")) {
-                is_nt_path = true;
-                nt_min_end = i + 8;
-            } else if (starts_with_ci("\\??\\")) {
-                is_nt_path = true;
-                nt_min_end = i + 4;
-            } else if (starts_with_ci("\\SystemRoot\\")) {
-                is_nt_path = true;
-                nt_min_end = i + 12;
-            } else if (starts_with_ci("\\DosDevices\\")) {
-                is_nt_path = true;
-                nt_min_end = i + 12;
-            } else if (starts_with_ci("\\Global??\\")) {
-                is_nt_path = true;
-                nt_min_end = i + 10;
             }
+            return true;
+        };
+        const bool at_token_start = (i == 0 || (!std::isalnum(static_cast<unsigned char>(text[i - 1])) &&
+                                                text[i - 1] != '\\' && text[i - 1] != '/'));
+        if (at_token_start && (text[i] == '\\' || text[i] == '/')) {
+            constexpr std::string_view kNtPrefixes[] = {
+                "\\Device\\", "/Device/",
+                "\\??\\", "/??/",
+                "\\SystemRoot\\", "/SystemRoot/",
+                "\\DosDevices\\", "/DosDevices/",
+                "\\Global??\\", "/Global??/",
+                "\\Registry\\", "/Registry/",
+                "\\Users\\", "/Users/"
+            };
+            for (std::string_view pfx : kNtPrefixes) {
+                if (starts_with_ci_at(i, pfx)) {
+                    is_nt_path = true;
+                    nt_min_end = i + pfx.size();
+                    break;
+                }
+            }
+        }
+        if (!is_nt_path && at_token_start) {
+            constexpr std::string_view kRegAndUriPrefixes[] = {
+                "HKEY_LOCAL_MACHINE\\", "HKEY_CURRENT_USER\\", "HKEY_USERS\\",
+                "HKEY_CLASSES_ROOT\\", "HKEY_CURRENT_CONFIG\\",
+                "HKLM\\", "HKCU\\", "HKU\\", "HKCR\\", "HKCC\\",
+                "file://", "smb://"
+            };
+            for (std::string_view pfx : kRegAndUriPrefixes) {
+                if (starts_with_ci_at(i, pfx)) {
+                    is_nt_path = true;
+                    nt_min_end = i + pfx.size();
+                    break;
+                }
+            }
+        }
+        // Prevent file:// / smb:// from being double-classified as a drive or UNC path
+        const bool is_uri = is_nt_path && (starts_with_ci_at(i, "file://") || starts_with_ci_at(i, "smb://"));
+        if (is_uri) {
+            is_drive_path = false;
+            is_unc_path = false;
         }
 
         if (is_drive_path || is_unc_path || is_nt_path) {
@@ -122,9 +144,13 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                     if (candidate == std::string_view::npos) {
                         break;
                     }
-                    if (quote_char == '\'' && is_embedded_apostrophe(candidate, i, false)) {
-                        search_pos = candidate + 1;
-                        continue;
+                    if (quote_char == '\'' && is_embedded_apostrophe(candidate, i, true)) {
+                        const size_t next_q = text.find('\'', candidate + 1);
+                        const size_t eol = text.find_first_of("\r\n", candidate + 1);
+                        if (next_q != std::string_view::npos && (eol == std::string_view::npos || next_q < eol)) {
+                            search_pos = candidate + 1;
+                            continue;
+                        }
                     }
                     close_quote_pos = candidate;
                     break;
@@ -156,6 +182,19 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
             int paren_depth = 0;
             int bracket_depth = 0;
             int brace_depth = 0;
+            auto has_later_sep_before_ws = [&](size_t from) -> bool {
+                for (size_t k = from + 1; k < text.size(); ++k) {
+                    const char ch = text[k];
+                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+                        ch == '"' || ch == '`' || ch == '>' || ch == '<') {
+                        return false;
+                    }
+                    if (ch == '\\' || ch == '/') {
+                        return true;
+                    }
+                }
+                return false;
+            };
             while (end < text.size()) {
                 char c = text[end];
                 if (c == '\'') {
@@ -163,14 +202,18 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                         break;
                     }
                 } else if (c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '`' ||
-                    c == ',' || c == ';' || c == '>' || c == '<') {
+                    c == '>' || c == '<' || (is_uri && c == ' ')) {
                     break;
+                } else if (c == ',' || c == ';') {
+                    if (!has_later_sep_before_ws(end)) {
+                        break;
+                    }
                 } else if (c == '(') {
                     ++paren_depth;
                 } else if (c == ')') {
                     if (paren_depth > 0) {
                         --paren_depth;
-                    } else {
+                    } else if (!has_later_sep_before_ws(end)) {
                         // Unbalanced closing paren opened before path
                         break;
                     }
@@ -179,7 +222,7 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                 } else if (c == ']') {
                     if (bracket_depth > 0) {
                         --bracket_depth;
-                    } else {
+                    } else if (!has_later_sep_before_ws(end)) {
                         break;
                     }
                 } else if (c == '{') {
@@ -187,7 +230,7 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
                 } else if (c == '}') {
                     if (brace_depth > 0) {
                         --brace_depth;
-                    } else {
+                    } else if (!has_later_sep_before_ws(end)) {
                         break;
                     }
                 }
@@ -237,6 +280,17 @@ inline std::string redact_paths_and_usernames_in_text_with_user(std::string_view
         ++i;
     }
 
+    // Delegate non-ASCII username matching to UTF-16 case-folding helper (A-18)
+    bool has_non_ascii_user = false;
+    for (unsigned char ch : username) {
+        if (ch >= 0x80) {
+            has_non_ascii_user = true;
+            break;
+        }
+    }
+    if (has_non_ascii_user) {
+        return redact_unicode_username_utf8(result, username);
+    }
     return result;
 }
 
@@ -400,11 +454,16 @@ inline std::string redact_diagnosis_summary(
     const Diagnosis& diag,
     const std::vector<uint32_t>& ids_to_redact
 ) {
-    std::string s = redact_text_with_ids(diag.summary, ids_to_redact);
+    // Run module/process masking BEFORE redact_text_with_ids so paths/usernames and
+    // numeric tokens do not break module/process matching (A-45).
+    std::string s = diag.summary;
 
     auto mask_module_candidate = [&](std::string_view token) {
         while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
         while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
+        if (const size_t slash = token.find_last_of("\\/"); slash != std::string_view::npos) {
+            token.remove_prefix(slash + 1);
+        }
         if (const size_t paren = token.find(" ("); paren != std::string_view::npos) {
             std::string_view before_paren = token.substr(0, paren);
             if (before_paren.find('.') != std::string_view::npos) {
@@ -439,11 +498,19 @@ inline std::string redact_diagnosis_summary(
         mask_module_candidate(report.attribution_process);
     }
 
-    if (!report.target_process.empty() &&
-        report.target_process.find('.') != std::string::npos) {
-        s = replace_token_ci(s, report.target_process, "Process_REDACTED");
+    if (!report.target_process.empty()) {
+        const bool is_generic =
+            (report.target_process == "Unknown" ||
+             report.target_process == "Target Process" ||
+             report.target_process == "System" ||
+             report.target_process.rfind("Target Process (PID ", 0) == 0);
+        if (!is_generic &&
+            (report.target_process.find('.') != std::string::npos || report.target_process.size() >= 4)) {
+            s = replace_token_ci(s, report.target_process, "Process_REDACTED");
+        }
     }
 
+    s = redact_text_with_ids(s, ids_to_redact);
     return mask_sys_tokens_in_text(s);
 }
 

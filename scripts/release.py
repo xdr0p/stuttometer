@@ -75,7 +75,15 @@ def run_cmd(cmd, check=True, cwd=ROOT_DIR):
     """Executes a command (list with shell=False, or string with shell=True) and streams output."""
     use_shell = isinstance(cmd, str)
     print(f"\n[EXEC] {cmd} (cwd={cwd})")
-    res = subprocess.run(cmd, shell=use_shell, cwd=cwd, text=True, capture_output=True)
+    res = subprocess.run(
+        cmd,
+        shell=use_shell,
+        cwd=cwd,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+    )
     if res.stdout:
         print(res.stdout.strip())
     if res.stderr:
@@ -88,7 +96,7 @@ def run_cmd(cmd, check=True, cwd=ROOT_DIR):
 def get_current_version():
     """Reads current project version from include/stuttometer/version.hpp."""
     ver_path = os.path.join(ROOT_DIR, "include", "stuttometer", "version.hpp")
-    with open(ver_path, "r", encoding="utf-8") as f:
+    with open(ver_path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
     m = re.search(r'#define STUTTOMETER_VERSION_STRING "(\d+\.\d+\.\d+)"', content)
     if not m:
@@ -120,7 +128,7 @@ def update_file_version(target_def, new_version, dry_run=False):
     if not os.path.exists(full_path):
         raise FileNotFoundError(f"Target file not found: {full_path}")
 
-    with open(full_path, "r", encoding="utf-8") as f:
+    with open(full_path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
 
     major, minor, patch = new_version.split(".")
@@ -161,7 +169,14 @@ def audit_codebase_for_stray_versions(old_version, allow_stray=False):
         ":!include/stuttometer/version.hpp",
         ":!src/gui/stuttometer_gui.manifest"
     ]
-    res = subprocess.run(cmd, cwd=ROOT_DIR, text=True, capture_output=True)
+    res = subprocess.run(
+        cmd,
+        cwd=ROOT_DIR,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+    )
     if res.returncode not in (0, 1):
         raise RuntimeError(
             f"git grep failed with exit code {res.returncode}: {res.stderr.strip()}"
@@ -181,7 +196,7 @@ def audit_codebase_for_stray_versions(old_version, allow_stray=False):
 def get_manifest_version():
     """Reads assembly version (X.Y.Z.W) from src/gui/stuttometer_gui.manifest."""
     manifest_path = os.path.join(ROOT_DIR, "src", "gui", "stuttometer_gui.manifest")
-    with open(manifest_path, "r", encoding="utf-8") as f:
+    with open(manifest_path, "r", encoding="utf-8", newline="") as f:
         content = f.read()
     m = re.search(
         r'<assemblyIdentity\b(?=[^>]*\bname="Stuttometer\.GUI")[^>]*\bversion="(\d+\.\d+\.\d+\.\d+)"',
@@ -237,6 +252,16 @@ def run_preflight_checks(target_ver, dry_run=False, skip_push=False):
             f"Pre-flight check FAILED: current branch is '{branch}', expected 'main'."
         )
     print("  [PASS] Branch is main.")
+
+    run_cmd(["git", "fetch", "origin", "main"], check=True)
+    head_sha = run_cmd(["git", "rev-parse", "HEAD"], check=True).stdout.strip()
+    origin_sha = run_cmd(["git", "rev-parse", "origin/main"], check=True).stdout.strip()
+    if head_sha != origin_sha:
+        raise RuntimeError(
+            f"Pre-flight check FAILED: HEAD ({head_sha[:12]}) != origin/main ({origin_sha[:12]}). "
+            "Pull/rebase or push local commits before releasing."
+        )
+    print(f"  [PASS] HEAD matches origin/main ({head_sha[:12]}).")
 
     tag_name = f"v{target_ver}"
     local_tag = run_cmd(["git", "tag", "--list", tag_name], check=True)
@@ -299,7 +324,9 @@ def get_github_token():
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     try:
         out, err = proc.communicate("protocol=https\nhost=github.com\n", timeout=60)
@@ -390,15 +417,16 @@ def _vt_upload_file(fpath, aname, api_key):
 
 
 def _format_vt_stats(stats):
-    """Formats VirusTotal last_analysis_stats/stats dict as 'M/Total'."""
+    """Formats VirusTotal last_analysis_stats/stats dict as '(malicious+suspicious)/Total'."""
     malicious = stats.get("malicious", 0)
     suspicious = stats.get("suspicious", 0)
     undetected = stats.get("undetected", 0)
     harmless = stats.get("harmless", 0)
-    total = malicious + suspicious + undetected + harmless
+    flagged = malicious + suspicious
+    total = flagged + undetected + harmless
     if total == 0:
         return "Pending"
-    return f"{malicious}/{total}"
+    return f"{flagged}/{total}"
 
 
 def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
@@ -510,6 +538,11 @@ def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
                 print(f"  [VT WARNING] {aname}: poll failed ({exc}); falling back to link.")
         pending = still_pending
 
+    # Replace any remaining timed-out "Pending" entries with "Check on VirusTotal" (A-54)
+    for entry in entries:
+        if entry["label"] == "Pending":
+            entry["label"] = "Check on VirusTotal"
+
     rows = [f"| `{e['name']}` | `{e['sha256']}` | [{e['label']}]({e['url']}) |" for e in entries]
 
     if not rows:
@@ -527,14 +560,27 @@ def build_checksums_and_vt_section(assets, vt_api_key="", skip_vt=False):
     return "\n".join(lines)
 
 
-def publish_github_release(version, title, body_text, skip_vt=False):
+def _parse_next_link(link_header):
+    """Extracts the rel=\"next\" URL from a GitHub Link response header."""
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        if 'rel="next"' in part:
+            m = re.search(r"<([^>]+)>", part)
+            if m:
+                return m.group(1)
+    return None
+
+
+def publish_github_release(version, title, body_text, skip_vt=False, vt_section=None):
     """Publishes release as a draft, uploads assets, then publishes atomically."""
     token = get_github_token()
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "Stuttometer-Release-Script"
+        "User-Agent": "Stuttometer-Release-Script",
     }
+    json_headers = {**headers, "Content-Type": "application/json"}
 
     verify_github_auth(token)
 
@@ -548,8 +594,9 @@ def publish_github_release(version, title, body_text, skip_vt=False):
         (os.path.join(ROOT_DIR, "build", "Release", "stuttometer_gui.exe"), "stuttometer_gui.exe", "application/octet-stream")
     ]
 
-    vt_api_key = os.environ.get("VT_API_KEY", "").strip()
-    vt_section = build_checksums_and_vt_section(assets, vt_api_key=vt_api_key, skip_vt=skip_vt)
+    if vt_section is None:
+        vt_api_key = os.environ.get("VT_API_KEY", "").strip()
+        vt_section = build_checksums_and_vt_section(assets, vt_api_key=vt_api_key, skip_vt=skip_vt)
 
     release_body = body_text or f"## {release_name}\n\nAutomated release for {tag_name}."
     if vt_section:
@@ -568,7 +615,7 @@ def publish_github_release(version, title, body_text, skip_vt=False):
     req = urllib.request.Request(
         "https://api.github.com/repos/xdr0p/stuttometer/releases",
         data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
+        headers=json_headers,
         method="POST"
     )
 
@@ -577,7 +624,17 @@ def publish_github_release(version, title, body_text, skip_vt=False):
             rel_data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
         err = e.read().decode("utf-8", errors="replace")
+        is_already_exists = False
         if e.code == 422:
+            try:
+                err_json = json.loads(err)
+                is_already_exists = any(
+                    isinstance(item, dict) and item.get("code") == "already_exists"
+                    for item in err_json.get("errors", [])
+                )
+            except ValueError:
+                is_already_exists = "already_exists" in err
+        if e.code == 422 and is_already_exists:
             print(f"Release already exists for {tag_name}, fetching existing release...")
             req_get = urllib.request.Request(
                 f"https://api.github.com/repos/xdr0p/stuttometer/releases/tags/{tag_name}",
@@ -588,14 +645,15 @@ def publish_github_release(version, title, body_text, skip_vt=False):
                     rel_data = json.loads(resp_get.read().decode("utf-8", errors="replace"))
             except urllib.error.HTTPError as get_err:
                 if get_err.code == 404:
-                    # Existing release may be a draft; search releases list
-                    req_list = urllib.request.Request(
-                        "https://api.github.com/repos/xdr0p/stuttometer/releases?per_page=100",
-                        headers=headers
-                    )
-                    with urllib.request.urlopen(req_list, timeout=60) as resp_list:
-                        releases = json.loads(resp_list.read().decode("utf-8", errors="replace"))
-                    rel_data = next((r for r in releases if r.get("tag_name") == tag_name), None)
+                    # Existing release may be a draft; paginate through releases list
+                    rel_data = None
+                    next_url = "https://api.github.com/repos/xdr0p/stuttometer/releases?per_page=100"
+                    while next_url and rel_data is None:
+                        req_list = urllib.request.Request(next_url, headers=headers)
+                        with urllib.request.urlopen(req_list, timeout=60) as resp_list:
+                            releases = json.loads(resp_list.read().decode("utf-8", errors="replace"))
+                            rel_data = next((r for r in releases if r.get("tag_name") == tag_name), None)
+                            next_url = _parse_next_link(resp_list.headers.get("Link"))
                     if rel_data is None:
                         raise RuntimeError(f"GitHub release 422 for {tag_name}, but could not locate existing release.")
                 else:
@@ -610,7 +668,7 @@ def publish_github_release(version, title, body_text, skip_vt=False):
             req_patch = urllib.request.Request(
                 patch_url,
                 data=json.dumps(patch_payload).encode("utf-8"),
-                headers=headers,
+                headers=json_headers,
                 method="PATCH"
             )
             with urllib.request.urlopen(req_patch, timeout=60) as resp_patch:
@@ -656,16 +714,34 @@ def publish_github_release(version, title, body_text, skip_vt=False):
         with open(fpath, "rb") as f:
             body = f.read()
 
-        up_req = urllib.request.Request(upload_url, data=body, headers=up_headers, method="POST")
-        try:
-            with urllib.request.urlopen(up_req, timeout=60) as resp:
-                asset_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                print(f"  -> Uploaded: {asset_data.get('browser_download_url')}")
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
-            msg = f"Failed to upload {aname} (HTTP {e.code}): {err_body}"
-            print(f"  -> [ERROR] {msg}", file=sys.stderr)
-            upload_failures.append(msg)
+        uploaded_ok = False
+        last_err_msg = ""
+        for attempt in range(1, 4):
+            up_req = urllib.request.Request(upload_url, data=body, headers=up_headers, method="POST")
+            try:
+                with urllib.request.urlopen(up_req, timeout=120) as resp:
+                    asset_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    print(f"  -> Uploaded: {asset_data.get('browser_download_url')}")
+                    uploaded_ok = True
+                    break
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace")
+                last_err_msg = f"Failed to upload {aname} (HTTP {e.code}, attempt {attempt}/3): {err_body}"
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    print(f"  -> [RETRY] {last_err_msg}", file=sys.stderr)
+                    time.sleep(2 ** attempt)
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err_msg = f"Failed to upload {aname} (network error, attempt {attempt}/3): {e}"
+                if attempt < 3:
+                    print(f"  -> [RETRY] {last_err_msg}", file=sys.stderr)
+                    time.sleep(2 ** attempt)
+                    continue
+                break
+        if not uploaded_ok:
+            print(f"  -> [ERROR] {last_err_msg}", file=sys.stderr)
+            upload_failures.append(last_err_msg)
 
     if upload_failures:
         raise RuntimeError(
@@ -677,7 +753,7 @@ def publish_github_release(version, title, body_text, skip_vt=False):
     publish_req = urllib.request.Request(
         f"https://api.github.com/repos/xdr0p/stuttometer/releases/{release_id}",
         data=json.dumps({"draft": False}).encode("utf-8"),
-        headers=headers,
+        headers=json_headers,
         method="PATCH"
     )
     with urllib.request.urlopen(publish_req, timeout=60) as pub_resp:
@@ -688,15 +764,22 @@ def publish_github_release(version, title, body_text, skip_vt=False):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="Stuttometer Automated Release & Version Tool")
     parser.add_argument("version", nargs="?", help="Explicit target semantic version (e.g. 0.5.1)")
     parser.add_argument("--bump", choices=["patch", "minor", "major"], help="Bump version automatically")
     parser.add_argument("--title", "-t", default="", help="Release title summary")
     parser.add_argument("--notes", "-n", default="", help="Custom markdown release notes or path to notes file")
+    parser.add_argument("--notes-file", default="", help="Path to UTF-8 markdown release notes file")
     parser.add_argument("--dry-run", action="store_true", help="Perform version replacement check without writing files or pushing")
     parser.add_argument("--skip-build", action="store_true", help="Skip CMake build and tests (e.g. for testing version replacement)")
     parser.add_argument("--force-stale-binaries", action="store_true", help="Allow publishing with --skip-build (ships existing binaries on disk)")
     parser.add_argument("--skip-push", action="store_true", help="Skip git commit, tag, push, and GitHub release publication")
+    parser.add_argument("--publish-only", action="store_true", help="Publish/update GitHub release for already-pushed tag (HTTP 422 recovery)")
     parser.add_argument("--allow-stray-versions", action="store_true", help="Allow release even if stray old version literals are found")
     parser.add_argument("--allow-downgrade", action="store_true", help="Allow target version <= current version")
     parser.add_argument("--skip-vt", action="store_true", help="Skip VirusTotal API upload/scan (still includes SHA-256 checksums and VT links)")
@@ -704,12 +787,39 @@ def main():
 
     args = parser.parse_args()
 
-    notes = args.notes.strip()
-    if notes and os.path.isfile(notes):
-        with open(notes, "r", encoding="utf-8") as f:
+    if args.bump and args.version:
+        parser.error("Cannot specify both an explicit version and --bump.")
+
+    if args.notes_file:
+        if not os.path.isfile(args.notes_file):
+            parser.error(f"--notes-file not found: {args.notes_file}")
+        with open(args.notes_file, "r", encoding="utf-8-sig") as f:
             notes = f.read().strip()
-    elif notes:
-        notes = notes.replace("\\r\\n", "\n").replace("\\n", "\n")
+    else:
+        notes = args.notes.strip()
+        if notes and os.path.isfile(notes):
+            with open(notes, "r", encoding="utf-8-sig") as f:
+                notes = f.read().strip()
+        elif notes:
+            notes = notes.replace("\\r\\n", "\n").replace("\\n", "\n")
+
+    current_ver = get_current_version()
+    print(f"[INFO] Current Stuttometer version: v{current_ver}")
+
+    if args.publish_only:
+        target_ver = args.version.lstrip("v") if args.version else current_ver
+        if not re.match(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$", target_ver):
+            raise ValueError(f"Version must follow strict semantic versioning X.Y.Z (got: {target_ver})")
+        if any(int(p) > 65535 for p in target_ver.split(".")):
+            raise ValueError(f"Version components must be in 0..65535 (got: {target_ver})")
+        if not args.allow_empty_notes and not notes:
+            parser.error(
+                "Release notes are required when publishing to GitHub. "
+                "Pass --notes / --notes-file (or --allow-empty-notes to override)."
+            )
+        print(f"\n=== Publish-Only Recovery for v{target_ver} ===")
+        publish_github_release(target_ver, args.title, notes, skip_vt=args.skip_vt)
+        return
 
     if not args.dry_run and not args.skip_push and args.skip_build and not args.force_stale_binaries:
         parser.error(
@@ -723,9 +833,6 @@ def main():
             "Pass --notes \"...\" or --notes path/to/notes.md (or --allow-empty-notes to override)."
         )
 
-    current_ver = get_current_version()
-    print(f"[INFO] Current Stuttometer version: v{current_ver}")
-
     if args.bump:
         target_ver = bump_version_string(current_ver, args.bump)
     elif args.version:
@@ -733,8 +840,10 @@ def main():
     else:
         parser.error("Must provide a version argument (e.g. 0.5.1) or specify --bump {patch,minor,major}")
 
-    if not re.match(r'^\d+\.\d+\.\d+$', target_ver):
-        raise ValueError(f"Version must follow semantic versioning X.Y.Z (got: {target_ver})")
+    if not re.match(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$", target_ver):
+        raise ValueError(f"Version must follow strict semantic versioning X.Y.Z without leading zeros (got: {target_ver})")
+    if any(int(p) > 65535 for p in target_ver.split(".")):
+        raise ValueError(f"Version components must be in 0..65535 (got: {target_ver})")
 
     cur_tuple = tuple(int(p) for p in current_ver.split("."))
     tgt_tuple = tuple(int(p) for p in target_ver.split("."))
@@ -747,6 +856,7 @@ def main():
     run_preflight_checks(target_ver, dry_run=args.dry_run, skip_push=args.skip_push)
 
     snapshots = None if args.dry_run else snapshot_version_targets()
+    vt_section = None
     try:
         # Step 1: Update version in canonical files
         print("\n=== Step 1: Updating Canonical Version Definitions ===")
@@ -773,12 +883,20 @@ def main():
             print("\n=== Step 3: Running Test Suite ===")
             run_cmd(["ctest", "--test-dir", "build", "-C", "Release", "--output-on-failure"])
 
-        # Step 4: Package Release Zip
+        # Step 4: Package Release Zip & run Checksum/VT scan BEFORE git commit/push
         if args.skip_build and args.skip_push:
             print("\n[PACKAGE] Skipping zip packaging (--skip-build --skip-push).")
         else:
-            package_release_zip(target_ver)
-    except Exception:
+            zip_path = package_release_zip(target_ver)
+            if not args.skip_push:
+                assets = [
+                    (zip_path, f"stuttometer-v{target_ver}-windows-x64.zip", "application/zip"),
+                    (os.path.join(ROOT_DIR, "build", "Release", "stuttometer.exe"), "stuttometer.exe", "application/octet-stream"),
+                    (os.path.join(ROOT_DIR, "build", "Release", "stuttometer_gui.exe"), "stuttometer_gui.exe", "application/octet-stream"),
+                ]
+                vt_api_key = os.environ.get("VT_API_KEY", "").strip()
+                vt_section = build_checksums_and_vt_section(assets, vt_api_key=vt_api_key, skip_vt=args.skip_vt)
+    except BaseException:
         if snapshots is not None:
             rollback_version_targets(snapshots)
         raise
@@ -799,14 +917,13 @@ def main():
     tag_msg = f"Stuttometer v{target_ver}" + (f" - {args.title}" if args.title else "")
     run_cmd(["git", "tag", "-a", f"v{target_ver}", "-m", tag_msg])
 
-    # Step 6: Git Push
+    # Step 6: Atomic Git Push
     print("\n=== Step 5: Pushing Commit and Tag to Remote ===")
-    run_cmd(["git", "push", "origin", "main"])
-    run_cmd(["git", "push", "origin", f"v{target_ver}"])
+    run_cmd(["git", "push", "--atomic", "origin", "main", f"refs/tags/v{target_ver}"])
 
     # Step 7: Publish GitHub Release
     print("\n=== Step 6: Publishing GitHub Release ===")
-    publish_github_release(target_ver, args.title, notes, skip_vt=args.skip_vt)
+    publish_github_release(target_ver, args.title, notes, skip_vt=args.skip_vt, vt_section=vt_section)
 
 
 if __name__ == "__main__":

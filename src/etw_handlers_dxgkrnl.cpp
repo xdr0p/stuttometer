@@ -8,6 +8,9 @@
 namespace stuttometer {
 
 void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
+    if ((p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0) {
+        return;
+    }
     rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_MMIOFLIP);
 
     uint32_t vidpn_source_id = 0;
@@ -67,7 +70,7 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
         last_flip_table_.insert(flip_key, { ctx.timestamp, ctx.pid, ctx.tid });
     }
 
-    emit_event(rec, true, RingLane::USER);
+    emit_event(*ctx.recorder, rec, true, RingLane::USER);
 
     // DWM/System Filtering (S1, N-3):
     // In DWM-composed borderless mode, flips originate from DWM/System (PID 4) and are filtered here;
@@ -78,7 +81,7 @@ void EtwSessionManager::handle_dxgkrnl_flip_event(PEVENT_RECORD p_event, EtwEven
     }
 
     if (!is_baseline && delivery_ms > 0.0) {
-        trigger_engine_.on_kernel_frame_stall(ctx.pid, ctx.tid, delivery_ms, ctx.timestamp, flip_key, ctx.cpu);
+        ctx.engine->on_kernel_frame_stall(ctx.pid, ctx.tid, delivery_ms, ctx.timestamp, flip_key, ctx.cpu);
     }
 }
 
@@ -87,9 +90,9 @@ void EtwSessionManager::handle_dxgkrnl_present_event(PEVENT_RECORD /*p_event*/, 
     // Removed; EventCategory::DXGKRNL_PRESENT (21) remains reserved to preserve enum numbering.
 }
 
-void EtwSessionManager::handle_dxgkrnl_vsync_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& rec, const EventContext& /*ctx*/) noexcept {
+void EtwSessionManager::handle_dxgkrnl_vsync_event(PEVENT_RECORD /*p_event*/, EtwEventRecord& rec, const EventContext& ctx) noexcept {
     rec.category = static_cast<uint16_t>(EventCategory::DXGKRNL_VSYNCDPC);
-    emit_event(rec, true, RingLane::USER);
+    emit_event(*ctx.recorder, rec, true, RingLane::USER);
 }
 
 void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
@@ -114,7 +117,7 @@ void EtwSessionManager::handle_dxgkrnl_vidmm_event(PEVENT_RECORD p_event, EtwEve
                 data_ok = true;
             }
         }
-        emit_event(rec, data_ok, RingLane::USER);
+        emit_event(*ctx.recorder, rec, data_ok, RingLane::USER);
         return;
     }
     if (ctx.event_id == 367 && desc.Task == 219 && desc.Opcode == 0 && desc.Version == 0) {

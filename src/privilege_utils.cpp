@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cwctype>
 #include <filesystem>
+#include <climits>
 
 namespace stuttometer {
 
@@ -27,15 +28,25 @@ bool is_running_as_admin() {
     return is_admin != FALSE;
 }
 
-bool enable_system_profile_privilege() {
+bool enable_system_profile_privilege(uint32_t* out_err) {
+    if (out_err) {
+        *out_err = 0;
+    }
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        if (out_err) {
+            *out_err = static_cast<uint32_t>(GetLastError());
+        }
         return false;
     }
 
     LUID luid;
     if (!LookupPrivilegeValueW(nullptr, SE_SYSTEM_PROFILE_NAME, &luid)) {
+        const DWORD err = GetLastError();
         CloseHandle(token);
+        if (out_err) {
+            *out_err = static_cast<uint32_t>(err);
+        }
         return false;
     }
 
@@ -48,7 +59,65 @@ bool enable_system_profile_privilege() {
     const DWORD err = GetLastError();
     CloseHandle(token);
 
-    return (ok && err == ERROR_SUCCESS);
+    if (ok && err == ERROR_SUCCESS) {
+        return true;
+    }
+    if (out_err) {
+        *out_err = static_cast<uint32_t>(err != ERROR_SUCCESS ? err : ERROR_ACCESS_DENIED);
+    }
+    return false;
+}
+
+std::string detect_loaded_anticheat_driver_hint() {
+    DWORD cb_needed = 0;
+    std::vector<LPVOID> drivers(1024);
+    while (true) {
+        if (!EnumDeviceDrivers(drivers.data(), static_cast<DWORD>(drivers.size() * sizeof(LPVOID)), &cb_needed)) {
+            return {};
+        }
+        const size_t required_count = cb_needed / sizeof(LPVOID);
+        if (required_count <= drivers.size()) {
+            drivers.resize(required_count);
+            break;
+        }
+        if (drivers.size() >= 16384) {
+            drivers.resize(16384);
+            break;
+        }
+        drivers.resize(required_count + 256);
+    }
+
+    static constexpr const wchar_t* kKnownAntiCheatSubstrings[] = {
+        L"eaanticheat",
+        L"vgk.sys",
+        L"randgrid",
+        L"bedaisy.sys",
+        L"easyanticheat",
+        L"faceit"
+    };
+
+    wchar_t base_name[MAX_PATH]{};
+    for (LPVOID addr : drivers) {
+        if (!addr) continue;
+        const DWORD len = GetDeviceDriverBaseNameW(addr, base_name, MAX_PATH);
+        if (len == 0) continue;
+        std::wstring_view name_view(base_name, len);
+        for (const wchar_t* pattern : kKnownAntiCheatSubstrings) {
+            const std::wstring_view pat(pattern);
+            if (name_view.size() < pat.size()) continue;
+            auto it = std::search(
+                name_view.begin(), name_view.end(),
+                pat.begin(), pat.end(),
+                [](wchar_t c1, wchar_t c2) {
+                    return std::towlower(static_cast<wint_t>(c1)) == std::towlower(static_cast<wint_t>(c2));
+                }
+            );
+            if (it != name_view.end()) {
+                return utf16_to_utf8(name_view);
+            }
+        }
+    }
+    return {};
 }
 
 typedef LONG(WINAPI* RtlGetVersionPtr)(OSVERSIONINFOEXW*);
@@ -137,20 +206,24 @@ bool matches_process_name(std::string_view actual, std::string_view target) noex
 }
 
 std::string utf16_to_utf8(std::wstring_view wstr) {
-    if (wstr.empty()) return {};
+    if (wstr.empty() || wstr.size() > static_cast<size_t>(INT_MAX)) return {};
     int size_needed = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), nullptr, 0, nullptr, nullptr);
     if (size_needed <= 0) return {};
     std::string result(size_needed, 0);
-    WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), result.data(), size_needed, nullptr, nullptr);
+    int written = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), result.data(), size_needed, nullptr, nullptr);
+    if (written <= 0) return {};
+    result.resize(written);
     return result;
 }
 
 std::wstring utf8_to_utf16(std::string_view str) {
-    if (str.empty()) return {};
-    int size_needed = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
+    if (str.empty() || str.size() > static_cast<size_t>(INT_MAX)) return {};
+    int size_needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str.data(), static_cast<int>(str.size()), nullptr, 0);
     if (size_needed <= 0) return {};
     std::wstring result(size_needed, 0);
-    MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), result.data(), size_needed);
+    int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str.data(), static_cast<int>(str.size()), result.data(), size_needed);
+    if (written <= 0) return {};
+    result.resize(written);
     return result;
 }
 
@@ -334,10 +407,11 @@ std::string get_process_name_by_pid(uint32_t pid) {
 
     std::string name = "PID_" + std::to_string(pid);
     bool resolved = false;
-    HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (h_proc) {
+    HANDLE raw_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (raw_proc) {
+        SnapshotGuard proc_guard{ raw_proc };
         std::wstring full_str;
-        if (query_process_image_path_w(h_proc, full_str)) {
+        if (query_process_image_path_w(raw_proc, full_str)) {
             const size_t slash_pos = full_str.find_last_of(L"\\/");
             std::wstring exe_wstr = (slash_pos != std::wstring::npos) ? full_str.substr(slash_pos + 1) : full_str;
             std::string exe_utf8 = utf16_to_utf8(exe_wstr);
@@ -346,7 +420,6 @@ std::string get_process_name_by_pid(uint32_t pid) {
                 resolved = true;
             }
         }
-        CloseHandle(h_proc);
     }
 
     // Fallback for PPL / anti-cheat / system processes (e.g., dwm.exe, MsMpEng.exe)
@@ -466,12 +539,12 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
         if (cached_entry.pid != 0) {
             const bool fuzzy_expired = (cached_entry.tier != ResolveMatchTier::EXACT && elapsed_ms >= 1000);
             if (!fuzzy_expired) {
-                HANDLE h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, cached_entry.pid);
-                if (h_proc) {
-                    DWORD exit_code = 0;
-                    if (GetExitCodeProcess(h_proc, &exit_code) && exit_code == STILL_ACTIVE) {
+                HANDLE raw_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, cached_entry.pid);
+                if (raw_proc) {
+                    SnapshotGuard proc_guard{ raw_proc };
+                    if (WaitForSingleObject(raw_proc, 0) == WAIT_TIMEOUT) {
                         std::wstring path_str;
-                        if (query_process_image_path_w(h_proc, path_str)) {
+                        if (query_process_image_path_w(raw_proc, path_str)) {
                             size_t slash = path_str.find_last_of(L"\\/");
                             std::wstring exe_name = (slash != std::wstring::npos) ? path_str.substr(slash + 1) : path_str;
                             bool tier_matched = false;
@@ -491,7 +564,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                                     break;
                             }
                             if (tier_matched) {
-                                {
+                                if (cached_entry.tier == ResolveMatchTier::EXACT) {
                                     std::lock_guard<std::mutex> lock(s_resolve_mutex);
                                     auto it = s_resolve_cache.find(cache_key);
                                     if (it != s_resolve_cache.end() &&
@@ -500,12 +573,10 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
                                         it->second.cached_at = now;
                                     }
                                 }
-                                CloseHandle(h_proc);
                                 return cached_entry.pid;
                             }
                         }
                     }
-                    CloseHandle(h_proc);
                 }
             }
         } else {
@@ -539,7 +610,7 @@ uint32_t resolve_process_name_to_pid(const std::string& process_name) {
 
     // Pass 1: Iterate snapshot and test exact/normalized match immediately
     do {
-        if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) continue;
+        if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4 || pe.cntThreads == 0) continue;
 
         if (matches_process_name(utf16_to_utf8(pe.szExeFile), clean_name)) {
             resolved_pid = pe.th32ProcessID;
@@ -624,7 +695,8 @@ void rotate_directory_by_prefix(
     const std::filesystem::path& dir,
     const std::string& filename_prefix,
     const std::string& extension,
-    size_t max_count
+    size_t max_count,
+    const std::filesystem::path& exclude_path
 ) {
     const std::wstring prefix_w = utf8_to_utf16(filename_prefix);
     const std::wstring ext_w = utf8_to_utf16(extension);
@@ -633,9 +705,19 @@ void rotate_directory_by_prefix(
     }
 
     std::error_code dir_ec;
+    std::filesystem::path excl_canon;
+    if (!exclude_path.empty()) {
+        excl_canon = std::filesystem::weakly_canonical(exclude_path, dir_ec);
+        if (dir_ec) {
+            dir_ec.clear();
+            excl_canon = exclude_path.filename();
+        }
+    }
+
     struct EntryInfo {
         std::filesystem::path path;
         std::filesystem::file_time_type mtime;
+        bool is_excluded{false};
     };
     std::vector<EntryInfo> entries;
     std::filesystem::directory_iterator it(dir, dir_ec);
@@ -647,7 +729,17 @@ void rotate_directory_by_prefix(
             if (fname_native.rfind(prefix_w, 0) == 0) {
                 auto mtime = it->last_write_time(ec);
                 if (!ec) {
-                    entries.push_back({it->path(), mtime});
+                    bool is_excl = false;
+                    if (!exclude_path.empty()) {
+                        std::error_code eq_ec;
+                        const auto cand_canon = std::filesystem::weakly_canonical(it->path(), eq_ec);
+                        if (!eq_ec) {
+                            is_excl = (cand_canon == excl_canon);
+                        } else {
+                            is_excl = (it->path().filename() == exclude_path.filename());
+                        }
+                    }
+                    entries.push_back({it->path(), mtime, is_excl});
                 }
             }
         }
@@ -657,8 +749,13 @@ void rotate_directory_by_prefix(
             if (a.mtime != b.mtime) return a.mtime < b.mtime;
             return a.path.filename() < b.path.filename();
         });
-        for (size_t i = 0; i < entries.size() - max_count; ++i) {
+        size_t to_remove = entries.size() - max_count;
+        for (size_t i = 0; i < entries.size() && to_remove > 0; ++i) {
+            if (entries[i].is_excluded) {
+                continue;
+            }
             std::filesystem::remove(entries[i].path, dir_ec);
+            --to_remove;
         }
     }
 }
@@ -752,6 +849,67 @@ std::string get_current_username() {
     return cached_user;
 #else
     return {};
+#endif
+}
+
+std::string redact_unicode_username_utf8(std::string_view text, std::string_view username) {
+    if (text.empty() || username.empty()) {
+        return std::string(text);
+    }
+#ifdef _WIN32
+    const std::wstring wtext = utf8_to_utf16(text);
+    const std::wstring wuser = utf8_to_utf16(username);
+    if (wtext.empty() || wuser.size() < 4) {
+        return std::string(text);
+    }
+    auto lower_invariant = [](const std::wstring& in) -> std::wstring {
+        if (in.empty()) return {};
+        const int needed = LCMapStringEx(
+            LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE,
+            in.data(), static_cast<int>(in.size()),
+            nullptr, 0, nullptr, nullptr, 0);
+        if (needed <= 0) return in;
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        const int written = LCMapStringEx(
+            LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE,
+            in.data(), static_cast<int>(in.size()),
+            out.data(), needed, nullptr, nullptr, 0);
+        if (written <= 0) return in;
+        out.resize(static_cast<size_t>(written));
+        return out;
+    };
+    const std::wstring wtext_low = lower_invariant(wtext);
+    const std::wstring wuser_low = lower_invariant(wuser);
+    if (wtext_low.size() != wtext.size() || wuser_low.empty()) {
+        return std::string(text);
+    }
+    std::vector<WORD> ctypes(wtext.size(), 0);
+    if (!GetStringTypeW(CT_CTYPE1, wtext.data(), static_cast<int>(wtext.size()), ctypes.data())) {
+        return std::string(text);
+    }
+    auto is_word_char = [&](size_t idx) -> bool {
+        return (ctypes[idx] & (C1_ALPHA | C1_DIGIT)) != 0;
+    };
+    std::wstring out;
+    out.reserve(wtext.size());
+    size_t i = 0;
+    while (i < wtext.size()) {
+        if (i + wuser_low.size() <= wtext_low.size() &&
+            wtext_low.compare(i, wuser_low.size(), wuser_low) == 0) {
+            const bool prev_ok = (i == 0 || !is_word_char(i - 1));
+            const bool next_ok = (i + wuser_low.size() >= wtext.size() || !is_word_char(i + wuser_low.size()));
+            if (prev_ok && next_ok) {
+                out.append(L"REDACTED");
+                i += wuser_low.size();
+                continue;
+            }
+        }
+        out.push_back(wtext[i]);
+        ++i;
+    }
+    return utf16_to_utf8(out);
+#else
+    return std::string(text);
 #endif
 }
 

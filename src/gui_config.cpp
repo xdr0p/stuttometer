@@ -31,6 +31,42 @@ bool read_u32_bounded(const nlohmann::json& j, const char* key, uint32_t& out,
     return true;
 }
 
+bool is_valid_ui_language(std::string_view lang) noexcept {
+    return lang == "auto" || lang == "en" || lang == "ru" || lang == "zh-CN";
+}
+
+void promote_divergent_pacing_profile(
+    GuiConfig& cfg,
+    bool has_pacing_profile,
+    bool has_spike_mult,
+    bool has_min_delta,
+    bool spike_mult_diverges,
+    bool min_delta_diverges
+) noexcept {
+    if (!has_pacing_profile) {
+        if (spike_mult_diverges || min_delta_diverges) {
+            cfg.pacing_profile = PacingProfile::CUSTOM;
+        }
+        return;
+    }
+    if (cfg.pacing_profile != PacingProfile::CUSTOM && (has_spike_mult || has_min_delta)) {
+        double prof_mult = DEFAULT_SPIKE_MULTIPLIER;
+        double prof_delta = DEFAULT_MIN_SPIKE_DELTA_MS;
+        if (cfg.pacing_profile == PacingProfile::HIGH_REFRESH) {
+            prof_mult = HIGH_REFRESH_SPIKE_MULTIPLIER;
+            prof_delta = HIGH_REFRESH_MIN_DELTA_MS;
+        } else if (cfg.pacing_profile == PacingProfile::CONSERVATIVE) {
+            prof_mult = CONSERVATIVE_SPIKE_MULTIPLIER;
+            prof_delta = CONSERVATIVE_MIN_DELTA_MS;
+        }
+        const bool prof_mult_diverges = has_spike_mult && (std::abs(cfg.spike_multiplier - prof_mult) >= 1e-9);
+        const bool prof_delta_diverges = has_min_delta && (std::abs(cfg.min_spike_delta_ms - prof_delta) >= 1e-9);
+        if (prof_mult_diverges || prof_delta_diverges) {
+            cfg.pacing_profile = PacingProfile::CUSTOM;
+        }
+    }
+}
+
 } // namespace
 
 static std::wstring utf8_to_wstring_helper(std::string_view str) {
@@ -56,7 +92,7 @@ nlohmann::json serialize_gui_settings_to_json(
     const std::string& browsed_target_process_name
 ) {
     nlohmann::json j;
-    j["settings_version"] = 6;
+    j["settings_version"] = CURRENT_SETTINGS_VERSION;
     j["hotkey_vk"] = hotkey_vk;
     j["hotkey_modifiers"] = hotkey_mods;
     j["sound_cues_enabled"] = sound_cues;
@@ -125,6 +161,8 @@ nlohmann::json serialize_gui_settings_to_json(
     j["last_target_process"] = last_target_process;
     j["browsed_target_process_name"] = browsed_target_process_name;
     j["ui_scale"] = config.ui_scale;
+    j["ui_language"] = is_valid_ui_language(config.ui_language) ? config.ui_language : std::string("auto");
+    j["prewarm_etw_sessions"] = config.prewarm_etw_sessions;
 
     return j;
 }
@@ -175,17 +213,18 @@ void deserialize_gui_settings_from_json(
             }
         }
 
-        if (j.contains("smi_threshold_manual") && j["smi_threshold_manual"].is_boolean()) {
-            out_config.smi_threshold_manual = j["smi_threshold_manual"].get<bool>();
-        } else if (j.contains("smi_severity_threshold_ms") && j["smi_severity_threshold_ms"].is_number()) {
-            out_config.smi_threshold_manual = (std::abs(j["smi_severity_threshold_ms"].get<double>() - 33.3) > 0.1);
-        } else {
-            out_config.smi_threshold_manual = false;
-        }
-
         if (j.contains("smi_severity_threshold_ms") && j["smi_severity_threshold_ms"].is_number()) {
             double v = j["smi_severity_threshold_ms"].get<double>();
             if (v >= 10.0 && v <= 100.0) out_config.smi_severity_threshold_ms = v;
+        }
+
+        if (j.contains("smi_threshold_manual") && j["smi_threshold_manual"].is_boolean()) {
+            out_config.smi_threshold_manual = j["smi_threshold_manual"].get<bool>();
+        } else if (j.contains("smi_severity_threshold_ms") && j["smi_severity_threshold_ms"].is_number()) {
+            double v = j["smi_severity_threshold_ms"].get<double>();
+            out_config.smi_threshold_manual = (v >= 10.0 && v <= 100.0) && (std::abs(v - 33.3) > 0.1);
+        } else {
+            out_config.smi_threshold_manual = false;
         }
 
         if (j.contains("provider_tier") && j["provider_tier"].is_string()) {
@@ -264,7 +303,8 @@ void deserialize_gui_settings_from_json(
                 prof_str = j["pacing_profile"].get<std::string>();
             }
 
-            if (std::abs(sm - 2.0) < 1e-6 && std::abs(md - 4.0) < 1e-6 && std::abs(jr - 0.35) < 1e-6 && prof_str != "high_refresh") {
+            if (std::abs(sm - 2.0) < 1e-6 && std::abs(md - 4.0) < 1e-6 && std::abs(jr - 0.35) < 1e-6 &&
+                (prof_str.empty() || pacing_profile_from_string(prof_str) == PacingProfile::AUTO_ADAPTIVE)) {
                 out_config.detection_preset = DetectionPreset::BALANCED;
             } else {
                 out_config.detection_preset = DetectionPreset::CUSTOM;
@@ -285,45 +325,71 @@ void deserialize_gui_settings_from_json(
             }
         }
 
-        // Read user-tunable pacing and judder fields from JSON
-        const bool has_spike_mult = j.contains("spike_multiplier") && j["spike_multiplier"].is_number();
-        if (has_spike_mult) {
+        // Read user-tunable pacing and judder fields from JSON (only mark has_* when valid)
+        bool has_spike_mult = false;
+        if (j.contains("spike_multiplier") && j["spike_multiplier"].is_number()) {
             double v = j["spike_multiplier"].get<double>();
-            if (v >= 1.2 && v <= 10.0) out_config.spike_multiplier = v;
+            if (std::isfinite(v) && v >= 1.2 && v <= 10.0) {
+                out_config.spike_multiplier = v;
+                has_spike_mult = true;
+            }
         }
-        const bool has_min_delta = j.contains("min_spike_delta_ms") && j["min_spike_delta_ms"].is_number();
-        if (has_min_delta) {
+        bool has_min_delta = false;
+        if (j.contains("min_spike_delta_ms") && j["min_spike_delta_ms"].is_number()) {
             double v = j["min_spike_delta_ms"].get<double>();
-            if (v >= 1.0 && v <= 50.0) out_config.min_spike_delta_ms = v;
+            if (std::isfinite(v) && v >= 1.0 && v <= 50.0) {
+                out_config.min_spike_delta_ms = v;
+                has_min_delta = true;
+            }
         }
-        const bool has_pacing_profile = j.contains("pacing_profile") && j["pacing_profile"].is_string();
-        if (has_pacing_profile) {
+        bool has_pacing_profile = false;
+        if (j.contains("pacing_profile") && j["pacing_profile"].is_string()) {
             std::string p_str = j["pacing_profile"].get<std::string>();
-            out_config.pacing_profile = pacing_profile_from_string(p_str);
+            if (p_str == "auto" || p_str == "auto_adaptive" || p_str == "high_refresh" ||
+                p_str == "high-refresh" || p_str == "conservative" || p_str == "custom") {
+                out_config.pacing_profile = pacing_profile_from_string(p_str);
+                has_pacing_profile = true;
+            }
         }
-        const bool has_judder_swing_ratio = j.contains("judder_swing_ratio") && j["judder_swing_ratio"].is_number();
-        if (has_judder_swing_ratio) {
+        bool has_judder_swing_ratio = false;
+        if (j.contains("judder_swing_ratio") && j["judder_swing_ratio"].is_number()) {
             double v = j["judder_swing_ratio"].get<double>();
-            if (v >= 0.1 && v <= 1.0) out_config.judder_swing_ratio = v;
+            if (std::isfinite(v) && v >= 0.1 && v <= 1.0) {
+                out_config.judder_swing_ratio = v;
+                has_judder_swing_ratio = true;
+            }
         }
-        const bool has_judder_alt = j.contains("judder_min_alternations") && j["judder_min_alternations"].is_number_integer();
-        if (has_judder_alt) {
+        bool has_judder_alt = false;
+        if (j.contains("judder_min_alternations") && j["judder_min_alternations"].is_number_integer()) {
             int64_t v = j["judder_min_alternations"].get<int64_t>();
-            if (v >= 1 && v <= 50) out_config.judder_min_alternations = static_cast<uint8_t>(v);
+            if (v >= 1 && v <= 50) {
+                out_config.judder_min_alternations = static_cast<uint8_t>(v);
+                has_judder_alt = true;
+            }
         }
-        const bool has_min_report_sev = j.contains("min_report_severity") && j["min_report_severity"].is_string();
-        if (has_min_report_sev) {
-            out_config.min_report_severity = report_severity_from_string(j["min_report_severity"].get<std::string>());
+        bool has_min_report_sev = false;
+        if (j.contains("min_report_severity") && j["min_report_severity"].is_string()) {
+            std::string s = j["min_report_severity"].get<std::string>();
+            if (s == "all" || s == "warning" || s == "danger") {
+                out_config.min_report_severity = report_severity_from_string(s);
+                has_min_report_sev = true;
+            }
         }
-        const bool has_dwm_vblanks = j.contains("dwm_min_missed_vblanks") && j["dwm_min_missed_vblanks"].is_number_integer();
-        if (has_dwm_vblanks) {
+        bool has_dwm_vblanks = false;
+        if (j.contains("dwm_min_missed_vblanks") && j["dwm_min_missed_vblanks"].is_number_integer()) {
             int64_t v = j["dwm_min_missed_vblanks"].get<int64_t>();
-            if (v >= 1 && v <= 50) out_config.dwm_min_missed_vblanks = static_cast<uint8_t>(v);
+            if (v >= 1 && v <= 50) {
+                out_config.dwm_min_missed_vblanks = static_cast<uint8_t>(v);
+                has_dwm_vblanks = true;
+            }
         }
-        const bool has_kernel_vblanks = j.contains("kernel_frame_stall_min_missed_vblanks") && j["kernel_frame_stall_min_missed_vblanks"].is_number_integer();
-        if (has_kernel_vblanks) {
+        bool has_kernel_vblanks = false;
+        if (j.contains("kernel_frame_stall_min_missed_vblanks") && j["kernel_frame_stall_min_missed_vblanks"].is_number_integer()) {
             int64_t v = j["kernel_frame_stall_min_missed_vblanks"].get<int64_t>();
-            if (v >= 1 && v <= 50) out_config.kernel_frame_stall_min_missed_vblanks = static_cast<uint8_t>(v);
+            if (v >= 1 && v <= 50) {
+                out_config.kernel_frame_stall_min_missed_vblanks = static_cast<uint8_t>(v);
+                has_kernel_vblanks = true;
+            }
         }
         if (j.contains("ui_scale") && j["ui_scale"].is_number()) {
             double v = j["ui_scale"].get<double>();
@@ -332,6 +398,19 @@ void deserialize_gui_settings_from_json(
             else out_config.ui_scale = 1.0;
         } else {
             out_config.ui_scale = 1.0;
+        }
+
+        if (j.contains("ui_language") && j["ui_language"].is_string()) {
+            std::string lang = j["ui_language"].get<std::string>();
+            out_config.ui_language = is_valid_ui_language(lang) ? std::move(lang) : std::string("auto");
+        } else {
+            out_config.ui_language = "auto";
+        }
+
+        if (j.contains("prewarm_etw_sessions") && j["prewarm_etw_sessions"].is_boolean()) {
+            out_config.prewarm_etw_sessions = j["prewarm_etw_sessions"].get<bool>();
+        } else {
+            out_config.prewarm_etw_sessions = true;
         }
 
         // Authoritative preset evaluation and demotion
@@ -359,26 +438,9 @@ void deserialize_gui_settings_from_json(
                 apply_detection_preset(out_config.detection_preset, expected_tc, out_config);
             } else {
                 out_config.detection_preset = DetectionPreset::CUSTOM;
-                if (!has_pacing_profile) {
-                    if (spike_mult_diverges || min_delta_diverges) {
-                        out_config.pacing_profile = PacingProfile::CUSTOM;
-                    }
-                } else if (out_config.pacing_profile != PacingProfile::CUSTOM && (has_spike_mult || has_min_delta)) {
-                    double prof_mult = DEFAULT_SPIKE_MULTIPLIER;
-                    double prof_delta = DEFAULT_MIN_SPIKE_DELTA_MS;
-                    if (out_config.pacing_profile == PacingProfile::HIGH_REFRESH) {
-                        prof_mult = HIGH_REFRESH_SPIKE_MULTIPLIER;
-                        prof_delta = HIGH_REFRESH_MIN_DELTA_MS;
-                    } else if (out_config.pacing_profile == PacingProfile::CONSERVATIVE) {
-                        prof_mult = CONSERVATIVE_SPIKE_MULTIPLIER;
-                        prof_delta = CONSERVATIVE_MIN_DELTA_MS;
-                    }
-                    const bool prof_mult_diverges = has_spike_mult && (std::abs(out_config.spike_multiplier - prof_mult) >= 1e-9);
-                    const bool prof_delta_diverges = has_min_delta && (std::abs(out_config.min_spike_delta_ms - prof_delta) >= 1e-9);
-                    if (prof_mult_diverges || prof_delta_diverges) {
-                        out_config.pacing_profile = PacingProfile::CUSTOM;
-                    }
-                }
+                promote_divergent_pacing_profile(
+                    out_config, has_pacing_profile, has_spike_mult, has_min_delta,
+                    spike_mult_diverges, min_delta_diverges);
             }
         } else if (version < 2 && out_config.detection_preset != DetectionPreset::CUSTOM) {
             // v1 migration already classified the preset authoritatively.
@@ -386,11 +448,11 @@ void deserialize_gui_settings_from_json(
             TriggerConfig forced_tc{};
             apply_detection_preset(out_config.detection_preset, forced_tc, out_config);
         } else {
-            if (!j.contains("pacing_profile")) {
-                bool is_custom = (std::abs(out_config.spike_multiplier - 2.0) > 1e-9 ||
-                                  std::abs(out_config.min_spike_delta_ms - 4.0) > 1e-9);
-                out_config.pacing_profile = is_custom ? PacingProfile::CUSTOM : PacingProfile::AUTO_ADAPTIVE;
-            }
+            const bool spike_mult_diverges = has_spike_mult && (std::abs(out_config.spike_multiplier - 2.0) >= 1e-9);
+            const bool min_delta_diverges = has_min_delta && (std::abs(out_config.min_spike_delta_ms - 4.0) >= 1e-9);
+            promote_divergent_pacing_profile(
+                out_config, has_pacing_profile, has_spike_mult, has_min_delta,
+                spike_mult_diverges, min_delta_diverges);
         }
 
         if (j.contains("enable_judder_detection") && j["enable_judder_detection"].is_boolean()) {

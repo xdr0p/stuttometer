@@ -13,6 +13,7 @@
 #include "test_common.hpp"
 #include "card_renderer.hpp"
 #include "theme.hpp"
+#include "gui_i18n.hpp"
 #include "osd_toast.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/version.hpp"
@@ -535,9 +536,9 @@ static void test_file_export_and_errors() {
     STUTTO_ASSERT(std::filesystem::exists(valid_path));
     std::filesystem::remove(valid_path);
 
-    // Check if user requested dumping dummy cards for visual inspection
-    const char* dump_dir_env = std::getenv("STUTTO_DUMP_CARD_DIR");
-    if (dump_dir_env && dump_dir_env[0] != '\0') {
+    // Check if user requested dumping dummy cards for visual inspection (UTF-16 path-safe)
+    const wchar_t* dump_dir_env = _wgetenv(L"STUTTO_DUMP_CARD_DIR");
+    if (dump_dir_env && dump_dir_env[0] != L'\0') {
         std::filesystem::path dump_dir(dump_dir_env);
         std::filesystem::create_directories(dump_dir);
 
@@ -576,8 +577,8 @@ static void test_file_export_and_errors() {
         std::cout << "  -> Dumped dummy card images to: " << dump_dir.string() << "\n";
     }
 
-    // Invalid / illegal path
-    std::filesystem::path invalid_path = "Z:\\nonexistent_dir_0987654321\\illegal.png";
+    // Invalid / illegal path (independent of whether Z: is mapped on the host)
+    std::filesystem::path invalid_path = "bad<>|path.png";
     bool fail_ok = CardRenderer::save_card_to_png(report, invalid_path);
     STUTTO_ASSERT(!fail_ok && "Saving to illegal path must return false without crashing");
 
@@ -1669,6 +1670,63 @@ static void test_card_renderer_degraded_kernel_banner() {
     std::cout << "  -> CardRenderer Row 3 degraded kernel ETW warning PASSED.\n";
 }
 
+void test_card_renderer_i18n_smoke() {
+    auto report = create_dummy_report();
+    CardRenderOptions opts;
+    opts.base_width = 1200;
+    opts.base_height = 675;
+    opts.dpi_scale = 1.0;
+
+    // Static default must still be EN
+    STUTTO_ASSERT(stuttometer::gui::i18n::active_language() == stuttometer::gui::i18n::UiLanguage::EN);
+
+    auto verify_png_bytes = [](const std::vector<uint8_t>& bytes) {
+        STUTTO_ASSERT(bytes.size() > 64);
+        STUTTO_ASSERT(bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G');
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+        STUTTO_ASSERT(hMem != nullptr);
+        void* pMem = GlobalLock(hMem);
+        std::memcpy(pMem, bytes.data(), bytes.size());
+        GlobalUnlock(hMem);
+        IStream* pStream = nullptr;
+        STUTTO_ASSERT(SUCCEEDED(CreateStreamOnHGlobal(hMem, TRUE, &pStream)) && pStream != nullptr);
+        {
+            Gdiplus::Bitmap bmp(pStream);
+            STUTTO_ASSERT(bmp.GetLastStatus() == Gdiplus::Ok);
+            STUTTO_ASSERT(bmp.GetWidth() == 1200);
+            STUTTO_ASSERT(bmp.GetHeight() == 675);
+        }
+        pStream->Release();
+    };
+
+    const auto en_bytes = CardRenderer::render_card_to_png_bytes(report, opts);
+    verify_png_bytes(en_bytes);
+
+    std::vector<uint8_t> ru_bytes;
+    {
+        stuttometer::gui::i18n::ScopedLanguageOverride guard_ru(stuttometer::gui::i18n::UiLanguage::RU);
+        STUTTO_ASSERT(stuttometer::gui::i18n::active_language() == stuttometer::gui::i18n::UiLanguage::RU);
+        ru_bytes = CardRenderer::render_card_to_png_bytes(report, opts);
+        verify_png_bytes(ru_bytes);
+    }
+
+    std::vector<uint8_t> zh_bytes;
+    {
+        stuttometer::gui::i18n::ScopedLanguageOverride guard_zh(stuttometer::gui::i18n::UiLanguage::ZH_CN);
+        STUTTO_ASSERT(stuttometer::gui::i18n::active_language() == stuttometer::gui::i18n::UiLanguage::ZH_CN);
+        zh_bytes = CardRenderer::render_card_to_png_bytes(report, opts);
+        verify_png_bytes(zh_bytes);
+    }
+
+    // Localized card labels must produce distinct rendered PNGs across EN / RU / ZH_CN
+    STUTTO_ASSERT(en_bytes != ru_bytes);
+    STUTTO_ASSERT(en_bytes != zh_bytes);
+    STUTTO_ASSERT(ru_bytes != zh_bytes);
+
+    STUTTO_ASSERT(stuttometer::gui::i18n::active_language() == stuttometer::gui::i18n::UiLanguage::EN);
+    std::cout << "  -> CardRenderer i18n smoke test (EN / RU / ZH_CN) PASSED.\n";
+}
+
 int main() {
     _wsetlocale(LC_ALL, L"C");  // Pin C locale to match std::wstringstream behavior
     try {
@@ -1690,6 +1748,7 @@ int main() {
         test_card_renderer_redacts_non_sys_summary();
         test_card_renderer_phase8_extreme_inputs();
         test_card_renderer_degraded_kernel_banner();
+        test_card_renderer_i18n_smoke();
 
         CardRenderer::shutdown();
 

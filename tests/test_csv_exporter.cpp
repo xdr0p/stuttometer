@@ -338,6 +338,28 @@ static void test_directory_rotation_unicode_filenames() {
     std::cout << "  -> Unicode directory rotation (H-5) PASSED.\n";
 }
 
+static void test_csv_inherited_hex_showbase_showpos_isolation() {
+    std::cout << "[TEST] Phase 7 CSV: Inherited std::hex / std::showbase / std::showpos isolation (A-50)...\n";
+    stuttometer::DiagnosticReport report{};
+    stuttometer::FrameTimelinePoint pt{};
+    pt.frame_index = 10;
+    pt.relative_index = 2;
+    pt.qpc_timestamp = 123456;
+    pt.duration_ms = 16.6667;
+    pt.offset_from_trigger_ms = 5.0;
+    pt.is_trigger_frame = true;
+    report.frame_timeline.push_back(pt);
+
+    std::ostringstream oss;
+    oss << std::hex << std::showbase << std::showpos;
+    stuttometer::csv::export_to_stream(report, oss);
+    const std::string csv_text = oss.str();
+    STUTTO_ASSERT(csv_text.find("0x") == std::string::npos);
+    STUTTO_ASSERT(csv_text.find("10,+2,123456") == std::string::npos);
+    STUTTO_ASSERT(csv_text.find("10,2,123456,16.6667,5.0000,true,false,false") != std::string::npos);
+    std::cout << "  -> Inherited stream flag isolation PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer CSV Exporter Unit Tests ===\n";
     try {
@@ -348,6 +370,7 @@ int main() {
         test_csv_stream_state_preservation();
         test_csv_export_to_file_flush_and_error();
         test_csv_locale_independence_and_restoration();
+        test_csv_inherited_hex_showbase_showpos_isolation();
         std::cout << ">>> All CSV Exporter tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

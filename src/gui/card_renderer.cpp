@@ -1,6 +1,7 @@
 #include "card_renderer.hpp"
 #include "gui_string_utils.hpp"
 #include "theme.hpp"
+#include "gui_i18n.hpp"
 #include "stuttometer/internal/redaction_utils.hpp"
 #include "stuttometer/internal/display_strings.hpp"
 #include "stuttometer/version.hpp"
@@ -242,7 +243,7 @@ double compute_peak_duration(const DiagnosticReport& report) {
 } // namespace detail
 
 // -----------------------------------------------------------------------------
-// Rounded rectangle helper (GraphicsPath based) — mirrors the GUI's RoundRect
+// Rounded rectangle helper (GraphicsPath based) - mirrors the GUI's RoundRect
 // -----------------------------------------------------------------------------
 static std::unique_ptr<Gdiplus::GraphicsPath> make_rounded_path(const Gdiplus::RectF& rc, float radius) {
     auto path = std::make_unique<Gdiplus::GraphicsPath>();
@@ -277,24 +278,28 @@ static void fill_rounded_rect(
 // Friendly label formatters
 // -----------------------------------------------------------------------------
 static std::wstring format_trigger_reason_label(TriggerReason r) {
-    return utf8_to_wide(display::trigger_reason_display(trigger_reason_to_string(r)));
+    const std::string_view raw = trigger_reason_to_string(r);
+    const std::wstring_view localized = i18n::tr_display_reason(raw);
+    if (!localized.empty()) {
+        return std::wstring(localized);
+    }
+    return utf8_to_wide(display::trigger_reason_display(raw));
 }
 
 static std::wstring format_trigger_source_label(TriggerSource s) {
-    return utf8_to_wide(display::trigger_source_display(trigger_source_to_string(s)));
+    const std::string_view raw = trigger_source_to_string(s);
+    const std::wstring_view localized = i18n::tr_display_source(raw);
+    if (!localized.empty()) {
+        return std::wstring(localized);
+    }
+    return utf8_to_wide(display::trigger_source_display(raw));
 }
 
 // -----------------------------------------------------------------------------
 // Main rendering
 // -----------------------------------------------------------------------------
 static const wchar_t* attribution_title_label(AttributionTag tag) noexcept {
-    switch (tag) {
-        case AttributionTag::GAME_ENGINE:         return L"Game Engine";
-        case AttributionTag::DWM_COMPOSITION:     return L"DWM Composition";
-        case AttributionTag::EXTERNAL_CONTENTION: return L"External Contention";
-        case AttributionTag::UNKNOWN:
-        default:                                  return L"Unknown";
-    }
+    return i18n::tr_attribution_title(static_cast<std::uint8_t>(tag)).data();
 }
 
 static std::wstring format_span_label(double ms) {
@@ -347,7 +352,7 @@ static void draw_card(
     g.FillRectangle(&bg_brush, 0, 0, width, height);
 
     // --- Fonts ---
-    FontFamily sans_family(L"Segoe UI");
+    FontFamily sans_family(i18n::ui_font_family());
     const FontFamily* pSans = sans_family.IsAvailable() ? &sans_family : FontFamily::GenericSansSerif();
 
     FontFamily mono_family(L"Consolas");
@@ -403,8 +408,10 @@ static void draw_card(
         Pen pen_hdr(color_header_border, 1.0f);
         g.DrawLine(&pen_hdr, 0.0f, hdr_h, static_cast<float>(width), hdr_h);
 
-        // Right-aligned UTC timestamp
-        std::wstring time_w = utf8_to_wide(report.timestamp_utc.empty() ? "N/A" : report.timestamp_utc);
+        // Right-aligned local timestamp (JSON/CSV/NDJSON remain UTC)
+        std::wstring time_w = report.timestamp_utc.empty()
+            ? std::wstring(L"N/A")
+            : format_utc_to_local_datetime(report.timestamp_utc);
         RectF time_meas;
         g.MeasureString(time_w.c_str(), -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &time_meas);
         const float time_w_px = std::min(320.0f * s, std::max(140.0f * s, time_meas.Width + 12.0f * s));
@@ -465,15 +472,11 @@ static void draw_card(
     const bool is_unconfirmed = report.diagnoses.empty() || report.diagnoses[0].confidence <= 0.0;
     std::wstring conf_str;
     if (is_unconfirmed) {
-        conf_str = L"Unconfirmed";
+        conf_str = std::wstring(i18n::tr(i18n::StrId::CardUnconfirmed));
     } else {
         double top_confidence = report.diagnoses[0].confidence;
-        wchar_t conf_buf[32]{};
-        if (wfmt(conf_buf, L"%lld%% Confidence", static_cast<long long>(std::lround(top_confidence * 100.0))) <= 0) {
-            conf_str = L"0% Confidence";
-        } else {
-            conf_str = conf_buf;
-        }
+        const long long pct = static_cast<long long>(std::lround(top_confidence * 100.0));
+        conf_str = i18n::tr_fmt(i18n::StrId::CardConfidencePctFmt, {std::to_wstring(pct)});
     }
 
     // Row 1 Right: 6px colored dot + WCAG-safe neutral inline "<Category> · <Confidence>"
@@ -513,8 +516,9 @@ static void draw_card(
         if (effective_redact || report.attribution_redacted) {
             culprit = get_redacted_module_name(culprit, true);
         }
-        if (culprit.empty()) culprit = "Unattributed Anomaly";
-        std::wstring culprit_w = utf8_to_wide(culprit);
+        std::wstring culprit_w = culprit.empty()
+            ? std::wstring(i18n::tr(i18n::StrId::HypUnattributed))
+            : utf8_to_wide(culprit);
 
         const float culprit_x = side_margin + 16.0f * s;
         const float culprit_max_w = std::max(40.0f * s, (right_block_x - 16.0f * s) - culprit_x);
@@ -524,37 +528,37 @@ static void draw_card(
 
     // Row 2: Diagnosis Summary
     {
-        std::string summary = report.diagnoses.empty()
-            ? "No conclusive diagnosis available for this event."
-            : report.diagnoses[0].summary;
-        if (!report.diagnoses.empty() && (effective_redact || report.attribution_redacted)) {
-            const auto ids = collect_report_ids(report);
-            summary = redact_diagnosis_summary(report, report.diagnoses[0], ids);
+        std::wstring summary_w;
+        if (report.diagnoses.empty()) {
+            summary_w = std::wstring(i18n::tr(i18n::StrId::CardNoConclusiveDiag));
+        } else {
+            std::string summary = report.diagnoses[0].summary;
+            if (effective_redact || report.attribution_redacted) {
+                const auto ids = collect_report_ids(report);
+                summary = redact_diagnosis_summary(report, report.diagnoses[0], ids);
+            }
+            summary_w = utf8_to_wide(summary);
         }
-        std::wstring summary_w = utf8_to_wide(summary);
         RectF rc_sum(side_margin + 16.0f * s, row2_top_y, content_w - 32.0f * s, 20.0f * s);
         g.DrawString(summary_w.c_str(), -1, &font_regular, rc_sum, &fmt_left, &br_label);
     }
 
     // Row 3: Telemetry loss and/or degraded capture warning (amber alert)
     if (has_row3_warning) {
-        wchar_t warn_buf[192]{};
-        int warn_len = 0;
+        std::wstring warn_w;
         if (total_loss > 0 && kernel_degraded) {
-            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive | Telemetry Loss: %llu event(s)",
-                            static_cast<unsigned long long>(total_loss));
+            warn_w = i18n::tr_fmt(i18n::StrId::CardWarnDegradedAndLossFmt, {std::to_wstring(total_loss)});
         } else if (total_loss > 0) {
-            warn_len = wfmt(warn_buf, L"[!] Telemetry Loss: %llu event(s) dropped upstream",
-                            static_cast<unsigned long long>(total_loss));
+            warn_w = i18n::tr_fmt(i18n::StrId::CardWarnLossFmt, {std::to_wstring(total_loss)});
         } else if (stuttometer::is_full_provider_tier(report.provider_tier)) {
-            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive (DPC/ISR, Disk, CSwitch, Page Fault unavailable)");
+            warn_w = std::wstring(i18n::tr(i18n::StrId::CardWarnDegradedFull));
         } else {
-            warn_len = wfmt(warn_buf, L"[!] Degraded Capture: Kernel ETW inactive (DPC/ISR, Disk, Page Fault unavailable)");
+            warn_w = std::wstring(i18n::tr(i18n::StrId::CardWarnDegradedStd));
         }
-        if (warn_len > 0) {
+        if (!warn_w.empty()) {
             RectF rc_loss(side_margin + 16.0f * s, row3_top_y, content_w - 32.0f * s, 16.0f * s);
             SolidBrush br_loss(color_accent_amb);
-            g.DrawString(warn_buf, warn_len, &font_small_bold, rc_loss, &fmt_left, &br_loss);
+            g.DrawString(warn_w.c_str(), -1, &font_small_bold, rc_loss, &fmt_left, &br_loss);
         }
     }
 
@@ -598,23 +602,22 @@ static void draw_card(
 
     // Col 1: Stall Duration / Judder Span
     {
-        const wchar_t* kpi1_title = is_judder ? L"Judder Span" : L"Stall Duration";
+        const wchar_t* kpi1_title = i18n::tr(is_judder ? i18n::StrId::CardJudderSpan : i18n::StrId::CardStallDuration).data();
         std::wstring dur_main;
         std::wstring dur_sub;
         if (is_audio_event) {
             uint32_t gc = report.trigger.glitch_count > 0 ? report.trigger.glitch_count : 1;
-            dur_main = L"Glitch (x" + std::to_wstring(gc) + L")";
-            dur_sub  = L"Audio buffer underrun";
+            dur_main = i18n::tr_fmt(i18n::StrId::GlitchCountFmt, {std::to_wstring(gc)});
+            dur_sub  = std::wstring(i18n::tr(i18n::StrId::CardAudioUnderrunSub));
         } else if (is_judder) {
             wchar_t dur_buf[32]{};
             wfmt(dur_buf, L"%.1f ms", detail::sanitize_ms(report.trigger.duration_ms));
             dur_main = dur_buf;
 
-            wchar_t j_buf[64]{};
-            wfmt(j_buf, L"%u alternations \u00B7 %u%% swing",
-                 report.trigger.judder_alternations,
-                 report.trigger.judder_max_swing_q100);
-            dur_sub = j_buf;
+            dur_sub = i18n::tr_fmt(
+                i18n::StrId::CardJudderSubFmt,
+                {std::to_wstring(report.trigger.judder_alternations),
+                 std::to_wstring(report.trigger.judder_max_swing_q100)});
         } else {
             const double dur_ms = detail::sanitize_ms(report.trigger.duration_ms);
             wchar_t dur_buf[32]{};
@@ -627,22 +630,23 @@ static void draw_card(
                 : ((base_ms > 0.0) ? (dur_ms / base_ms) : 0.0);
 
             if (ratio > 0.0 && base_ms > 0.0) {
-                wchar_t ratio_buf[64]{};
-                wfmt(ratio_buf, L"%.2fx over %.1f ms baseline", ratio, base_ms);
-                dur_sub = ratio_buf;
+                wchar_t r_buf[32]{}, b_buf[32]{};
+                wfmt(r_buf, L"%.2f", ratio);
+                wfmt(b_buf, L"%.1f", base_ms);
+                dur_sub = i18n::tr_fmt(i18n::StrId::CardRatioOverBaseFmt, {r_buf, b_buf});
             } else if (ratio > 0.0) {
-                wchar_t ratio_buf[32]{};
-                wfmt(ratio_buf, L"%.2fx spike ratio", ratio);
-                dur_sub = ratio_buf;
+                wchar_t r_buf[32]{};
+                wfmt(r_buf, L"%.2f", ratio);
+                dur_sub = i18n::tr_fmt(i18n::StrId::CardSpikeRatioFmt, {r_buf});
             } else {
-                dur_sub = L"Single-frame stall";
+                dur_sub = std::wstring(i18n::tr(i18n::StrId::CardSingleFrameStall));
             }
         }
 
         const double vblank_ref = (report.hardware_vblank_ms > 0.0)
             ? report.hardware_vblank_ms
             : report.present_threshold_ms;
-        MetricSeverity sev = stuttometer::classify_severity(report.trigger, vblank_ref);
+        MetricSeverity sev = stuttometer::classify_severity(report.trigger, vblank_ref, report.configured_warn_ratio);
         Color val_color = to_gdiplus_color(get_severity_color(sev));
         draw_kpi_col(0, kpi1_title, dur_main, dur_sub, val_color);
     }
@@ -658,16 +662,16 @@ static void draw_card(
 
         if (is_audio_event || ref_dur_ms <= 0.0) {
             fps_main = L"N/A";
-            fps_sub  = is_audio_event
-                ? L"Audio-only event"
-                : (is_judder ? L"No frame timeline samples" : L"Zero frame duration");
+            fps_sub  = std::wstring(i18n::tr(
+                is_audio_event ? i18n::StrId::CardAudioOnlyEvent
+                : (is_judder ? i18n::StrId::CardNoTimelineSamples : i18n::StrId::CardZeroFrameDuration)));
             val_color = color_text_muted;
         } else if (!std::isfinite(report.trigger.baseline_fps) || report.trigger.baseline_fps <= 0.0) {
             const double stall_fps = 1000.0 / ref_dur_ms;
             wchar_t fps_buf[48]{};
             wfmt(fps_buf, L"N/A \u2192 %.1f FPS", stall_fps);
             fps_main = fps_buf;
-            fps_sub  = L"Baseline framerate unavailable";
+            fps_sub  = std::wstring(i18n::tr(i18n::StrId::CardBaselineUnavailable));
         } else {
             const double base_fps = report.trigger.baseline_fps;
             const double stall_fps = 1000.0 / ref_dur_ms;
@@ -677,14 +681,14 @@ static void draw_card(
 
             if (stall_fps < base_fps) {
                 const double drop_pct = ((base_fps - stall_fps) / base_fps) * 100.0;
-                wchar_t drop_buf[48]{};
-                wfmt(drop_buf, L"-%.1f%% drop during stall", drop_pct);
-                fps_sub = drop_buf;
+                wchar_t drop_buf[32]{};
+                wfmt(drop_buf, L"%.1f", drop_pct);
+                fps_sub = i18n::tr_fmt(i18n::StrId::CardDropDuringStallFmt, {drop_buf});
             } else {
-                fps_sub = L"Within baseline";
+                fps_sub = std::wstring(i18n::tr(i18n::StrId::CardWithinBaseline));
             }
         }
-        draw_kpi_col(1, L"Effective Framerate", fps_main, fps_sub, val_color);
+        draw_kpi_col(1, i18n::tr(i18n::StrId::CardEffectiveFramerate).data(), fps_main, fps_sub, val_color);
     }
 
     // Col 3: Trigger
@@ -692,16 +696,18 @@ static void draw_card(
         std::wstring src_main = format_trigger_reason_label(report.trigger.reason);
         std::wstring src_sub  = format_trigger_source_label(report.trigger.source);
         if (report.event_context.classification == EventContextClass::LOADING_SCREEN) {
-            src_sub += L" \u00B7 Loading Screen";
+            src_sub += L" \u00B7 ";
+            src_sub += i18n::tr(i18n::StrId::CardLoadingScreen);
         } else if (report.event_context.classification == EventContextClass::STATE_TRANSITION) {
-            src_sub += L" \u00B7 State Transition";
+            src_sub += L" \u00B7 ";
+            src_sub += i18n::tr(i18n::StrId::CardStateTransition);
         }
-        draw_kpi_col(2, L"Trigger", src_main, src_sub, color_text_label);
+        draw_kpi_col(2, i18n::tr(i18n::StrId::CardTriggerLabel).data(), src_main, src_sub, color_text_label);
     }
 
     // Col 4: Execution Thread
     {
-        std::wstring core_main = L"CPU Core " + std::to_wstring(static_cast<int>(report.trigger.cpu_index));
+        std::wstring core_main = i18n::tr_fmt(i18n::StrId::CardCpuCoreFmt, {std::to_wstring(static_cast<int>(report.trigger.cpu_index))});
         std::wstring tid_sub;
         if (effective_redact) {
             tid_sub = L"TID [REDACTED]";
@@ -710,7 +716,7 @@ static void draw_card(
         } else {
             tid_sub = L"TID " + std::to_wstring(report.trigger.target_tid);
         }
-        draw_kpi_col(3, L"Execution Thread", core_main, tid_sub, color_text_label);
+        draw_kpi_col(3, i18n::tr(i18n::StrId::CardExecutionThread).data(), core_main, tid_sub, color_text_label);
     }
 
     // =========================================================================
@@ -725,9 +731,9 @@ static void draw_card(
     // Graph Header (left title + right truthful metadata)
     {
         RectF rc_gh(side_margin + 16.0f * s, pg.graph_y + 10.0f * s, 260.0f * s, 20.0f * s);
-        const wchar_t* hdr = is_audio_event
-            ? L"Audio Underrun Timeline"
-            : L"Frame Pacing Timeline";
+        const wchar_t* hdr = i18n::tr(is_audio_event
+            ? i18n::StrId::CardAudioTimelineTitle
+            : i18n::StrId::CardFrameTimelineTitle).data();
         auto old_hint = g.GetTextRenderingHint();
         g.SetTextRenderingHint(TextRenderingHintAntiAlias);
         g.DrawString(hdr, -1, &font_small_bold, rc_gh, &fmt_left, &br_label);
@@ -736,20 +742,20 @@ static void draw_card(
         if (!is_audio_event && !report.frame_timeline.empty()) {
             const size_t n_frames = report.frame_timeline.size();
             std::wstringstream meta_ss;
-            meta_ss << n_frames << (n_frames == 1 ? L" frame" : L" frames");
+            meta_ss << i18n::tr_fmt(i18n::StrId::CardMetaFramesFmt, {std::to_wstring(n_frames)});
 
             const double span_ms = std::abs(
                 report.frame_timeline.back().offset_from_trigger_ms -
                 report.frame_timeline.front().offset_from_trigger_ms
             );
             if (std::isfinite(span_ms) && span_ms > 0.0) {
-                meta_ss << L" \u00B7 " << format_span_label(span_ms) << L" window";
+                meta_ss << L" \u00B7 " << i18n::tr_fmt(i18n::StrId::CardMetaWindowFmt, {format_span_label(span_ms)});
             }
             const double base_ms = detail::sanitize_ms(report.trigger.baseline_avg_ms);
             if (base_ms > 0.0) {
                 wchar_t avg_buf[32]{};
-                wfmt(avg_buf, L" \u00B7 avg %.1f ms", base_ms);
-                meta_ss << avg_buf;
+                wfmt(avg_buf, L"%.1f", base_ms);
+                meta_ss << L" \u00B7 " << i18n::tr_fmt(i18n::StrId::CardMetaAvgFmt, {avg_buf});
             }
             wchar_t max_buf[32]{};
             if (scale.max_ms >= 100.0) {
@@ -761,7 +767,8 @@ static void draw_card(
 
             std::wstring meta_str = meta_ss.str();
             RectF rc_meta(side_margin + 280.0f * s, pg.graph_y + 10.0f * s, pg.content_w - 296.0f * s, 20.0f * s);
-            g.DrawString(meta_str.c_str(), -1, &font_mono, rc_meta, &fmt_right, &br_dim);
+            // Use font_small (Microsoft YaHei UI in ZH-CN) instead of Consolas to avoid GDI+ CJK tofu boxes (Trap D).
+            g.DrawString(meta_str.c_str(), -1, &font_small, rc_meta, &fmt_right, &br_dim);
         }
     }
 
@@ -785,7 +792,7 @@ static void draw_card(
         fill_rounded_rect(g, rc_pulse, 3.0f * s, &spike_br, nullptr);
 
         RectF rc_msg(pg.plot_x, pg.plot_y + pg.plot_h + 4.0f * s, pg.plot_w, 16.0f * s);
-        std::wstring msg = L"Audio buffer underrun captured via Microsoft-Windows-Audio";
+        std::wstring msg(i18n::tr(i18n::StrId::CardAudioCapturedVia));
         g.DrawString(msg.c_str(), -1, &font_regular, rc_msg, &fmt_center, &br_muted);
     } else {
         // ---- Normal frametime timeline ----
@@ -836,7 +843,7 @@ static void draw_card(
 
         if (report.frame_timeline.empty()) {
             RectF rc_empty(pg.plot_x, pg.plot_y, pg.plot_w, pg.plot_h);
-            g.DrawString(L"No frame timeline points recorded in retained window",
+            g.DrawString(i18n::tr(i18n::StrId::CardNoTimelinePoints).data(),
                          -1, &font_regular, rc_empty, &fmt_center, &br_muted);
         } else {
             const size_t pt_count = report.frame_timeline.size();
@@ -1019,9 +1026,11 @@ static void draw_card(
                         std::abs(report.frame_timeline.front().offset_from_trigger_ms),
                         std::abs(report.frame_timeline.back().offset_from_trigger_ms)
                     );
-                    std::wstring center_lbl = detail::format_center_label(max_abs_offset_ms);
+                    std::wstring center_lbl(i18n::tr(
+                        (max_abs_offset_ms >= 1000.0) ? i18n::StrId::CardTriggerAxisSec : i18n::StrId::CardTriggerAxisMs));
                     RectF center_meas;
-                    g.MeasureString(center_lbl.c_str(), -1, &font_mono, PointF(0.0f, 0.0f), &fmt_typo, &center_meas);
+                    // Use font_small (Microsoft YaHei UI in ZH-CN) instead of Consolas to avoid GDI+ CJK tofu boxes (Trap D).
+                    g.MeasureString(center_lbl.c_str(), -1, &font_small, PointF(0.0f, 0.0f), &fmt_typo, &center_meas);
                     const float center_w = std::min(150.0f * s, center_meas.Width + 8.0f * s);
 
                     float center_x = trig_x - center_w * 0.5f;
@@ -1043,7 +1052,7 @@ static void draw_card(
                     }
 
                     RectF rc_center(center_x, lbl_y, center_w, lbl_h);
-                    g.DrawString(center_lbl.c_str(), -1, &font_mono, rc_center, p_center_fmt, &br_bright);
+                    g.DrawString(center_lbl.c_str(), -1, &font_small, rc_center, p_center_fmt, &br_bright);
                 }
 
                 if (show_left) {
@@ -1065,7 +1074,7 @@ static void draw_card(
         const float footer_y = 636.0f * s;
         RectF rc_fl(side_margin, footer_y, 600.0f * s, 24.0f * s);
         g.DrawString(
-            L"Stuttometer - Real-Time Windows ETW Stutter & Glitch Diagnostic Utility",
+            i18n::tr(i18n::StrId::CardFooterDesc).data(),
             -1, &font_small, rc_fl, &fmt_left, &br_dim);
 
         RectF rc_fr(static_cast<float>(width) - side_margin - 300.0f * s, footer_y, 300.0f * s, 24.0f * s);

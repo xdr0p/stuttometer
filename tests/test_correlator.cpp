@@ -2397,8 +2397,10 @@ static void test_event_context_rule4_state_transition_and_loading_screen() {
 
         auto rep = correlator.correlate(snap, trig, qpc_freq, opts);
         STUTTO_ASSERT(rep.event_context.classification == stuttometer::EventContextClass::LOADING_SCREEN);
-        // Moderate I/O (< 32MB) yields raw 0.55 < POLICY_CONFIDENCE_GATE (0.60)
-        STUTTO_ASSERT(rep.event_context.confidence < stuttometer::transition_thresholds::POLICY_CONFIDENCE_GATE);
+        // F-02 monotonicity floor: adding 8 MB I/O burst must never drop confidence below
+        // STATE_TRANSITION (compute_regime_confidence(10, 0.0, false) == 0.70 >= 0.60).
+        // opts.enable_transition_salience is false by default, so policy_applied remains false.
+        STUTTO_ASSERT(rep.event_context.confidence >= stuttometer::transition_thresholds::POLICY_CONFIDENCE_GATE);
         STUTTO_ASSERT(rep.event_context.policy_applied == false);
     }
 
@@ -3914,6 +3916,385 @@ int main() {
             }
 
             std::cout << "  -> Provider-aware insufficient_evidence summary branches PASSED.\n";
+        }
+
+        // Phase 6 C-05: A-11, F-05, F-02, A-12, A-13, A-14, CORR-05, A-41..A-44
+        {
+            std::cout << "[TEST] Phase 6 C-05: Correlator, severity & transition-suppression calibration...\n";
+            const uint64_t qpc_freq = 10'000'000ULL;
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+
+            // 1. A-11: Quantized 60 Hz & 144 Hz DWM_GLITCH ratio tolerance
+            {
+                stuttometer::TriggerInfo t60{};
+                t60.source = stuttometer::TriggerSource::DWM_GLITCH;
+                t60.baseline_avg_ms = 16.6667;
+                t60.duration_ms = 33.3333;
+                t60.spike_ratio = 333333.0 / 166667.0; // ~1.999994 (< 2.0)
+                STUTTO_ASSERT(stuttometer::classify_severity(t60, 16.6667) == stuttometer::MetricSeverity::WARNING);
+
+                stuttometer::TriggerInfo t144{};
+                t144.source = stuttometer::TriggerSource::DWM_GLITCH;
+                t144.baseline_avg_ms = 6.9444;
+                t144.duration_ms = 13.80;
+                t144.spike_ratio = 13.80 / 6.9444; // ~1.987 (+0.05 >= 2.0)
+                STUTTO_ASSERT(stuttometer::classify_severity(t144, 6.9444) == stuttometer::MetricSeverity::WARNING);
+            }
+
+            // 2. F-05: configured_warn_ratio for HIGH_REFRESH (1.4x) and CUSTOM (1.3x)
+            {
+                stuttometer::TriggerInfo t_hr{};
+                t_hr.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                t_hr.baseline_avg_ms = 5.0; // 200 Hz native
+                t_hr.duration_ms = 7.05;
+                t_hr.spike_ratio = 1.41;
+                STUTTO_ASSERT(stuttometer::classify_severity(t_hr, 5.0, 1.4) == stuttometer::MetricSeverity::WARNING);
+
+                stuttometer::TriggerInfo t_custom{};
+                t_custom.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                t_custom.baseline_avg_ms = 16.6667;
+                t_custom.duration_ms = 22.0; // 1.32x
+                t_custom.spike_ratio = 22.0 / 16.6667;
+                STUTTO_ASSERT(stuttometer::classify_severity(t_custom, 16.6667, 1.3) == stuttometer::MetricSeverity::WARNING);
+            }
+
+            // 3. F-02 & DEC-6: standard-tier 24 FPS cutscene (no cswitch penalty) + A-12 Step 5 N < 6 non-suppression
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+                trig.target_pid = 1234;
+                trig.target_tid = 5678;
+                trig.duration_ms = 200.0;
+                trig.baseline_avg_ms = 16.67;
+                trig.trigger_timestamp_qpc = 50'000'000ULL;
+
+                stuttometer::CorrelateOptions opts{};
+                opts.provider_tier = "standard";
+                opts.enable_transition_salience = true;
+                stuttometer::ProviderContext std_ctx{};
+                std_ctx.kernel_dpc_active = true;
+                std_ctx.kernel_cswitch_active = false; // intentionally off in standard tier
+                std_ctx.kernel_disk_active = true;
+                std_ctx.user_dwm_active = true;
+                std_ctx.user_vram_paging_active = true;
+
+                // 8 post frames at 41.67 ms (24 FPS cutscene, stable) -> regime step, full coverage (1.0)
+                std::vector<stuttometer::EtwEventRecord> snap;
+                uint64_t ts = trig.trigger_timestamp_qpc;
+                for (int i = 0; i < 8; ++i) {
+                    ts += stuttometer::ms_to_qpc_delta(41.67, qpc_freq);
+                    stuttometer::EtwEventRecord dx{};
+                    dx.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+                    dx.pid = trig.target_pid;
+                    dx.tid = trig.target_tid;
+                    dx.qpc_timestamp = ts;
+                    dx.duration_us = 41670;
+                    snap.push_back(dx);
+                }
+                auto rep_cutscene = correlator.correlate(snap, trig, qpc_freq, opts, std_ctx);
+                STUTTO_ASSERT(rep_cutscene.event_context.classification == stuttometer::EventContextClass::STATE_TRANSITION);
+                STUTTO_ASSERT(rep_cutscene.event_context.confidence >= stuttometer::transition_thresholds::POLICY_CONFIDENCE_GATE);
+                STUTTO_ASSERT(rep_cutscene.event_context.policy_applied == true);
+
+                // A-12: Step 5 with N = 5 (< REGIME_MIN_POST_SAMPLES = 6) + I/O burst must NOT classify as LOADING_SCREEN
+                std::vector<stuttometer::EtwEventRecord> snap5;
+                uint64_t ts5 = trig.trigger_timestamp_qpc;
+                for (int i = 0; i < 5; ++i) {
+                    ts5 += stuttometer::ms_to_qpc_delta(35.0, qpc_freq);
+                    stuttometer::EtwEventRecord dx{};
+                    dx.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+                    dx.pid = trig.target_pid;
+                    dx.tid = trig.target_tid;
+                    dx.qpc_timestamp = ts5;
+                    dx.duration_us = 35000;
+                    snap5.push_back(dx);
+                }
+                for (size_t i = 0; i < stuttometer::transition_thresholds::DISK_BURST_MIN_EVENTS; ++i) {
+                    stuttometer::EtwEventRecord d{};
+                    d.category = static_cast<uint16_t>(stuttometer::EventCategory::DISK);
+                    d.pid = trig.target_pid;
+                    d.auxiliary_data = 512ULL * 1024ULL;
+                    d.duration_us = 5000;
+                    d.qpc_timestamp = (i < 20)
+                        ? (trig.trigger_timestamp_qpc + 1000ULL)
+                        : (trig.trigger_timestamp_qpc - 1000ULL);
+                    snap5.push_back(d);
+                }
+                auto rep5 = correlator.correlate(snap5, trig, qpc_freq, opts, std_ctx);
+                STUTTO_ASSERT(rep5.event_context.classification != stuttometer::EventContextClass::LOADING_SCREEN);
+            }
+
+            // 4. A-14: Intra-process CSwitch attribution override to GAME_ENGINE
+            {
+                stuttometer::DiagnosticReport rep{};
+                rep.trigger.target_pid = 4242;
+                rep.target_process = "game.exe";
+                stuttometer::Diagnosis d{};
+                d.hypothesis = "context_switch_interference";
+                d.confidence = 0.80;
+                stuttometer::EvidenceItem ev{};
+                ev.pid = 4242;
+                ev.secondary_pid = 4242;
+                ev.is_initiation = true;
+                d.evidence.push_back(ev);
+                rep.diagnoses.push_back(d);
+                auto attr = stuttometer::compute_attribution(rep, 0);
+                STUTTO_ASSERT(attr.tag == stuttometer::AttributionTag::GAME_ENGINE);
+                STUTTO_ASSERT(attr.pid == 4242);
+            }
+
+            // 5. CORR-05: External-PID disk/pagefault/alloc/trim capped at 0.55 (loses to gpu_pipeline_stall)
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::KERNEL_FRAME_STALL;
+                trig.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+                trig.target_pid = 1000;
+                trig.target_tid = 2000;
+                trig.duration_ms = 80.0;
+                trig.baseline_avg_ms = 16.67;
+                trig.trigger_timestamp_qpc = 50'000'000ULL;
+
+                stuttometer::EtwEventRecord ext_disk{};
+                ext_disk.category = static_cast<uint16_t>(stuttometer::EventCategory::DISK);
+                ext_disk.pid = 9999; // unrelated background browser/launcher
+                ext_disk.duration_us = 100000;
+                ext_disk.auxiliary_data = 1024 * 1024;
+                ext_disk.qpc_timestamp = trig.trigger_timestamp_qpc - 10000ULL;
+
+                stuttometer::ProviderContext ctx{};
+                ctx.kernel_dpc_active = true;
+                ctx.kernel_cswitch_active = true;
+                ctx.kernel_disk_active = true;
+                ctx.kernel_pagefault_active = true;
+                ctx.kernel_memory_active = true;
+                ctx.user_dwm_active = true;
+                ctx.user_vram_paging_active = true;
+
+                auto rep = correlator.correlate({ext_disk}, trig, qpc_freq, {}, ctx);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                bool saw_disk = false;
+                for (const auto& d : rep.diagnoses) {
+                    if (d.hypothesis == "disk_io_stall") {
+                        saw_disk = true;
+                        STUTTO_ASSERT(d.confidence <= 0.550001);
+                    }
+                }
+                STUTTO_ASSERT(saw_disk);
+            }
+
+            // 6. A-42: Provider gating suppresses VRAM/VirtualAlloc/WorkingSetTrim/PhysicalAlloc when flag is false
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.target_pid = 1000;
+                trig.trigger_timestamp_qpc = 50'000'000ULL;
+                stuttometer::EtwEventRecord vram{};
+                vram.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGKRNL_VRAM_PAGING);
+                vram.pid = 1000;
+                vram.flags = stuttometer::EventFlags::VRAM_DEMOTED_COMMITMENT;
+                vram.auxiliary_data = 256ULL * 1024ULL * 1024ULL;
+                vram.qpc_timestamp = trig.trigger_timestamp_qpc - 1000ULL;
+
+                stuttometer::ProviderContext off_ctx{};
+                off_ctx.user_vram_paging_active = false;
+                auto rep = correlator.correlate({vram}, trig, qpc_freq, {}, off_ctx);
+                for (const auto& d : rep.diagnoses) {
+                    STUTTO_ASSERT(d.hypothesis != "vram_exhaustion_paging_stall");
+                }
+            }
+
+            // 7. A-43 & A-44: FRAME_PACING_JUDDER MMIOFlip fallback + qpc_freq == 0 and 500
+            {
+                stuttometer::TriggerInfo jtrig{};
+                jtrig.source = stuttometer::TriggerSource::FRAME_PACING_JUDDER;
+                jtrig.reason = stuttometer::TriggerReason::CADENCE_JUDDER;
+                jtrig.target_pid = 1000;
+                jtrig.duration_ms = 50.0;
+                jtrig.baseline_avg_ms = 16.67;
+                jtrig.trigger_timestamp_qpc = 50'000'000ULL;
+
+                stuttometer::EtwEventRecord mmio{};
+                mmio.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGKRNL_MMIOFLIP);
+                mmio.pid = 1000;
+                mmio.duration_us = 16667;
+                mmio.qpc_timestamp = jtrig.trigger_timestamp_qpc;
+
+                auto rep_q0 = correlator.correlate({mmio}, jtrig, 0);
+                STUTTO_ASSERT(rep_q0.qpc_frequency > 0);
+                STUTTO_ASSERT(!rep_q0.frame_timeline.empty());
+
+                auto rep_q500 = correlator.correlate({mmio}, jtrig, 500);
+                STUTTO_ASSERT(rep_q500.qpc_frequency == 500);
+                STUTTO_ASSERT(!rep_q500.frame_timeline.empty());
+            }
+
+            // 8. A-13: > 10 DPC events where the 11th (in-gap, core-affine, dominant) triggers D4
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+                trig.target_pid = 1000;
+                trig.cpu_index = 2;
+                trig.duration_ms = 200.0;
+                trig.baseline_avg_ms = 16.67;
+                trig.trigger_timestamp_qpc = 50'000'000ULL;
+
+                std::vector<stuttometer::EtwEventRecord> snap;
+                stuttometer::EtwEventRecord anchor_dx{};
+                anchor_dx.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+                anchor_dx.pid = trig.target_pid;
+                anchor_dx.duration_us = 200000;
+                anchor_dx.qpc_timestamp = trig.trigger_timestamp_qpc;
+                snap.push_back(anchor_dx);
+                // 11 non-dominant or off-core higher-scoring DPCs first
+                for (int i = 0; i < 11; ++i) {
+                    stuttometer::EtwEventRecord dpc{};
+                    dpc.category = static_cast<uint16_t>(stuttometer::EventCategory::DPC);
+                    dpc.cpu_index = 0; // off-core
+                    dpc.duration_us = 6000;
+                    dpc.qpc_timestamp = trig.trigger_timestamp_qpc - 10000ULL * static_cast<uint64_t>(i + 1);
+                    snap.push_back(dpc);
+                }
+                // Dominant in-gap core-affine DPC (lower offset rank? placed far back so sorted >= 10)
+                stuttometer::EtwEventRecord dom{};
+                dom.category = static_cast<uint16_t>(stuttometer::EventCategory::DPC);
+                dom.cpu_index = 2;
+                dom.duration_us = 5000;
+                dom.qpc_timestamp = trig.trigger_timestamp_qpc - 2000000ULL; // -200 ms end? move in-gap:
+                dom.qpc_timestamp = trig.trigger_timestamp_qpc - 100000ULL; // -10 ms end (in gap!)
+                snap.push_back(dom);
+
+                auto rep = correlator.correlate(snap, trig, qpc_freq);
+                STUTTO_ASSERT(rep.event_context.stutter_evidence_dominant == true);
+            }
+
+            // 9. A-14: C2-6 preemptor PID propagation onto resumption record with prev_pid == 0
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+                trig.target_pid = 1000;
+                trig.target_tid = 2000;
+                trig.duration_ms = 50.0;
+                trig.baseline_avg_ms = 16.67;
+                trig.trigger_timestamp_qpc = 50'000'000ULL;
+
+                stuttometer::EtwEventRecord init_cs{};
+                init_cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                init_cs.pid = 7777; // preemptor
+                init_cs.tid = 8888;
+                init_cs.payload.cswitch.prev_pid = 1000;
+                init_cs.payload.cswitch.prev_tid = 2000; // victim
+                init_cs.qpc_timestamp = trig.trigger_timestamp_qpc - 200000ULL;
+
+                stuttometer::EtwEventRecord res_cs{};
+                res_cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                res_cs.pid = 1000;
+                res_cs.tid = 2000; // victim resumes
+                res_cs.payload.cswitch.prev_pid = 0; // unresolved! should inherit 7777
+                res_cs.payload.cswitch.prev_tid = 8888;
+                res_cs.duration_us = 20000;
+                res_cs.qpc_timestamp = trig.trigger_timestamp_qpc;
+
+                auto rep = correlator.correlate({init_cs, res_cs}, trig, qpc_freq);
+                bool found_propagated = false;
+                for (const auto& d : rep.diagnoses) {
+                    if (d.hypothesis == "context_switch_interference" && !d.evidence.empty()) {
+                        found_propagated = (d.evidence[0].secondary_pid == 7777);
+                    }
+                }
+                STUTTO_ASSERT(found_propagated);
+            }
+
+            std::cout << "  -> Phase 6 C-05 correlator & severity calibration tests PASSED.\n";
+        }
+
+        // Phase 9 (B-02 / FG-03): bimodal odd-N FG post-timeline burst collapse yields GAMEPLAY impulse
+        {
+            std::cout << "[TEST] Verifying Phase 9 FG odd-N post-timeline burst collapse (FG-03)...\n";
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            const uint64_t qpc_freq = 10000000ULL;
+            const uint64_t trig_qpc = 50000000ULL;
+            const uint32_t pid = 4444;
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            trig.trigger_timestamp_qpc = trig_qpc;
+            trig.duration_ms = 65.0;
+            trig.baseline_avg_ms = 10.27; // (0.4 + 0.4 + 30.0) / 3
+            trig.target_pid = pid;
+
+            std::vector<stuttometer::EtwEventRecord> recs;
+            uint64_t ts = trig_qpc;
+            stuttometer::EtwEventRecord anchor{};
+            anchor.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+            anchor.qpc_timestamp = ts;
+            anchor.pid = pid;
+            anchor.duration_us = 65000;
+            recs.push_back(anchor);
+            // Post-window 3x MFG burst: 0.4, 0.4, 30.0 ms repeated
+            for (int t = 0; t < 4; ++t) {
+                for (uint32_t d_us : { 400U, 400U, 30000U }) {
+                    ts += static_cast<uint64_t>(d_us) * 10ULL;
+                    stuttometer::EtwEventRecord r{};
+                    r.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+                    r.qpc_timestamp = ts;
+                    r.pid = pid;
+                    r.duration_us = d_us;
+                    recs.push_back(r);
+                }
+            }
+            stuttometer::CorrelateOptions opts{};
+            opts.window_pre_ms = 100.0;
+            opts.window_post_ms = 200.0;
+            auto rep = correlator.correlate(recs, trig, qpc_freq, opts);
+            STUTTO_ASSERT(rep.event_context.impulse_confirmed);
+            STUTTO_ASSERT(rep.event_context.classification != stuttometer::EventContextClass::STATE_TRANSITION);
+            std::cout << "  -> Phase 9 FG odd-N post-timeline burst collapse PASSED.\n";
+        }
+
+        // Phase R2 (#15): Case-insensitive provider_tier in transition_coverage()
+        {
+            std::cout << "[TEST] Phase R2 (#15): Case-insensitive provider_tier in transition_coverage()...\n";
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            const uint64_t qpc_freq = 10000000ULL;
+            const uint64_t base_qpc = 2000000000ULL;
+            const uint32_t pid = 7790;
+            const uint32_t tid = 9913;
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            trig.trigger_timestamp_qpc = base_qpc;
+            trig.duration_ms = 200.0;
+            trig.baseline_avg_ms = 16.67;
+            trig.target_pid = pid;
+            trig.target_tid = tid;
+
+            auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
+                {33.34, 33.34, 33.34, 33.34, 33.34, 33.34, 33.34, 33.34, 33.34, 33.34});
+
+            stuttometer::ProviderContext p_ctx{};
+            p_ctx.kernel_cswitch_active = false; // Disabled in standard tier
+
+            stuttometer::CorrelateOptions opts_lower{};
+            opts_lower.provider_tier = "standard";
+            stuttometer::CorrelateOptions opts_upper{};
+            opts_upper.provider_tier = "STANDARD";
+            stuttometer::CorrelateOptions opts_mixed{};
+            opts_mixed.provider_tier = "Standard";
+
+            const auto rep_lower = correlator.correlate(snap, trig, qpc_freq, opts_lower, p_ctx);
+            const auto rep_upper = correlator.correlate(snap, trig, qpc_freq, opts_upper, p_ctx);
+            const auto rep_mixed = correlator.correlate(snap, trig, qpc_freq, opts_mixed, p_ctx);
+            STUTTO_ASSERT(rep_lower.event_context.classification == stuttometer::EventContextClass::STATE_TRANSITION);
+            STUTTO_ASSERT(std::abs(rep_lower.event_context.confidence - rep_upper.event_context.confidence) < 1e-9);
+            STUTTO_ASSERT(std::abs(rep_lower.event_context.confidence - rep_mixed.event_context.confidence) < 1e-9);
+            std::cout << "  -> Case-insensitive provider_tier in transition_coverage() PASSED.\n";
         }
 
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";

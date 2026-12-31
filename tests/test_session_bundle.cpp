@@ -726,6 +726,89 @@ static void test_phase5_filename_uniqueness_append_newline_and_annotation_redact
     std::cout << "  -> Phase 5 filename uniqueness, append newline, and annotation sanitization PASSED.\n";
 }
 
+static void test_phase7_config_id_remap_and_summary_latch() {
+    std::cout << "[TEST] Phase 7 SessionBundle: config_snapshot *_pid/*_tid remap & write_summary latch (A-19, A-46)...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stutto_phase7_bundle_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1. config_snapshot *_pid/*_tid remapping + case-insensitive path key removal (A-19)
+    {
+        const auto fp = tmp_dir / "config_remap.jsonl";
+        nlohmann::json cfg = {
+            {"target_pid", 4242},
+            {"render_tid", 7777},
+            {"OUTPUT_DIR", "C:\\Users\\Alice\\out"},
+            {"note", "See PID 4242"}
+        };
+        stuttometer::SessionBundleWriter writer;
+        STUTTO_ASSERT(writer.open(fp, cfg, /*redact=*/true));
+        writer.close();
+
+        std::ifstream ifs(fp);
+        std::string line;
+        std::getline(ifs, line);
+        const auto hdr = nlohmann::json::parse(line);
+        const auto& snap = hdr["config_snapshot"];
+        STUTTO_ASSERT(!snap.contains("OUTPUT_DIR"));
+        STUTTO_ASSERT(snap["target_pid"].get<uint32_t>() != 4242);
+        STUTTO_ASSERT(snap["render_tid"].get<uint32_t>() != 7777);
+        STUTTO_ASSERT(snap["note"].get<std::string>().find("4242") == std::string::npos);
+    }
+
+    // 2. Per-report redact=true latches redaction for write_summary() (A-46)
+    {
+        const auto fp = tmp_dir / "summary_latch.jsonl";
+        stuttometer::SessionBundleWriter writer;
+        STUTTO_ASSERT(writer.open(fp, nlohmann::json::object(), /*redact=*/false));
+        stuttometer::DiagnosticReport rep{};
+        rep.trigger.target_pid = 8888;
+        rep.target_process = "SecretGame.exe";
+        STUTTO_ASSERT(writer.write_report(rep, /*redact=*/true));
+
+        stuttometer::BenchmarkSummary sum{};
+        sum.target_pid = 8888;
+        sum.target_process = "SecretGame.exe";
+        STUTTO_ASSERT(writer.write_summary(sum));
+        writer.close();
+
+        std::ifstream ifs(fp);
+        std::string line;
+        std::vector<std::string> lines;
+        while (std::getline(ifs, line)) {
+            if (!line.empty()) lines.push_back(line);
+        }
+        STUTTO_ASSERT(lines.size() == 3);
+        const auto sum_j = nlohmann::json::parse(lines[2])["summary"];
+        STUTTO_ASSERT(sum_j["redacted"].get<bool>() == true);
+        STUTTO_ASSERT(sum_j["target_pid"].get<uint32_t>() != 8888);
+    }
+
+    // 3. Zero-padded filename sequence & >10-file rotation excluding active file (A-46)
+    {
+        const auto rot_dir = tmp_dir / "rot12";
+        std::filesystem::create_directories(rot_dir, ec);
+        std::vector<std::filesystem::path> created;
+        for (int i = 0; i < 12; ++i) {
+            const auto fp = stuttometer::SessionBundleWriter::make_session_filename(rot_dir);
+            stuttometer::SessionBundleWriter w;
+            STUTTO_ASSERT(w.open(fp, nlohmann::json::object(), false, /*max_retained_files=*/5, /*rotate_dir=*/true));
+            STUTTO_ASSERT(std::filesystem::exists(fp)); // active file must never be evicted
+            w.close();
+            created.push_back(fp);
+        }
+        size_t remaining = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(rot_dir, ec)) {
+            if (entry.is_regular_file(ec)) ++remaining;
+        }
+        STUTTO_ASSERT(remaining == 5);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> Phase 7 SessionBundle tests PASSED.\n";
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
@@ -737,6 +820,7 @@ int main() {
     test_raw_window_redact_addresses_all_categories();
     test_bundle_invalid_utf8_and_atomic_export();
     test_phase5_filename_uniqueness_append_newline_and_annotation_redaction();
+    test_phase7_config_id_remap_and_summary_latch();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

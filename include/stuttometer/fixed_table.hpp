@@ -48,7 +48,7 @@ inline void cpu_pause() noexcept {
 //   hardening before doing so.
 template <typename Value, size_t Capacity = 2048>
 class FixedInFlightTable {
-    static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of 2");
+    static_assert(Capacity > 0 && (Capacity & (Capacity - 1)) == 0, "Capacity must be a non-zero power of 2");
     static_assert(std::is_trivially_copyable_v<Value>, "Value must be trivially copyable");
 
 public:
@@ -87,7 +87,8 @@ public:
         }
         insertion_failures_.store(0, std::memory_order_relaxed);
         unpaired_evictions_.store(0, std::memory_order_relaxed);
-        last_sweep_evictions_.store(0, std::memory_order_relaxed);
+        tombstones_created_.store(0, std::memory_order_relaxed);
+        last_sweep_tombstones_created_.store(0, std::memory_order_relaxed);
         active_count_.store(0, std::memory_order_relaxed);
         tombstone_count_.store(0, std::memory_order_relaxed);
     }
@@ -605,6 +606,7 @@ public:
                                 }
                             } else {
                                 tombstone_count_.fetch_add(1, std::memory_order_relaxed);
+                                tombstones_created_.fetch_add(1, std::memory_order_relaxed);
                                 slot.state.store(STATE_TOMBSTONE, std::memory_order_release);
                                 active_count_.fetch_sub(1, std::memory_order_release);
                             }
@@ -763,6 +765,7 @@ public:
                         std::atomic_thread_fence(std::memory_order_release);
                         slot.sequence.store(seq + 2, std::memory_order_release);
                         tombstone_count_.fetch_add(1, std::memory_order_relaxed);
+                        tombstones_created_.fetch_add(1, std::memory_order_relaxed);
                         slot.state.store(STATE_TOMBSTONE, std::memory_order_release);
                         active_count_.fetch_sub(1, std::memory_order_release);
                         ++evicted;
@@ -781,7 +784,7 @@ public:
 
 private:
     static constexpr size_t MASK = Capacity - 1;
-    static constexpr size_t MAX_PROBES = 128;
+    static constexpr size_t MAX_PROBES = (Capacity < 128) ? Capacity : 128;
 
     // Fast 64-bit splitmix hash
     static constexpr size_t hash_key(uint64_t x) noexcept {
@@ -797,7 +800,7 @@ private:
         if (tombstone_count_.load(std::memory_order_relaxed) < (Capacity / 4)) {
             return;
         }
-        const uint64_t evicts = unpaired_evictions_.load(std::memory_order_relaxed);
+        const uint64_t created = tombstones_created_.load(std::memory_order_relaxed);
         if (active_count_.load(std::memory_order_acquire) == 0) {
             for (size_t i = 0; i < Capacity; ++i) {
                 if (active_count_.load(std::memory_order_acquire) != 0) {
@@ -809,13 +812,13 @@ private:
                     tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
                 }
             }
-            last_sweep_evictions_.store(evicts, std::memory_order_relaxed);
+            last_sweep_tombstones_created_.store(created, std::memory_order_relaxed);
             return;
         }
 
-        // Active-entries path (single-inserter thread): monotonic gate avoids stale high-watermarks
-        // and keeps eviction-free insert/erase churn off the sweep path.
-        if ((evicts - last_sweep_evictions_.load(std::memory_order_relaxed)) < (Capacity / 8)) {
+        // Active-entries path (single-inserter thread): gate on total tombstones created
+        // (by both evict_stale() and find_and_erase()) so pinned-active erase churn cannot wedge.
+        if ((created - last_sweep_tombstones_created_.load(std::memory_order_relaxed)) < (Capacity / 8)) {
             return;
         }
 
@@ -881,13 +884,14 @@ private:
             }
         }
 
-        last_sweep_evictions_.store(evicts, std::memory_order_relaxed);
+        last_sweep_tombstones_created_.store(created, std::memory_order_relaxed);
     }
 
     std::unique_ptr<Slot[]> slots_;
     alignas(64) std::atomic<uint64_t> insertion_failures_{0};
     alignas(64) std::atomic<uint64_t> unpaired_evictions_{0};
-    std::atomic<uint64_t> last_sweep_evictions_{0};
+    alignas(64) std::atomic<uint64_t> tombstones_created_{0};
+    std::atomic<uint64_t> last_sweep_tombstones_created_{0};
     alignas(64) std::atomic<size_t> active_count_{0};
     std::atomic<size_t> tombstone_count_{0};
 };

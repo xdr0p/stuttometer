@@ -24,7 +24,7 @@ void EtwSessionManager::handle_audio_event(PEVENT_RECORD p_event, EtwEventRecord
     rec.auxiliary_data = ctx.event_id;
 
     const bool is_ks_render = audio_layout::glitch_detection::is_ks_render_glitch_event(ctx.event_id);
-    const uint32_t active_target = trigger_engine_.active_target_pid();
+    const uint32_t active_target = ctx.engine->active_target_pid();
     const bool is_target_client_render =
         audio_layout::glitch_detection::is_client_render_glitch_event(ctx.event_id) &&
         (active_target != 0) &&
@@ -33,8 +33,8 @@ void EtwSessionManager::handle_audio_event(PEVENT_RECORD p_event, EtwEventRecord
     if (is_ks_render || is_target_client_render) {
         rec.flags |= EventFlags::AUDIO_BUFFER_UNDERRUN;
         rec.payload.audio.glitch_count = 1;
-        emit_event(rec, true, RingLane::USER);
-        trigger_engine_.on_audio_glitch(ctx.pid, ctx.tid, 1, ctx.timestamp, ctx.cpu);
+        emit_event(*ctx.recorder, rec, true, RingLane::USER);
+        ctx.engine->on_audio_glitch(ctx.pid, ctx.tid, 1, ctx.timestamp, ctx.cpu);
         return;
     }
 
@@ -95,8 +95,8 @@ void EtwSessionManager::handle_dwm_event(PEVENT_RECORD p_event, EtwEventRecord& 
         return;
     }
 
-    double vblank_ms = (trigger_engine_.vblank_interval_ms() > 0.0)
-        ? trigger_engine_.vblank_interval_ms()
+    double vblank_ms = (ctx.engine->vblank_interval_ms() > 0.0)
+        ? ctx.engine->vblank_interval_ms()
         : DEFAULT_60HZ_VBLANK_MS;
     if (ev_qpc_period > 0) {
         const double ev_vb_ms = (static_cast<double>(ev_qpc_period) * 1000.0) / static_cast<double>(freq);
@@ -177,8 +177,8 @@ void EtwSessionManager::handle_dwm_event(PEVENT_RECORD p_event, EtwEventRecord& 
         recent_dwm_glitches_[slot] = { ctx.timestamp, rec.duration_us };
     }
 
-    emit_event(rec, true, RingLane::USER);
-    trigger_engine_.on_dwm_glitch(ctx.pid, ctx.tid, missed_vblanks, clamped_dur_ms, ctx.timestamp, ctx.cpu, vblank_ms);
+    emit_event(*ctx.recorder, rec, true, RingLane::USER);
+    ctx.engine->on_dwm_glitch(ctx.pid, ctx.tid, missed_vblanks, clamped_dur_ms, ctx.timestamp, ctx.cpu, vblank_ms);
 }
 
 void EtwSessionManager::handle_power_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept {
@@ -205,7 +205,7 @@ void EtwSessionManager::handle_power_event(PEVENT_RECORD p_event, EtwEventRecord
                 data_ok = true;
             }
         }
-        emit_event(rec, data_ok, RingLane::USER);
+        emit_event(*ctx.recorder, rec, data_ok, RingLane::USER);
         return;
     }
 }
@@ -376,7 +376,7 @@ void EtwSessionManager::handle_antimalware_event(PEVENT_RECORD p_event, EtwEvent
                 }
             }
         }
-        emit_event(rec, data_ok, RingLane::USER);
+        emit_event(*ctx.recorder, rec, data_ok, RingLane::USER);
         return;
     }
 
@@ -499,20 +499,9 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
                         }
                     }
 
-                    // Gate WideCharToMultiByte + process-launch matching strictly on waiting state.
-                    if (trigger_engine_.is_target_waiting()) {
-                        char utf8_buf[4 * MAX_PATH + 1];
-                        int utf8_len = WideCharToMultiByte(
-                            CP_UTF8, 0,
-                            exe_name_w.data(), static_cast<int>(exe_name_w.size()),
-                            utf8_buf, static_cast<int>(sizeof(utf8_buf) - 1),
-                            nullptr, nullptr
-                        );
-                        if (utf8_len > 0 && utf8_len < static_cast<int>(sizeof(utf8_buf))) {
-                            utf8_buf[utf8_len] = '\0';
-                            const std::string_view exe_name_utf8(utf8_buf, static_cast<size_t>(utf8_len));
-                            trigger_engine_.on_process_launched(target_pid, exe_name_utf8);
-                        }
+                    // Zero-Win32, zero-alloc UTF-16 target launch matching strictly on waiting state.
+                    if (ctx.engine->is_target_waiting()) {
+                        ctx.engine->on_process_launched_utf16(target_pid, exe_name_w, ctx.timestamp);
                     }
                 }
                 // Explicit overflow policy: if basename_len >= MAX_PATH, skip matching
@@ -532,7 +521,7 @@ void EtwSessionManager::handle_process_event(PEVENT_RECORD p_event, EtwEventReco
         std::memcpy(&target_pid, p_event->UserData, sizeof(uint32_t));
         if (target_pid != 0) {
             rec.pid = target_pid;
-            trigger_engine_.on_process_terminated(target_pid);
+            ctx.engine->on_process_terminated(target_pid);
         }
     }
 

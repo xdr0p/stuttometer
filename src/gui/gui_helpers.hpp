@@ -169,16 +169,26 @@ struct MemoryPaintDC {
     MemoryPaintDC(HDC hdc, int w, int h) noexcept
         : target_dc(hdc), width(w), height(h)
     {
-        dc = CreateCompatibleDC(hdc);
-        bmp = CreateCompatibleBitmap(hdc, w, h);
-        old_bmp = static_cast<HBITMAP>(SelectObject(dc, bmp));
+        if (hdc && w > 0 && h > 0) {
+            dc = CreateCompatibleDC(hdc);
+            if (dc) {
+                bmp = CreateCompatibleBitmap(hdc, w, h);
+                if (bmp) {
+                    old_bmp = static_cast<HBITMAP>(SelectObject(dc, bmp));
+                }
+            }
+        }
     }
 
     ~MemoryPaintDC() {
         if (dc) {
-            SelectObject(dc, old_bmp);
-            DeleteObject(bmp);
+            if (old_bmp) {
+                SelectObject(dc, old_bmp);
+            }
             DeleteDC(dc);
+        }
+        if (bmp) {
+            DeleteObject(bmp);
         }
     }
 
@@ -188,7 +198,9 @@ struct MemoryPaintDC {
     operator HDC() const noexcept { return dc; }
 
     void blit() const noexcept {
-        BitBlt(target_dc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        if (target_dc && dc && bmp && width > 0 && height > 0) {
+            BitBlt(target_dc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        }
     }
 };
 

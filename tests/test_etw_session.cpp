@@ -9,6 +9,7 @@
 #include "stuttometer/internal/timebase.hpp"
 #include "stuttometer/internal/etw_kernel_opcodes.hpp"
 #include "stuttometer/internal/session_helpers.hpp"
+#include <tdh.h>
 #include <unordered_set>
 #include <vector>
 #include <filesystem>
@@ -583,7 +584,7 @@ static void test_guid_activity_id_validation() {
     STUTTO_ASSERT(k_mid != k_end);
 
     // 2. Real D3D12 PSO Create (Task 66) & Antimalware Scan (Task 1) through on_event_record()
-    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t qpc_freq = get_qpc_frequency();
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg{};
     TriggerEngine engine(trig_cfg, qpc_freq);
@@ -637,7 +638,7 @@ static void test_guid_activity_id_validation() {
 static void test_out_of_order_dwm_debounce_logic() {
     std::cout << "[TEST] Validating out-of-order DWM glitch debounce via on_event_record()...\n";
 
-    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t qpc_freq = get_qpc_frequency();
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg{};
     trig_cfg.target_pid = 1234;
@@ -648,11 +649,12 @@ static void test_out_of_order_dwm_debounce_logic() {
 
     auto make_dwm_payload = [&](uint8_t (&buf)[96], uint32_t missed, uint32_t induced) {
         std::memset(buf, 0, sizeof(buf));
+        const uint64_t ev_qpc_freq = 10000000ULL;
         const uint64_t ev_qpc_period = 166667ULL;
         const uint64_t t_glitch = ev_qpc_period * missed;
         std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_INDUCED, &induced, sizeof(induced));
         std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_TGLITCH, &t_glitch, sizeof(t_glitch));
-        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &qpc_freq, sizeof(qpc_freq));
+        std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_FREQUENCY, &ev_qpc_freq, sizeof(ev_qpc_freq));
         std::memcpy(buf + dwm_layout::schedule_glitch::OFFSET_QPC_PERIOD, &ev_qpc_period, sizeof(ev_qpc_period));
     };
 
@@ -697,7 +699,7 @@ static void test_out_of_order_dwm_debounce_logic() {
 static void test_cswitch_tid_recycling_pid_check() {
     std::cout << "[TEST] Validating CSwitch TID recycling cross-PID rejection via on_event_record()...\n";
 
-    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t qpc_freq = get_qpc_frequency();
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg{};
     TriggerEngine engine(trig_cfg, qpc_freq);
@@ -776,72 +778,67 @@ static void test_cswitch_tid_recycling_pid_check() {
 static void test_provider_permutation_config() {
     std::cout << "[TEST] Validating ETW provider configuration permutations...\n";
 
-    // 1. D3D12 only configuration
+    // 1. Minimal, standard, and full tier presets via session_helpers::make_etw_config
     {
-        EtwSessionConfig cfg;
-        cfg.enable_dxgi = false;
-        cfg.enable_audio = false;
-        cfg.enable_dxgkrnl = false;
-        cfg.enable_dwm_core = false;
-        cfg.enable_processor_power = false;
-        cfg.enable_antimalware = false;
-        cfg.enable_d3d12 = true;
-        cfg.enable_kernel_memory = false;
+        const EtwSessionConfig min_cfg = session_helpers::make_etw_config("minimal", true);
+        STUTTO_ASSERT(min_cfg.enable_dxgi);
+        STUTTO_ASSERT(!min_cfg.enable_audio);
+        STUTTO_ASSERT(!min_cfg.enable_kernel_dpc);
+        STUTTO_ASSERT(!min_cfg.enable_kernel_cswitch);
+        STUTTO_ASSERT(min_cfg.enable_kernel_process_events);
 
-        const bool user_requested = cfg.enable_dxgi || cfg.enable_audio || 
-                                    cfg.enable_dxgkrnl || cfg.enable_dwm_core ||
-                                    cfg.enable_processor_power || cfg.enable_antimalware ||
-                                    cfg.enable_d3d12 || cfg.enable_kernel_memory;
-        STUTTO_ASSERT(user_requested == true);
+        const EtwSessionConfig std_cfg = session_helpers::make_etw_config("standard", true);
+        STUTTO_ASSERT(std_cfg.enable_dxgi);
+        STUTTO_ASSERT(std_cfg.enable_audio);
+        STUTTO_ASSERT(std_cfg.enable_kernel_dpc);
+        STUTTO_ASSERT(std_cfg.enable_kernel_disk);
+        STUTTO_ASSERT(!std_cfg.enable_kernel_cswitch);
+        STUTTO_ASSERT(std_cfg.enable_kernel_process_events);
+
+        const EtwSessionConfig full_cfg = session_helpers::make_etw_config("full", true);
+        STUTTO_ASSERT(full_cfg.enable_kernel_cswitch);
+        STUTTO_ASSERT(full_cfg.enable_d3d12);
+        STUTTO_ASSERT(full_cfg.enable_kernel_memory);
+        STUTTO_ASSERT(full_cfg.enable_kernel_process_events);
     }
 
-    // 2. Kernel Memory only configuration
+    // 2. compute_recommended_buffer_slots scaling
     {
-        EtwSessionConfig cfg;
-        cfg.enable_dxgi = false;
-        cfg.enable_audio = false;
-        cfg.enable_dxgkrnl = false;
-        cfg.enable_dwm_core = false;
-        cfg.enable_processor_power = false;
-        cfg.enable_antimalware = false;
-        cfg.enable_d3d12 = false;
-        cfg.enable_kernel_memory = true;
+        EtwSessionConfig quiet{};
+        quiet.enable_dxgkrnl = false;
+        quiet.enable_dwm_core = false;
+        quiet.enable_kernel_cswitch = false;
+        STUTTO_ASSERT(compute_recommended_buffer_slots(quiet, 65536U) == 65536U);
 
-        const bool user_requested = cfg.enable_dxgi || cfg.enable_audio || 
-                                    cfg.enable_dxgkrnl || cfg.enable_dwm_core ||
-                                    cfg.enable_processor_power || cfg.enable_antimalware ||
-                                    cfg.enable_d3d12 || cfg.enable_kernel_memory;
-        STUTTO_ASSERT(user_requested == true);
+        quiet.enable_kernel_cswitch = true;
+        STUTTO_ASSERT(compute_recommended_buffer_slots(quiet, 65536U) == 262144U);
     }
 
-    // 3. Kernel Pagefault only configuration
+    // 3. All-disabled config fails cleanly in start() without touching OS sessions
     {
-        EtwSessionConfig cfg;
-        cfg.enable_kernel_dpc = false;
-        cfg.enable_kernel_disk = false;
-        cfg.enable_kernel_cswitch = false;
-        cfg.enable_kernel_profile = false;
-        cfg.enable_kernel_pagefault = true;
+        EtwSessionConfig empty_cfg{};
+        empty_cfg.enable_dxgi = false;
+        empty_cfg.enable_audio = false;
+        empty_cfg.enable_dxgkrnl = false;
+        empty_cfg.enable_dwm_core = false;
+        empty_cfg.enable_processor_power = false;
+        empty_cfg.enable_antimalware = false;
+        empty_cfg.enable_d3d12 = false;
+        empty_cfg.enable_kernel_memory = false;
+        empty_cfg.enable_kernel_process_events = false;
+        empty_cfg.enable_kernel_dpc = false;
+        empty_cfg.enable_kernel_disk = false;
+        empty_cfg.enable_kernel_cswitch = false;
+        empty_cfg.enable_kernel_profile = false;
+        empty_cfg.enable_kernel_pagefault = false;
 
-        const bool kernel_requested = cfg.enable_kernel_dpc || cfg.enable_kernel_disk || 
-                                      cfg.enable_kernel_cswitch || cfg.enable_kernel_profile ||
-                                      cfg.enable_kernel_pagefault;
-        STUTTO_ASSERT(kernel_requested == true);
-    }
-
-    // 4. Kernel Profile only configuration
-    {
-        EtwSessionConfig cfg;
-        cfg.enable_kernel_dpc = false;
-        cfg.enable_kernel_disk = false;
-        cfg.enable_kernel_cswitch = false;
-        cfg.enable_kernel_profile = true;
-        cfg.enable_kernel_pagefault = false;
-
-        const bool kernel_requested = cfg.enable_kernel_dpc || cfg.enable_kernel_disk || 
-                                      cfg.enable_kernel_cswitch || cfg.enable_kernel_profile ||
-                                      cfg.enable_kernel_pagefault;
-        STUTTO_ASSERT(kernel_requested == true);
+        FlightRecorder recorder(256);
+        TriggerConfig tcfg{};
+        TriggerEngine engine(tcfg, get_qpc_frequency());
+        EtwSessionManager mgr(recorder, engine, empty_cfg);
+        STUTTO_ASSERT(mgr.start() == SessionStartResult::FAILED);
+        STUTTO_ASSERT(!mgr.is_running());
+        mgr.stop();
     }
 
     std::cout << "  -> Provider configuration permutations PASSED.\n";
@@ -1075,7 +1072,7 @@ static void test_etw_session_ndjson_streaming() {
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg{};
     trig_cfg.target_pid = 1234;
-    const uint64_t qpc_freq = 10000000ULL; // 10 MHz -> 1 tick = 100 ns = 0.1 us
+    const uint64_t qpc_freq = get_qpc_frequency();
     TriggerEngine engine(trig_cfg, qpc_freq);
 
     EtwSessionConfig sess_cfg{};
@@ -4042,7 +4039,7 @@ static void test_task17_short_payload_page_sat_32bit_d3d12_vidmm_and_zero_alloc(
 
 static void test_d3d12_task66_task67_null_and_nested_activity_id() {
     std::cout << "[TEST] Validating D3D12 Task 66/67 (GUID_NULL & nested ActivityId isolation)...\n";
-    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t qpc_freq = get_qpc_frequency();
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg{};
     TriggerEngine engine(trig_cfg, qpc_freq);
@@ -4098,7 +4095,7 @@ static void test_d3d12_task66_task67_null_and_nested_activity_id() {
 
 static void test_antimalware_nested_tasks_shared_activity_id() {
     std::cout << "[TEST] Validating Antimalware nested tasks sharing ActivityId...\n";
-    const uint64_t qpc_freq = 10000000ULL;
+    const uint64_t qpc_freq = get_qpc_frequency();
     FlightRecorder recorder(1024);
     TriggerConfig trig_cfg{};
     TriggerEngine engine(trig_cfg, qpc_freq);
@@ -4562,12 +4559,12 @@ static void test_audio_glitch_filtering_routing_and_zero_alloc() {
         EtwSessionConfig ecfg{};
         ecfg.enable_audio = true;
         EtwSessionManager mgr(recorder, engine, ecfg);
-        mgr.set_running_for_test(true);
 
         std::filesystem::path ndjson_path = std::filesystem::path(test_dir) / "audio_routing.ndjson";
         auto writer = NdjsonWriter::create_for_file(ndjson_path, 1024 * 1024, 3);
         STUTTO_ASSERT(writer != nullptr);
         mgr.set_ndjson_writer(writer.get());
+        mgr.set_running_for_test(true);
 
         uint64_t ts = get_current_qpc();
         const uint64_t step = ms_to_qpc_delta(1.0, qpc_freq);
@@ -5137,6 +5134,614 @@ static void test_etw_error_formatting_and_orphan_pid_parser() {
     std::cout << "  -> format_etw_start_error & orphan session PID parser PASSED.\n";
 }
 
+static void test_phase1_lifecycle_ingestion_and_target_hardening() {
+    std::cout << "[TEST] Validating Phase 1 ETW lifecycle, ingestion, TDH bounds & UTF-16 target hardening...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+
+    // 1. Concurrent start()/stop() stress on all-disabled config (A-01, A-03)
+    {
+        EtwSessionConfig empty_cfg{};
+        empty_cfg.enable_dxgi = false;
+        empty_cfg.enable_audio = false;
+        empty_cfg.enable_dxgkrnl = false;
+        empty_cfg.enable_dwm_core = false;
+        empty_cfg.enable_processor_power = false;
+        empty_cfg.enable_antimalware = false;
+        empty_cfg.enable_d3d12 = false;
+        empty_cfg.enable_kernel_memory = false;
+        empty_cfg.enable_kernel_process_events = false;
+        empty_cfg.enable_kernel_dpc = false;
+        empty_cfg.enable_kernel_disk = false;
+        empty_cfg.enable_kernel_cswitch = false;
+        empty_cfg.enable_kernel_profile = false;
+        empty_cfg.enable_kernel_pagefault = false;
+
+        FlightRecorder recorder(256);
+        TriggerConfig tcfg{};
+        TriggerEngine engine(tcfg, qpc_freq);
+        EtwSessionManager mgr(recorder, engine, empty_cfg);
+
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&mgr, i]() {
+                for (int iter = 0; iter < 50; ++iter) {
+                    if ((iter + i) % 2 == 0) {
+                        (void)mgr.start();
+                    } else {
+                        mgr.stop();
+                    }
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        mgr.stop();
+        STUTTO_ASSERT(!mgr.is_running());
+
+        // on_trace_buffer returns FALSE when stopped or null, TRUE when running
+        STUTTO_ASSERT(EtwSessionManager::on_trace_buffer(nullptr) == FALSE);
+        EVENT_TRACE_LOGFILEW log{};
+        log.Context = &mgr;
+        STUTTO_ASSERT(EtwSessionManager::on_trace_buffer(&log) == FALSE);
+        mgr.set_running_for_test(true);
+        STUTTO_ASSERT(EtwSessionManager::on_trace_buffer(&log) == TRUE);
+        mgr.set_running_for_test(false);
+    }
+
+    // 2. set_ndjson_writer() & prime_sync_time() running-state guards (A-38)
+    {
+        FlightRecorder recorder(256);
+        TriggerConfig tcfg{};
+        TriggerEngine engine(tcfg, qpc_freq);
+        EtwSessionManager mgr(recorder, engine, EtwSessionConfig{});
+        mgr.update_sync_time_for_test(123456789ULL, 987654321ULL);
+        mgr.set_running_for_test(true);
+
+        // prime_sync_time must no-op while running
+        mgr.prime_sync_time();
+        uint64_t out_utc = 0, out_qpc = 0;
+        mgr.read_sync_time(out_utc, out_qpc);
+        STUTTO_ASSERT(out_utc == 123456789ULL && out_qpc == 987654321ULL);
+
+        // set_ndjson_writer must no-op while running
+        const auto tmp_path = std::filesystem::temp_directory_path() / "stutto_phase1_guard_test.ndjson";
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        {
+            auto writer = NdjsonWriter::create_for_file(tmp_path, 65536, 1);
+            STUTTO_ASSERT(writer != nullptr);
+            mgr.set_ndjson_writer(writer.get());
+            EVENT_RECORD ev{};
+            ev.UserContext = &mgr;
+            ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+            ev.EventHeader.EventDescriptor.Task = 11;
+            ev.EventHeader.EventDescriptor.Id = 17;
+            ev.EventHeader.EventDescriptor.Opcode = 0;
+            ev.EventHeader.TimeStamp.QuadPart = 10000000LL;
+            EtwSessionManager::on_event_record(&ev);
+            writer->stop();
+        }
+        // Only the initial meta line (or empty) should exist, zero DXGKRNL_VSYNCDPC lines
+        {
+            std::ifstream ifs(tmp_path);
+            std::string line;
+            while (std::getline(ifs, line)) {
+                STUTTO_ASSERT(line.find("DXGKRNL_VSYNCDPC") == std::string::npos);
+            }
+        }
+        std::filesystem::remove(tmp_path, ec);
+        mgr.set_running_for_test(false);
+    }
+
+    // 3. Fail-closed on negative timestamp & un-normalizable FILETIME (A-05)
+    {
+        FlightRecorder recorder(256);
+        TriggerConfig tcfg{};
+        tcfg.target_pid = 4242;
+        TriggerEngine engine(tcfg, qpc_freq);
+        EtwSessionManager mgr(recorder, engine, EtwSessionConfig{});
+        mgr.update_sync_time_for_test(0, 0);
+        mgr.set_running_for_test(true);
+
+        uint8_t flip_buf[48]{};
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Task = 17;
+        ev.EventHeader.EventDescriptor.Id = 116;
+        ev.EventHeader.ProcessId = 4242;
+        ev.EventHeader.ThreadId = 100;
+        ev.UserData = flip_buf;
+        ev.UserDataLength = sizeof(flip_buf);
+
+        ev.EventHeader.TimeStamp.QuadPart = -500LL;
+        EtwSessionManager::on_event_record(&ev);
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(MIN_VALID_FILETIME + 50000ULL);
+        EtwSessionManager::on_event_record(&ev);
+
+        STUTTO_ASSERT(recorder.current_head() == 0);
+        STUTTO_ASSERT(mgr.last_processed_qpc() == 0);
+        mgr.set_running_for_test(false);
+    }
+
+    // 4. 32-bit header rejection for MMIOFlip, DPC, Disk, HardFault (A-29)
+    {
+        FlightRecorder recorder(256);
+        TriggerConfig tcfg{};
+        TriggerEngine engine(tcfg, qpc_freq);
+        EtwSessionManager mgr(recorder, engine, EtwSessionConfig{});
+        mgr.set_running_for_test(true);
+
+        uint8_t buf[64]{};
+        const uint64_t ts = 50000000ULL;
+
+        // MMIOFlip with 32-bit header
+        {
+            EVENT_RECORD ev{};
+            ev.UserContext = &mgr;
+            ev.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+            ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+            ev.EventHeader.EventDescriptor.Task = 17;
+            ev.EventHeader.EventDescriptor.Id = 116;
+            ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+            ev.UserData = buf;
+            ev.UserDataLength = sizeof(buf);
+            EtwSessionManager::on_event_record(&ev);
+        }
+        // DPC with 32-bit header
+        {
+            uint64_t init_t = ts - 1000;
+            uint64_t routine = 0xFFFFF80000001000ULL;
+            std::memcpy(buf, &init_t, 8);
+            std::memcpy(buf + 8, &routine, 8);
+            EVENT_RECORD ev{};
+            ev.UserContext = &mgr;
+            ev.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+            ev.EventHeader.ProviderId = PERFINFO_MOF_GUID;
+            ev.EventHeader.EventDescriptor.Opcode = KERNEL_OPCODE_DPC;
+            ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+            ev.UserData = buf;
+            ev.UserDataLength = 16;
+            EtwSessionManager::on_event_record(&ev);
+        }
+        // Disk Read with 32-bit header
+        {
+            EVENT_RECORD ev{};
+            ev.UserContext = &mgr;
+            ev.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+            ev.EventHeader.ProviderId = DISK_IO_GUID;
+            ev.EventHeader.EventDescriptor.Opcode = KERNEL_OPCODE_DISK_READ;
+            ev.EventHeader.ProcessId = 1234;
+            ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+            ev.UserData = buf;
+            ev.UserDataLength = 52;
+            EtwSessionManager::on_event_record(&ev);
+        }
+        // HardFault with 32-bit header
+        {
+            EVENT_RECORD ev{};
+            ev.UserContext = &mgr;
+            ev.EventHeader.Flags = EVENT_HEADER_FLAG_32_BIT_HEADER;
+            ev.EventHeader.ProviderId = PAGE_FAULT_GUID;
+            ev.EventHeader.EventDescriptor.Opcode = KERNEL_OPCODE_HARDFAULT;
+            ev.EventHeader.ProcessId = 1234;
+            ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+            ev.UserData = buf;
+            ev.UserDataLength = 40;
+            EtwSessionManager::on_event_record(&ev);
+        }
+
+        STUTTO_ASSERT(recorder.current_head() == 0);
+        mgr.set_running_for_test(false);
+    }
+
+    // 5. TDH malformed-buffer parser bounds checks (A-32)
+    {
+        AudioGlitchSchema audio_s{};
+        DwmGlitchSchema dwm_s{};
+        uint8_t tiny[8]{};
+        STUTTO_ASSERT(!detail::parse_audio_glitch_manifest_info(nullptr, 0, audio_s));
+        STUTTO_ASSERT(!detail::parse_audio_glitch_manifest_info(tiny, sizeof(tiny), audio_s));
+        STUTTO_ASSERT(!detail::parse_dwm_glitch_manifest_info(nullptr, 0, dwm_s));
+        STUTTO_ASSERT(!detail::parse_dwm_glitch_manifest_info(tiny, sizeof(tiny), dwm_s));
+
+        // Huge TopLevelPropertyCount exceeding buffer size must fail closed
+        std::vector<uint8_t> bad_buf(sizeof(TRACE_EVENT_INFO) + 64, 0);
+        auto* tei = reinterpret_cast<TRACE_EVENT_INFO*>(bad_buf.data());
+        tei->EventDescriptor.Keyword = dwm_layout::schedule_glitch::KEYWORD;
+        tei->TopLevelPropertyCount = 1000000U;
+        STUTTO_ASSERT(!detail::parse_dwm_glitch_manifest_info(bad_buf.data(), bad_buf.size(), dwm_s));
+
+        // Misaligned NameOffset must be safely skipped (returns false because required fields missing)
+        tei->TopLevelPropertyCount = 1;
+        tei->EventPropertyInfoArray[0].Flags = static_cast<PROPERTY_FLAGS>(0);
+        tei->EventPropertyInfoArray[0].nonStructType.InType = TDH_INTYPE_UINT32;
+        tei->EventPropertyInfoArray[0].count = 1;
+        tei->EventPropertyInfoArray[0].NameOffset = static_cast<ULONG>(sizeof(TRACE_EVENT_INFO) + 1); // odd offset
+        STUTTO_ASSERT(!detail::parse_dwm_glitch_manifest_info(bad_buf.data(), bad_buf.size(), dwm_s));
+    }
+
+    // 6. 0-tick cross-path dedup & clamped_qpc_delta_us overflow (A-33)
+    {
+        const PresentDeltaResult r = calculate_effective_present_duration(
+            50000000ULL, 50000000ULL, 49999000ULL, qpc_freq, PAUSE_CEILING_US, 16.6667, 56, 43);
+        STUTTO_ASSERT(r.is_duplicate_present_path);
+        STUTTO_ASSERT(!r.is_baseline_reset);
+
+        // Same-path 0-tick stays baseline reset
+        const PresentDeltaResult r_same = calculate_effective_present_duration(
+            50000000ULL, 50000000ULL, 49999000ULL, qpc_freq, PAUSE_CEILING_US, 16.6667, 43, 43);
+        STUTTO_ASSERT(!r_same.is_duplicate_present_path);
+        STUTTO_ASSERT(r_same.is_baseline_reset);
+
+        // clamped_qpc_delta_us saturates cap_us > UINT32_MAX to UINT32_MAX
+        const uint32_t sat = clamped_qpc_delta_us(UINT64_MAX, 0, 1, UINT64_MAX);
+        STUTTO_ASSERT(sat == UINT32_MAX);
+    }
+
+    // 7. update_target_pid_and_name() + on_process_launched_utf16() concurrent retarget stress (A-22, A-28)
+    {
+        TriggerConfig tcfg{};
+        tcfg.target_process_name = "alpha.exe";
+        tcfg.target_pid = 0;
+        TriggerEngine engine(tcfg, qpc_freq);
+        STUTTO_ASSERT(engine.is_target_waiting());
+        STUTTO_ASSERT(!engine.on_process_launched_utf16(100, L"beta.exe", 50000ULL));
+
+        // Live retarget to "beta" (without .exe)
+        engine.update_target_pid_and_name(0, "beta", true);
+        STUTTO_ASSERT(engine.is_target_waiting());
+        STUTTO_ASSERT(!engine.on_process_launched_utf16(100, L"alpha.exe", 60000ULL));
+        STUTTO_ASSERT(engine.on_process_launched_utf16(200, L"BETA.EXE", 70000ULL));
+        STUTTO_ASSERT(engine.active_target_pid() == 200);
+        STUTTO_ASSERT(!engine.is_target_waiting());
+
+        // Lock-free short-circuit on non-matching PID terminate
+        engine.on_process_terminated(999);
+        STUTTO_ASSERT(engine.active_target_pid() == 200);
+        engine.on_process_terminated(200);
+        STUTTO_ASSERT(engine.is_target_waiting());
+
+        // Concurrent retarget + launch + terminate stress
+        std::atomic<bool> stop{false};
+        std::thread retargeter([&]() {
+            for (int i = 0; i < 500; ++i) {
+                engine.update_target_pid_and_name(0, (i % 2 == 0) ? "game_a.exe" : "game_b", true);
+            }
+            stop.store(true, std::memory_order_release);
+        });
+        std::thread launcher([&]() {
+            uint32_t p = 1000;
+            while (!stop.load(std::memory_order_acquire)) {
+                if (engine.on_process_launched_utf16(p, L"GAME_B.EXE", 100000ULL + p)) {
+                    engine.on_process_terminated(p);
+                }
+                ++p;
+            }
+        });
+        retargeter.join();
+        launcher.join();
+    }
+
+    std::cout << "  -> Phase 1 lifecycle, ingestion, TDH bounds & UTF-16 target hardening PASSED.\n";
+}
+
+static void test_phase2_privilege_and_error_hardening() {
+    std::cout << "[TEST] Validating Phase 2 privilege_utils, error formatting & UTF-8 hardening...\n";
+
+    // A-25: Elevated Error 5 message includes anti-cheat / policy hint and zero em dashes
+    const std::string err5_elev = format_etw_start_error(ERROR_ACCESS_DENIED, true);
+    STUTTO_ASSERT(err5_elev.find("Error 5:") != std::string::npos);
+    STUTTO_ASSERT(err5_elev.find("anti-cheat") != std::string::npos);
+    STUTTO_ASSERT(err5_elev.find("\xE2\x80\x94") == std::string::npos);
+
+    // Non-elevated Error 5 keeps existing wording
+    const std::string err5_std = format_etw_start_error(ERROR_ACCESS_DENIED, false);
+    STUTTO_ASSERT(err5_std.find("run as Administrator") != std::string::npos);
+
+    // A-36: Invalid UTF-8 rejected strictly via MB_ERR_INVALID_CHARS
+    STUTTO_ASSERT(utf8_to_utf16("\xFF\xFE\x80").empty());
+    STUTTO_ASSERT(utf8_to_utf16(std::string_view("\xC0\xAF", 2)).empty());
+    STUTTO_ASSERT(utf8_to_utf16("notepad.exe") == L"notepad.exe");
+
+    // A-25: Privilege helper out_err contract & anti-cheat driver hint helper callable safely
+    uint32_t priv_err = 0xDEADBEEFU;
+    const bool priv_ok = enable_system_profile_privilege(&priv_err);
+    if (priv_ok) {
+        STUTTO_ASSERT(priv_err == 0);
+    } else {
+        STUTTO_ASSERT(priv_err != 0xDEADBEEFU);
+    }
+    const std::string ac_hint = detect_loaded_anticheat_driver_hint();
+    STUTTO_ASSERT(ac_hint.find("\xE2\x80\x94") == std::string::npos);
+
+    // TriggerEngine::confirm_attached_pid() and target_transition_epoch() contract
+    {
+        TriggerConfig tcfg{};
+        TriggerEngine engine(tcfg, get_qpc_frequency());
+        engine.update_target_pid_and_name(0, "target.exe", true);
+        const uint64_t e0 = engine.target_transition_epoch();
+        STUTTO_ASSERT(!engine.confirm_attached_pid(0));
+        STUTTO_ASSERT(!engine.confirm_attached_pid(1234));
+        STUTTO_ASSERT(engine.is_target_waiting()); // confirm_attached_pid must never mutate state
+
+        STUTTO_ASSERT(engine.try_attach_pid(1234));
+        const uint64_t e1 = engine.target_transition_epoch();
+        STUTTO_ASSERT(e1 == e0 + 1);
+        STUTTO_ASSERT(engine.confirm_attached_pid(1234));
+        STUTTO_ASSERT(!engine.confirm_attached_pid(5678));
+
+        // Idempotent confirm does not bump epoch
+        STUTTO_ASSERT(engine.try_attach_pid(1234));
+        STUTTO_ASSERT(engine.target_transition_epoch() == e1);
+
+        STUTTO_ASSERT(engine.try_detach_pid(1234));
+        STUTTO_ASSERT(engine.target_transition_epoch() == e1 + 1);
+        STUTTO_ASSERT(!engine.confirm_attached_pid(1234));
+    }
+
+    // A-34: resolve_process_name_to_pid rejects nonexistent and respects TTL safely
+    STUTTO_ASSERT(resolve_process_name_to_pid("stutto_definitely_nonexistent_xyz_999.exe") == 0);
+    STUTTO_ASSERT(resolve_process_name_to_pid("") == 0);
+
+    std::cout << "  -> Phase 2 privilege_utils, error formatting & UTF-8 hardening PASSED.\n";
+}
+
+static void test_phase8_prewarm_persistent_sessions() {
+    std::cout << "[TEST] Validating Phase 8 persistent pre-warm ETW session lifecycle & anti-bleed...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+
+    // 1. Default/pre-warm constructor starts idle with no active capture bindings
+    {
+        EtwSessionManager mgr;
+        STUTTO_ASSERT(!mgr.is_running());
+        STUTTO_ASSERT(!mgr.is_prewarmed());
+        STUTTO_ASSERT(!mgr.is_capturing());
+        STUTTO_ASSERT(!mgr.is_user_session_active());
+        STUTTO_ASSERT(!mgr.is_kernel_session_active());
+        STUTTO_ASSERT(!mgr.has_active_capture_bindings_for_test());
+    }
+
+    // 2. Narrowed A-38 guard: set_ndjson_writer() & prime_sync_time() work when pre-warmed idle
+    //    (running_ == true, capturing_ == false), and no-op while capturing_ == true.
+    {
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr(rec, eng, EtwSessionConfig{});
+        mgr.update_sync_time_for_test(111111ULL, 222222ULL);
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/false);
+        mgr.set_running_for_test(false);
+        // Set running=true while keeping capturing=false to simulate pre-warmed idle state.
+        mgr.set_running_for_test(true);
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/false);
+        mgr.prime_sync_time();
+        uint64_t utc1 = 0, qpc1 = 0;
+        mgr.read_sync_time(utc1, qpc1);
+        STUTTO_ASSERT(utc1 != 111111ULL);
+        STUTTO_ASSERT(qpc1 != 222222ULL);
+
+        // Now capturing=true: prime_sync_time must no-op.
+        mgr.update_sync_time_for_test(333333ULL, 444444ULL);
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/true);
+        mgr.prime_sync_time();
+        uint64_t utc2 = 0, qpc2 = 0;
+        mgr.read_sync_time(utc2, qpc2);
+        STUTTO_ASSERT(utc2 == 333333ULL);
+        STUTTO_ASSERT(qpc2 == 444444ULL);
+        mgr.bind_capture_for_test(nullptr, nullptr, false);
+        mgr.set_running_for_test(false);
+    }
+
+    // 3. is_*_session_active() & last_processed_qpc() when kernel session handle is present
+    //    with 0 kernel providers (minimal tier / DEGRADED_USER_ONLY).
+    {
+        EtwSessionManager mgr;
+        // Synthetic non-zero handles (do NOT call stop() on these; clear before destruction).
+        mgr.set_session_handles_for_test(static_cast<TRACEHANDLE>(0x101), static_cast<TRACEHANDLE>(0x202), 5000ULL, 0ULL);
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/true, /*user_prov_active=*/true, /*kernel_prov_active=*/false);
+        STUTTO_ASSERT(mgr.is_user_session_active());
+        STUTTO_ASSERT(!mgr.is_kernel_session_active());
+        // Must return user watermark (5000), NOT stall on min(5000, 0) == 0.
+        STUTTO_ASSERT(mgr.last_processed_qpc() == 5000ULL);
+        mgr.set_session_handles_for_test(0, 0, 0, 0);
+        mgr.bind_capture_for_test(nullptr, nullptr, false);
+    }
+
+    // 4. Stale pre-capture_start_qpc_ anti-bleed filter:
+    //    - drops pre-capture non-DCStart events (including THREAD_GUID DCEND opcode 4 & non-THREAD opcode 3)
+    //    - allows THREAD_GUID Thread_DCStart opcode 3 without advancing watermark when timestamp < start_qpc
+    //    - allows FILETIME-normalized timestamps within 2 ms QPC slack
+    {
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr(rec, eng, EtwSessionConfig{});
+        const uint64_t sync_utc = 133500000000000000ULL;
+        const uint64_t sync_qpc = 1000ULL * qpc_freq;
+        mgr.update_sync_time_for_test(sync_utc, sync_qpc);
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/true);
+        const uint64_t start_qpc = sync_qpc;
+        mgr.set_capture_start_qpc_for_test(start_qpc);
+
+        auto send_rec = [&](const GUID& prov, uint16_t id, uint8_t opcode, int64_t ts, const void* data, uint16_t len) {
+            EVENT_RECORD ev{};
+            ev.EventHeader.ProviderId = prov;
+            ev.EventHeader.EventDescriptor.Id = id;
+            ev.EventHeader.EventDescriptor.Opcode = opcode;
+            ev.EventHeader.TimeStamp.QuadPart = ts;
+            ev.EventHeader.ProcessId = 4242;
+            ev.EventHeader.ThreadId = 8484;
+            ev.UserData = const_cast<void*>(data);
+            ev.UserDataLength = len;
+            ev.UserContext = &mgr;
+            EtwSessionManager::on_event_record(&ev);
+        };
+
+        // Pre-capture DXGKRNL VSyncDPC (opcode 0, < start_qpc) -> dropped
+        send_rec(DXGKRNL_PROVIDER_GUID, 17, 0, static_cast<int64_t>(start_qpc - 1000), nullptr, 0);
+        // Pre-capture non-THREAD_GUID with opcode 3 -> dropped
+        send_rec(DXGI_PROVIDER_GUID, 99, KERNEL_OPCODE_THREAD_DCSTART, static_cast<int64_t>(start_qpc - 1000), nullptr, 0);
+        // Pre-capture THREAD_GUID DCEND (opcode 4) -> dropped
+        uint32_t th_payload[2] = { 4242U, 8484U };
+        send_rec(THREAD_GUID, 0, KERNEL_OPCODE_THREAD_DCEND, static_cast<int64_t>(start_qpc - 1000), th_payload, sizeof(th_payload));
+        STUTTO_ASSERT(rec.current_head() == 0);
+        STUTTO_ASSERT(mgr.last_processed_qpc() == 0);
+
+        // Pre-capture THREAD_GUID DCSTART (opcode 3) -> accepted for tid_to_pid_, MUST NOT advance watermark
+        send_rec(THREAD_GUID, 0, KERNEL_OPCODE_THREAD_DCSTART, static_cast<int64_t>(start_qpc - 5000), th_payload, sizeof(th_payload));
+        STUTTO_ASSERT(mgr.last_processed_qpc() == 0);
+
+        // FILETIME-normalized event 1 ms BEFORE start_qpc (within 2 ms slack) -> accepted
+        EVENT_RECORD ft_ev{};
+        ft_ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+        ft_ev.EventHeader.EventDescriptor.Task = 11;
+        ft_ev.EventHeader.EventDescriptor.Id = 17;
+        ft_ev.EventHeader.EventDescriptor.Opcode = 0;
+        ft_ev.EventHeader.TimeStamp.QuadPart = static_cast<int64_t>(sync_utc - 10000ULL); // -1 ms
+        ft_ev.EventHeader.ProcessId = 4242;
+        ft_ev.EventHeader.ThreadId = 8484;
+        ft_ev.UserContext = &mgr;
+        EtwSessionManager::on_event_record(&ft_ev);
+        STUTTO_ASSERT(rec.current_head() == 1);
+
+        // FILETIME-normalized event 5 ms BEFORE start_qpc (outside 2 ms slack) -> dropped
+        ft_ev.EventHeader.TimeStamp.QuadPart = static_cast<int64_t>(sync_utc - 50000ULL); // -5 ms
+        EtwSessionManager::on_event_record(&ft_ev);
+        STUTTO_ASSERT(rec.current_head() == 1);
+
+        // In-window QPC event -> accepted & advances watermark
+        EVENT_RECORD ok_ev{};
+        ok_ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+        ok_ev.EventHeader.EventDescriptor.Task = 11;
+        ok_ev.EventHeader.EventDescriptor.Id = 17;
+        ok_ev.EventHeader.EventDescriptor.Opcode = 0;
+        ok_ev.EventHeader.TimeStamp.QuadPart = static_cast<int64_t>(start_qpc + 1000);
+        ok_ev.EventHeader.ProcessId = 4242;
+        ok_ev.EventHeader.ThreadId = 8484;
+        ok_ev.UserContext = &mgr;
+        EtwSessionManager::on_event_record(&ok_ev);
+        STUTTO_ASSERT(rec.current_head() == 2);
+        STUTTO_ASSERT(mgr.last_processed_qpc() == start_qpc + 1000);
+
+        mgr.bind_capture_for_test(nullptr, nullptr, false);
+    }
+
+    // 5. begin_capture() rollback on all-disabled config clears capturing_ and active pointers
+    {
+        EtwSessionConfig empty_cfg{};
+        empty_cfg.enable_dxgi = false;
+        empty_cfg.enable_audio = false;
+        empty_cfg.enable_dxgkrnl = false;
+        empty_cfg.enable_dwm_core = false;
+        empty_cfg.enable_processor_power = false;
+        empty_cfg.enable_antimalware = false;
+        empty_cfg.enable_d3d12 = false;
+        empty_cfg.enable_kernel_memory = false;
+        empty_cfg.enable_kernel_process_events = false;
+        empty_cfg.enable_kernel_dpc = false;
+        empty_cfg.enable_kernel_disk = false;
+        empty_cfg.enable_kernel_cswitch = false;
+        empty_cfg.enable_kernel_profile = false;
+        empty_cfg.enable_kernel_pagefault = false;
+
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr;
+        const auto res = mgr.begin_capture(rec, eng, empty_cfg);
+        STUTTO_ASSERT(res == SessionStartResult::FAILED);
+        STUTTO_ASSERT(!mgr.is_capturing());
+        STUTTO_ASSERT(!mgr.has_active_capture_bindings_for_test());
+        mgr.shutdown_sessions();
+    }
+
+    // 6. Concurrent on_event_record() vs end_capture() callback-drain stress (no UAF, clean re-bind)
+    {
+        EtwSessionManager mgr;
+        for (int cycle = 0; cycle < 10; ++cycle) {
+            auto rec = std::make_unique<FlightRecorder>(256);
+            auto eng = std::make_unique<TriggerEngine>(TriggerConfig{}, qpc_freq);
+            mgr.bind_capture_for_test(rec.get(), eng.get(), /*capturing=*/true, false, false);
+            mgr.set_capture_start_qpc_for_test(0);
+
+            std::atomic<bool> stop_prod{false};
+            std::thread producer([&]() {
+                EVENT_RECORD ev{};
+                ev.EventHeader.ProviderId = DXGKRNL_PROVIDER_GUID;
+                ev.EventHeader.EventDescriptor.Task = 11;
+                ev.EventHeader.EventDescriptor.Id = 17;
+                ev.EventHeader.EventDescriptor.Opcode = 0;
+                ev.EventHeader.TimeStamp.QuadPart = 1000000 + cycle;
+                ev.EventHeader.ProcessId = 100;
+                ev.EventHeader.ThreadId = 200;
+                ev.UserContext = &mgr;
+                while (!stop_prod.load(std::memory_order_relaxed)) {
+                    EtwSessionManager::on_event_record(&ev);
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            mgr.end_capture();
+            STUTTO_ASSERT(!mgr.is_capturing());
+            STUTTO_ASSERT(!mgr.has_active_capture_bindings_for_test());
+            // Destroy recorder & engine while producer may still be looping into on_event_record.
+            rec.reset();
+            eng.reset();
+            stop_prod.store(true, std::memory_order_relaxed);
+            producer.join();
+        }
+    }
+
+    // 7. shutdown_sessions_if_idle() refuses teardown during active capture and succeeds when idle (R1 #8)
+    {
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr;
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/true, true, false);
+        STUTTO_ASSERT(!mgr.shutdown_sessions_if_idle());
+        STUTTO_ASSERT(mgr.is_capturing());
+        STUTTO_ASSERT(mgr.has_active_capture_bindings_for_test());
+
+        mgr.end_capture();
+        STUTTO_ASSERT(!mgr.is_capturing());
+        STUTTO_ASSERT(!mgr.has_active_capture_bindings_for_test());
+        STUTTO_ASSERT(mgr.shutdown_sessions_if_idle());
+    }
+
+    // 8. begin_capture() preserves non-zero start error when StartTraceW fails (R1 #4)
+    {
+        EtwSessionConfig user_only_cfg{};
+        user_only_cfg.enable_dxgi = true;
+        user_only_cfg.enable_audio = false;
+        user_only_cfg.enable_dxgkrnl = false;
+        user_only_cfg.enable_dwm_core = false;
+        user_only_cfg.enable_processor_power = false;
+        user_only_cfg.enable_antimalware = false;
+        user_only_cfg.enable_d3d12 = false;
+        user_only_cfg.enable_kernel_memory = false;
+        user_only_cfg.enable_kernel_process_events = false;
+        user_only_cfg.enable_kernel_dpc = false;
+        user_only_cfg.enable_kernel_disk = false;
+        user_only_cfg.enable_kernel_cswitch = false;
+        user_only_cfg.enable_kernel_profile = false;
+        user_only_cfg.enable_kernel_pagefault = false;
+
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr;
+        const auto res = mgr.begin_capture(rec, eng, user_only_cfg);
+        if (res == SessionStartResult::FAILED) {
+            STUTTO_ASSERT(mgr.user_start_error() != 0);
+        } else {
+            STUTTO_ASSERT(res == SessionStartResult::SUCCESS);
+            STUTTO_ASSERT(mgr.user_start_error() == 0);
+            STUTTO_ASSERT(mgr.kernel_start_error() == 0);
+            mgr.end_capture();
+        }
+        mgr.shutdown_sessions();
+    }
+
+    std::cout << "  -> Phase 8 persistent pre-warm ETW session tests PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -5206,6 +5811,9 @@ int main() {
         test_try_attach_detach_pid_zero_rejected();
         test_resolve_process_name_invalid_utf8();
         test_etw_error_formatting_and_orphan_pid_parser();
+        test_phase1_lifecycle_ingestion_and_target_hardening();
+        test_phase2_privilege_and_error_hardening();
+        test_phase8_prewarm_persistent_sessions();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

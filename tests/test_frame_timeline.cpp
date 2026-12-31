@@ -406,7 +406,7 @@ static void test_kernel_frame_stall_dxgi_anchor_vs_mmioflip_fallback() {
     opts.window_pre_ms = 250.0;
     opts.window_post_ms = 30.0;
 
-    // Case 1: Upgraded DXGI trigger with DXGI sample within 1ms keeps DXGI anchor (t = 0)
+    // Case 1: KERNEL_FRAME_STALL prefers authoritative MMIOFlip anchor within 1ms over nearby DXGI stop (FG-03)
     {
         stuttometer::EtwEventRecord dxgi{};
         dxgi.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
@@ -423,7 +423,7 @@ static void test_kernel_frame_stall_dxgi_anchor_vs_mmioflip_fallback() {
         auto rep = correlator.correlate({dxgi, mmio}, trigger, qpc_freq, opts);
         STUTTO_ASSERT(rep.frame_timeline.size() == 1);
         STUTTO_ASSERT(rep.frame_timeline[0].is_trigger_frame);
-        STUTTO_ASSERT(std::abs(rep.frame_timeline[0].duration_ms - 16.667) < 0.01);
+        STUTTO_ASSERT(std::abs(rep.frame_timeline[0].duration_ms - 50.0) < 0.01);
     }
 
     // Case 2: Stale DXGI (no anchor within 1ms) falls back to MMIOFlip when MMIOFlip has anchor
@@ -449,6 +449,48 @@ static void test_kernel_frame_stall_dxgi_anchor_vs_mmioflip_fallback() {
     std::cout << "  -> KERNEL_FRAME_STALL DXGI anchor vs MMIOFlip fallback (M-12) PASSED.\n";
 }
 
+static void test_zero_qpc_freq_timeline_offsets_use_effective_freq() {
+    std::cout << "[TEST] Phase R2 (#10): qpc_freq == 0 normalizes FrameTimelinePoint::offset_from_trigger_ms...\n";
+    stuttometer::DriverSymbolResolver resolver;
+    stuttometer::CorrelationEngine correlator(resolver);
+    const uint64_t real_freq = stuttometer::get_qpc_frequency();
+    const uint64_t trig_qpc = 500000000ULL;
+    const uint32_t pid = 3333;
+
+    stuttometer::TriggerInfo trigger{};
+    trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+    trigger.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+    trigger.trigger_timestamp_qpc = trig_qpc;
+    trigger.duration_ms = 50.0;
+    trigger.target_pid = pid;
+
+    const uint64_t delta_10ms = stuttometer::ms_to_qpc_delta(10.0, real_freq);
+    stuttometer::EtwEventRecord pre{};
+    pre.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+    pre.qpc_timestamp = trig_qpc - delta_10ms;
+    pre.pid = pid;
+    pre.duration_us = 10000;
+
+    stuttometer::EtwEventRecord anchor{};
+    anchor.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+    anchor.qpc_timestamp = trig_qpc;
+    anchor.pid = pid;
+    anchor.duration_us = 50000;
+
+    stuttometer::EtwEventRecord post{};
+    post.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+    post.qpc_timestamp = trig_qpc + delta_10ms;
+    post.pid = pid;
+    post.duration_us = 10000;
+
+    auto rep = correlator.correlate({pre, anchor, post}, trigger, /*qpc_freq=*/0);
+    STUTTO_ASSERT(rep.frame_timeline.size() == 3);
+    STUTTO_ASSERT(rep.frame_timeline[0].offset_from_trigger_ms < -9.0 && rep.frame_timeline[0].offset_from_trigger_ms > -11.0);
+    STUTTO_ASSERT(std::abs(rep.frame_timeline[1].offset_from_trigger_ms) < 0.01);
+    STUTTO_ASSERT(rep.frame_timeline[2].offset_from_trigger_ms > 9.0 && rep.frame_timeline[2].offset_from_trigger_ms < 11.0);
+    std::cout << "  -> qpc_freq == 0 FrameTimelinePoint offset normalization PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Frame Timeline Unit Tests ===\n";
     try {
@@ -460,6 +502,7 @@ int main() {
         test_high_refresh_timeline_tagging();
         test_anchor_lost_and_preceding_fallback_no_fabricated_trigger();
         test_kernel_frame_stall_dxgi_anchor_vs_mmioflip_fallback();
+        test_zero_qpc_freq_timeline_offsets_use_effective_freq();
         std::cout << ">>> All Frame Timeline tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

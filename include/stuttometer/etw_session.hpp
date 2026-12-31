@@ -2,14 +2,20 @@
 
 #include <string>
 #include <string_view>
-#include <memory>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <atomic>
-#include <vector>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <ostream>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <cguid.h>
 #include <evntrace.h>
@@ -21,10 +27,11 @@
 #include "trigger_engine.hpp"
 #include "fixed_table.hpp"
 #include "internal/set_associative_cache.hpp"
+#include "internal/wait_free_seqlock_table.hpp"
 #include "internal/dwm_layout.hpp"
 #include "internal/audio_layout.hpp"
+#include "internal/antimalware_path_resolver.hpp"
 #include "privilege_utils.hpp"
-#include "correlator.hpp"
 
 namespace stuttometer {
 
@@ -237,7 +244,7 @@ static inline PresentDeltaResult calculate_effective_present_duration(
     PresentDeltaResult result{};
     uint64_t api_dur_us = 0;
     if (present_start_qpc > 0 && current_timestamp_qpc >= present_start_qpc) {
-        api_dur_us = static_cast<uint64_t>(qpc_delta_to_us(current_timestamp_qpc - present_start_qpc, qpc_freq));
+        api_dur_us = saturating_double_to_u64(qpc_delta_to_us(current_timestamp_qpc - present_start_qpc, qpc_freq));
     }
 
     // Stale in-flight guard: a Present API duration exceeding the pause ceiling
@@ -250,6 +257,20 @@ static inline PresentDeltaResult calculate_effective_present_duration(
         return result;
     }
 
+    const bool both_known_stops =
+        (current_stop_event_id == 43 || current_stop_event_id == 56) &&
+        (previous_stop_event_id == 43 || previous_stop_event_id == 56);
+    const bool cross_path = both_known_stops && (current_stop_event_id != previous_stop_event_id);
+
+    // Zero-tick cross-path duplicate stop (43 <-> 56 at identical QPC): classify as duplicate
+    // present path rather than falling into the <= baseline-reset branch.
+    if (previous_timestamp_qpc > 0 && current_timestamp_qpc == previous_timestamp_qpc && cross_path) {
+        result.effective_dur_us = api_dur_us;
+        result.is_baseline_reset = false;
+        result.is_duplicate_present_path = true;
+        return result;
+    }
+
     if (previous_timestamp_qpc == 0 || current_timestamp_qpc <= previous_timestamp_qpc) {
         // First frame seen on this swapchain: baseline initialization
         result.effective_dur_us = api_dur_us;
@@ -257,7 +278,7 @@ static inline PresentDeltaResult calculate_effective_present_duration(
         return result;
     }
 
-    uint64_t frametime_us = static_cast<uint64_t>(qpc_delta_to_us(current_timestamp_qpc - previous_timestamp_qpc, qpc_freq));
+    uint64_t frametime_us = saturating_double_to_u64(qpc_delta_to_us(current_timestamp_qpc - previous_timestamp_qpc, qpc_freq));
 
     if (frametime_us > max_pause_ceiling_us) {
         // Long pause or Alt-Tab resume: reset baseline
@@ -272,15 +293,15 @@ static inline PresentDeltaResult calculate_effective_present_duration(
     // Evidence-based deduplication: an inter-frame delta below the dynamic vblank-derived threshold
     // (clamped to [DUPLICATE_PRESENT_PATH_FLOOR_US, DUPLICATE_PRESENT_PATH_CEILING_US]) on the same
     // swapchain AND across different Stop event IDs (43 <-> 56) indicates a duplicate present path
-    // artifact — e.g. a DX12 title emitting both standard DXGI (42/43) and MPO (55/56) Stop events
-    // for the same rendered frame. Same-path high-FPS frames (e.g. 43->43 above 333-500 FPS) are
+    // artifact (e.g. a DX12 title emitting both standard DXGI (42/43) and MPO (55/56) Stop events
+    // for the same rendered frame). Same-path high-FPS frames (e.g. 43->43 above 333-500 FPS) are
     // never flagged. The event is recorded faithfully in the flight recorder and NDJSON stream
     // (data fidelity); only pacing baseline ingestion is skipped.
     uint64_t dup_max_us;
     if (vblank_interval_ms > 0.0) {
-        const uint64_t vblank_us = static_cast<uint64_t>(vblank_interval_ms * 1000.0);
+        const uint64_t vblank_us = saturating_double_to_u64(vblank_interval_ms * 1000.0);
         dup_max_us = std::clamp(
-            static_cast<uint64_t>(vblank_us * DUPLICATE_PRESENT_PATH_VBLANK_FRACTION),
+            saturating_double_to_u64(static_cast<double>(vblank_us) * DUPLICATE_PRESENT_PATH_VBLANK_FRACTION),
             DUPLICATE_PRESENT_PATH_FLOOR_US,
             DUPLICATE_PRESENT_PATH_CEILING_US
         );
@@ -291,11 +312,6 @@ static inline PresentDeltaResult calculate_effective_present_duration(
         // callers that pass 0.0 explicitly (e.g. headless test fixtures).
         dup_max_us = DUPLICATE_PRESENT_PATH_DEFAULT_US;
     }
-
-    const bool both_known_stops =
-        (current_stop_event_id == 43 || current_stop_event_id == 56) &&
-        (previous_stop_event_id == 43 || previous_stop_event_id == 56);
-    const bool cross_path = both_known_stops && (current_stop_event_id != previous_stop_event_id);
 
     if (frametime_us < dup_max_us && cross_path) {
         result.is_duplicate_present_path = true;
@@ -403,8 +419,9 @@ static inline uint64_t make_pso_key(uint32_t tid, uint64_t pso_ptr) noexcept {
     uint64_t end_qpc, uint64_t start_qpc, uint64_t qpc_freq, uint64_t cap_us
 ) noexcept {
     if (end_qpc < start_qpc) return 0;
-    const uint64_t d = static_cast<uint64_t>(qpc_delta_to_us(end_qpc - start_qpc, qpc_freq));
-    return static_cast<uint32_t>(std::min(d, cap_us));
+    const uint64_t d = saturating_double_to_u64(qpc_delta_to_us(end_qpc - start_qpc, qpc_freq));
+    const uint64_t effective_cap = std::min<uint64_t>(cap_us, static_cast<uint64_t>(UINT32_MAX));
+    return static_cast<uint32_t>(std::min(d, effective_cap));
 }
 
 // Provider enablement tracking for diagnostic visibility
@@ -433,6 +450,8 @@ public:
         TriggerEngine& trigger_engine,
         const EtwSessionConfig& config = EtwSessionConfig{}
     );
+    // Persistent pre-warm constructor (no bound recorder/engine until begin_capture()).
+    explicit EtwSessionManager(const EtwSessionConfig& base_config = EtwSessionConfig{});
     ~EtwSessionManager();
 
     [[nodiscard]] bool resolve(
@@ -462,9 +481,40 @@ public:
     // Test hook for testing on_event_record in unit tests without starting live ETW sessions
     void set_running_for_test(bool r) noexcept {
         running_.store(r, std::memory_order_release);
+        capturing_.store(r, std::memory_order_release);
+        if (r) {
+            capture_start_qpc_.store(0, std::memory_order_release);
+            if (!active_recorder_.load(std::memory_order_acquire) && default_recorder_) {
+                active_recorder_.store(default_recorder_, std::memory_order_release);
+            }
+            if (!active_trigger_engine_.load(std::memory_order_acquire) && default_engine_) {
+                active_trigger_engine_.store(default_engine_, std::memory_order_release);
+            }
+        }
     }
 
-    // Starts the ETW trace sessions and consumer threads
+    // Persistent pre-warmed ETW session lifecycle API (PresentMon PR #588 pattern)
+    SessionStartResult prewarm_sessions(bool include_kernel = true);
+    SessionStartResult begin_capture(
+        FlightRecorder& recorder,
+        TriggerEngine& engine,
+        const EtwSessionConfig& config
+    );
+    void end_capture();
+    void shutdown_sessions();
+    bool shutdown_sessions_if_idle() noexcept;
+
+    bool is_prewarmed() const noexcept {
+        return running_.load(std::memory_order_acquire) &&
+               !capturing_.load(std::memory_order_acquire) &&
+               (user_session_handle_.load(std::memory_order_acquire) != 0 ||
+                kernel_session_handle_.load(std::memory_order_acquire) != 0);
+    }
+    bool is_capturing() const noexcept {
+        return capturing_.load(std::memory_order_acquire);
+    }
+
+    // Starts the ETW trace sessions and consumer threads (legacy single-shot API)
     SessionStartResult start();
 
     // Stops sessions and flushes remaining buffers
@@ -502,10 +552,14 @@ public:
 
     bool is_running() const noexcept { return running_.load(std::memory_order_relaxed); }
     bool is_user_session_active() const noexcept {
-        return user_session_handle_.load(std::memory_order_acquire) != 0 && !user_consumer_failed();
+        return user_session_handle_.load(std::memory_order_acquire) != 0 &&
+               !user_consumer_failed() &&
+               user_providers_active_.load(std::memory_order_acquire);
     }
     bool is_kernel_session_active() const noexcept {
-        return kernel_session_handle_.load(std::memory_order_acquire) != 0 && !kernel_consumer_failed();
+        return kernel_session_handle_.load(std::memory_order_acquire) != 0 &&
+               !kernel_consumer_failed() &&
+               kernel_providers_active_.load(std::memory_order_acquire);
     }
     bool user_consumer_failed() const noexcept { return user_consumer_failed_.load(std::memory_order_acquire); }
     bool kernel_consumer_failed() const noexcept { return kernel_consumer_failed_.load(std::memory_order_acquire); }
@@ -561,11 +615,34 @@ public:
     }
     void refresh_dwm_pid() noexcept;
 
-    // Static callback entry point for ProcessTrace
+    // Static callback entry points for ProcessTrace
     static void WINAPI on_event_record(PEVENT_RECORD p_event);
+    static ULONG WINAPI on_trace_buffer(PEVENT_TRACE_LOGFILEW p_log) noexcept;
 
     void update_sync_time_for_test(uint64_t utc, uint64_t qpc) noexcept {
         update_sync_time(utc, qpc);
+    }
+
+    // Minimal deterministic test hooks for Phase 8 persistent pre-warm verification (no Admin ETW required).
+    void set_capture_start_qpc_for_test(uint64_t qpc) noexcept {
+        capture_start_qpc_.store(qpc, std::memory_order_release);
+    }
+    void bind_capture_for_test(FlightRecorder* rec, TriggerEngine* eng, bool capturing, bool user_prov_active = true, bool kernel_prov_active = false) noexcept {
+        active_recorder_.store(rec, std::memory_order_release);
+        active_trigger_engine_.store(eng, std::memory_order_release);
+        user_providers_active_.store(user_prov_active, std::memory_order_release);
+        kernel_providers_active_.store(kernel_prov_active, std::memory_order_release);
+        capturing_.store(capturing, std::memory_order_release);
+    }
+    void set_session_handles_for_test(TRACEHANDLE user_h, TRACEHANDLE kernel_h, uint64_t user_qpc, uint64_t kernel_qpc) noexcept {
+        user_session_handle_.store(user_h, std::memory_order_release);
+        kernel_session_handle_.store(kernel_h, std::memory_order_release);
+        user_last_processed_qpc_.store(user_qpc, std::memory_order_release);
+        kernel_last_processed_qpc_.store(kernel_qpc, std::memory_order_release);
+    }
+    [[nodiscard]] bool has_active_capture_bindings_for_test() const noexcept {
+        return active_recorder_.load(std::memory_order_acquire) != nullptr ||
+               active_trigger_engine_.load(std::memory_order_acquire) != nullptr;
     }
 
     void read_sync_time(uint64_t& out_utc, uint64_t& out_qpc) const noexcept {
@@ -591,6 +668,8 @@ private:
         uint8_t cpu{0};
         uint16_t event_id{0};
         uint8_t opcode{0};
+        FlightRecorder* recorder{nullptr};
+        TriggerEngine* engine{nullptr};
     };
 
     void handle_dxgi_event(PEVENT_RECORD p_event, EtwEventRecord& rec, const EventContext& ctx) noexcept;
@@ -614,7 +693,7 @@ private:
 
     // Hot-path emission helpers. Zero-allocation, lock-free:
     // emit_event: flight recorder (if include_in_flight) + NDJSON writer
-    void emit_event(const EtwEventRecord& rec, bool include_in_flight = true, RingLane lane = RingLane::KERNEL) noexcept;
+    void emit_event(FlightRecorder& rec_sink, const EtwEventRecord& rec, bool include_in_flight = true, RingLane lane = RingLane::KERNEL) noexcept;
     // emit_ndjson_only: NDJSON writer only (explicit semantic marker for un-retained stream fidelity)
     void emit_ndjson_only(const EtwEventRecord& rec) noexcept;
 
@@ -630,9 +709,26 @@ private:
         sync_time_seq_.store(s + 2, std::memory_order_release); // even = published
     }
 
-    static void stop_trace_session_handle(std::atomic<TRACEHANDLE>& sess_atomic) noexcept;
+    static ULONG stop_trace_session_handle(std::atomic<TRACEHANDLE>& sess_atomic) noexcept;
     static void close_trace_consumer_handle(std::atomic<TRACEHANDLE>& trace_atomic) noexcept;
 
+    void prime_sync_time_unlocked() noexcept;
+    void reset_per_capture_state_locked() noexcept;
+    void clear_all_caches_locked() noexcept;
+    void seed_tid_to_pid_from_snapshot_locked() noexcept;
+    void end_capture_locked() noexcept;
+    void shutdown_sessions_locked() noexcept;
+    bool is_session_healthy_locked(
+        const std::atomic<TRACEHANDLE>& sess_atomic,
+        const std::atomic<bool>& consumer_failed,
+        const std::thread& consumer_thread
+    ) const noexcept;
+    SessionStartResult prewarm_sessions_locked(bool include_kernel);
+    void enable_user_providers_locked(TRACEHANDLE local_user_handle, ProviderStatus& local_status, bool& any_enabled, ULONG& first_err);
+    void disable_user_providers_locked(TRACEHANDLE user_handle) noexcept;
+    bool enable_kernel_providers_locked(TRACEHANDLE kernel_handle, ULONG flags, bool enable_profile, bool is_legacy, ULONG& out_err) noexcept;
+    void disable_kernel_providers_locked(TRACEHANDLE kernel_handle, bool is_legacy) noexcept;
+    void snapshot_loss_baselines_locked() noexcept;
     void active_flush_worker_loop();
     void drain_hotpath_warnings();
     bool validate_dwm_glitch_schema(DwmGlitchSchema& out_schema) noexcept;
@@ -640,13 +736,29 @@ private:
     void user_trace_consumer_loop();
     void kernel_trace_consumer_loop();
 
-    FlightRecorder& flight_recorder_;
-    TriggerEngine& trigger_engine_;
-    const EtwSessionConfig config_;
+    FlightRecorder* default_recorder_{nullptr};
+    TriggerEngine* default_engine_{nullptr};
+    std::atomic<FlightRecorder*> active_recorder_{nullptr};
+    std::atomic<TriggerEngine*> active_trigger_engine_{nullptr};
+    EtwSessionConfig config_;
     const uint64_t qpc_freq_;
 
+    std::mutex lifecycle_mutex_;
+    std::mutex flush_cv_mutex_;
+    std::condition_variable flush_cv_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> capturing_{false};
+    std::atomic<uint64_t> capture_start_qpc_{0};
+    std::atomic<bool> user_providers_active_{false};
+    std::atomic<bool> kernel_providers_active_{false};
+    bool kernel_is_legacy_fallback_{false};
+    bool kernel_started_on_demand_{false};
+    bool schemas_validated_{false};
+    std::atomic<bool> flush_stop_requested_{false};
+    std::atomic<bool> user_stop_requested_{false};
+    std::atomic<bool> kernel_stop_requested_{false};
     std::atomic<uint32_t> target_pid_{0};
+    alignas(64) std::atomic<uint32_t> in_flight_callbacks_{0};
     alignas(64) std::atomic<uint64_t> user_last_processed_qpc_{0};
     alignas(64) std::atomic<uint64_t> kernel_last_processed_qpc_{0};
     alignas(64) std::atomic<uint64_t> test_last_processed_qpc_{0};
@@ -704,6 +816,10 @@ private:
     std::atomic<uint32_t> kernel_events_lost_{0};
     std::atomic<uint32_t> user_buffers_lost_{0};
     std::atomic<uint32_t> kernel_buffers_lost_{0};
+    std::atomic<uint32_t> user_events_lost_base_{0};
+    std::atomic<uint32_t> kernel_events_lost_base_{0};
+    std::atomic<uint32_t> user_buffers_lost_base_{0};
+    std::atomic<uint32_t> kernel_buffers_lost_base_{0};
     std::atomic<uint64_t> short_dpc_drops_{0};
     std::atomic<uint32_t> short_dpc_first_info_{0};
     std::atomic<uint32_t> cached_dwm_pid_{0};
@@ -759,8 +875,8 @@ private:
     internal::SetAssociativeCache<DiskInFlight, 2048, 8> in_flight_disk_;
     // Single-threaded LRU set-associative cache (user_consumer_thread_ only)
     internal::SetAssociativeCache<AntimalwareScanInFlight, 512, 8> in_flight_scans_;
-    // Cross-thread table (user_consumer_thread_ writer, correlator reader, flush_worker_thread_ evictor)
-    FixedInFlightTable<AntimalwarePathEntry, 512> antimalware_paths_;
+    // Single-writer (user_consumer_thread_), wait-free multi-reader (correlator) seqlock table
+    internal::WaitFreeSeqlockTable<AntimalwarePathEntry, 512> antimalware_paths_;
     // Single-threaded LRU set-associative caches (user_consumer_thread_ only)
     internal::SetAssociativeCache<PsoInFlight, 1024, 8> in_flight_pso_table_;
     internal::SetAssociativeCache<WorkingSetTrimInFlight, 256, 8> in_flight_ws_trims_;
@@ -773,12 +889,20 @@ private:
 };
 
 // Formats a Win32 ETW StartTraceW error code into a concise user-facing description.
-std::string format_etw_start_error(uint32_t win32_err);
+std::string format_etw_start_error(uint32_t win32_err, bool is_elevated = false);
 
 namespace detail {
 // Parses a Stuttometer-owned ETW session name ("StuttometerKernelSession_<pid>" or
 // "StuttometerUserSession_<pid>") into a validated non-zero 32-bit PID.
 bool parse_stuttometer_session_pid(std::wstring_view session_name, uint32_t& out_pid) noexcept;
+
+// Pure buffer parsers for TDH TRACE_EVENT_INFO manifest validation (bounds-checked, no TDH calls).
+bool parse_audio_glitch_manifest_info(
+    const uint8_t* buf, size_t buf_size, AudioGlitchSchema& out_schema
+) noexcept;
+bool parse_dwm_glitch_manifest_info(
+    const uint8_t* buf, size_t buf_size, DwmGlitchSchema& out_schema
+) noexcept;
 } // namespace detail
 
 // Runs non-destructive environment and ETW provider diagnostics to the specified output stream.

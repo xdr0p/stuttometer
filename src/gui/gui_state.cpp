@@ -1,8 +1,10 @@
 #include "gui_state.hpp"
+#include "gui_i18n.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include "stuttometer/internal/gui_constants.hpp"
 
 #include <shlobj.h>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <nlohmann/json.hpp>
@@ -148,6 +150,16 @@ void load_user_settings() {
     init_settings_path();
     if (g_settings_file_path.empty()) return;
     try {
+        std::error_code ec;
+        const std::filesystem::path p(g_settings_file_path);
+        if (!std::filesystem::is_regular_file(p, ec) || ec) {
+            return;
+        }
+        constexpr uintmax_t MAX_SETTINGS_FILE_BYTES = 1024ULL * 1024ULL; // 1 MiB
+        const uintmax_t fsize = std::filesystem::file_size(p, ec);
+        if (ec || fsize > MAX_SETTINGS_FILE_BYTES) {
+            return;
+        }
         std::ifstream f(g_settings_file_path);
         if (!f.is_open()) {
             return;
@@ -196,9 +208,23 @@ void save_user_settings() {
             g_browsed_target_process_name
         );
 
-        std::ofstream f(g_settings_file_path);
-        if (f.is_open()) {
-            f << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        const std::wstring tmp_path = g_settings_file_path + L".tmp." + std::to_wstring(GetCurrentProcessId());
+        bool wrote_ok = false;
+        {
+            std::ofstream f(tmp_path, std::ios::out | std::ios::trunc | std::ios::binary);
+            if (f.is_open()) {
+                f << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+                f.flush();
+                wrote_ok = f.good();
+            }
+        }
+        if (wrote_ok) {
+            if (!MoveFileExW(tmp_path.c_str(), g_settings_file_path.c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW(tmp_path.c_str());
+            }
+        } else {
+            DeleteFileW(tmp_path.c_str());
         }
     } catch (...) {
         // Non-fatal
@@ -229,13 +255,15 @@ void update_metrics_text() {
         elapsed_secs = g_capture_elapsed_seconds;
     }
 
-    std::wostringstream oss;
-    oss << L"Time: " << format_duration(elapsed_secs)
-        << L"  |  Events: " << stutters;
     if (g_settings_config.enable_audio) {
-        oss << L"  |  Audio: " << g_session_audio_count;
+        g_metrics_text = i18n::tr_fmt(
+            i18n::StrId::MetricsSummaryFmt,
+            {format_duration(elapsed_secs), std::to_wstring(stutters), std::to_wstring(g_session_audio_count)});
+    } else {
+        g_metrics_text = i18n::tr_fmt(
+            i18n::StrId::MetricsSummaryNoAudioFmt,
+            {format_duration(elapsed_secs), std::to_wstring(stutters)});
     }
-    g_metrics_text = oss.str();
 }
 
 GuiConfig read_gui_config() {
@@ -243,10 +271,11 @@ GuiConfig read_gui_config() {
 
     auto is_pid_alive = [](uint32_t pid) noexcept -> bool {
         if (pid == 0) return false;
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hProc) return false;
-        DWORD exit_code = 0;
-        const bool alive = GetExitCodeProcess(hProc, &exit_code) && exit_code == STILL_ACTIVE;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+        if (!hProc) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        const bool alive = (WaitForSingleObject(hProc, 0) == WAIT_TIMEOUT);
         CloseHandle(hProc);
         return alive;
     };
@@ -314,7 +343,10 @@ void apply_fonts_to_main_controls() {
     if (g_h_btn_export_card) SendMessageW(g_h_btn_export_card, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
     if (g_h_btn_copy_card) SendMessageW(g_h_btn_copy_card, WM_SETFONT, (WPARAM)g_font_ui_bold, TRUE);
     if (g_h_list_stutters) SendMessageW(g_h_list_stutters, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
-    if (g_h_edit_inspector) SendMessageW(g_h_edit_inspector, WM_SETFONT, (WPARAM)g_font_mono, TRUE);
+    if (g_h_edit_inspector) {
+        SendMessageW(g_h_edit_inspector, WM_SETFONT, (WPARAM)g_font_mono, TRUE);
+        SendMessageW(g_h_edit_inspector, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(scale_dpi(10), scale_dpi(10)));
+    }
 }
 
 } // namespace stuttometer::gui
