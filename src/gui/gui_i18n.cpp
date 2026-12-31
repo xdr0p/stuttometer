@@ -32,7 +32,7 @@ constexpr std::array<Row, kStrCount> kTable = {{
     /* AppTitle */                     make_row(L"Stuttometer", L"Stuttometer", L"Stuttometer"),
     /* Ok */                           make_row(L"OK", L"ОК", L"确定"),
     /* Cancel */                       make_row(L"Cancel", L"Отмена", L"取消"),
-    /* Save */                         make_row(L"Save & Apply", L"Сохранить", L"保存并应用"),
+    /* Save */                         make_row(L"Save", L"Сохранить", L"保存"),
     /* Close */                        make_row(L"Close", L"Закрыть", L"关闭"),
     /* Apply */                        make_row(L"Apply", L"Применить", L"应用"),
     /* ResetDefaults */                make_row(L"Reset Defaults", L"Сбросить", L"恢复默认"),
