@@ -5739,6 +5739,76 @@ static void test_phase8_prewarm_persistent_sessions() {
         mgr.shutdown_sessions();
     }
 
+    // 9. prewarm_sessions() is a no-op while capturing_ == true (Fix #3)
+    {
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr;
+        mgr.bind_capture_for_test(&rec, &eng, /*capturing=*/true, true, false);
+        const auto pw_res = mgr.prewarm_sessions(true);
+        STUTTO_ASSERT(pw_res == SessionStartResult::SUCCESS);
+        STUTTO_ASSERT(mgr.is_capturing());
+        STUTTO_ASSERT(mgr.has_active_capture_bindings_for_test());
+        STUTTO_ASSERT(mgr.user_start_error() == 0);
+        STUTTO_ASSERT(mgr.kernel_start_error() == 0);
+        mgr.end_capture();
+        STUTTO_ASSERT(!mgr.is_capturing());
+        STUTTO_ASSERT(!mgr.has_active_capture_bindings_for_test());
+    }
+
+    // 10. antimalware_paths_ survives end_capture() for post-quiescence correlation and clears on clear_resolved_path_cache() (Fix #7)
+    {
+        FlightRecorder rec(256);
+        TriggerEngine eng(TriggerConfig{}, qpc_freq);
+        EtwSessionManager mgr(rec, eng);
+        mgr.set_running_for_test(true);
+
+        const GUID act = { 0x11111111, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB } };
+        auto emit_am = [&](uint16_t id, uint8_t opcode, uint64_t qpc, const void* ud, USHORT ud_len) {
+            EVENT_RECORD ev{};
+            ev.UserContext = &mgr;
+            ev.EventHeader.ProviderId = ANTIMALWARE_ENGINE_GUID;
+            ev.EventHeader.ActivityId = act;
+            ev.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER;
+            ev.EventHeader.EventDescriptor.Id = id;
+            ev.EventHeader.EventDescriptor.Task = 4;
+            ev.EventHeader.EventDescriptor.Version = 1;
+            ev.EventHeader.EventDescriptor.Opcode = opcode;
+            ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(qpc);
+            ev.EventHeader.ProcessId = 4444;
+            ev.EventHeader.ThreadId = 5555;
+            ev.UserData = const_cast<void*>(ud);
+            ev.UserDataLength = ud_len;
+            EtwSessionManager::on_event_record(&ev);
+        };
+
+        std::vector<uint8_t> buf(4, 0);
+        const std::wstring path = L"\\Device\\HarddiskVolume3\\Games\\post_stop.bin";
+        const auto* p = reinterpret_cast<const uint8_t*>(path.c_str());
+        buf.insert(buf.end(), p, p + (path.size() + 1) * sizeof(wchar_t));
+        emit_am(5, 1, 1000000ULL, nullptr, 0);
+        emit_am(6, 2, 1050000ULL, buf.data(), static_cast<USHORT>(buf.size()));
+
+        uint64_t drops = 0;
+        auto snap = rec.snapshot(900000ULL, 1100000ULL, &drops);
+        STUTTO_ASSERT(snap.size() == 1);
+        STUTTO_ASSERT(snap[0].payload.payload_u64 != 0);
+
+        wchar_t out_path[260]{};
+        // No-op while capturing_ == true
+        mgr.clear_resolved_path_cache();
+        STUTTO_ASSERT(mgr.resolve(snap[0].payload.payload_u64, snap[0].qpc_timestamp, out_path));
+        STUTTO_ASSERT(std::wstring_view(out_path) == path);
+
+        mgr.end_capture();
+
+        STUTTO_ASSERT(mgr.resolve(snap[0].payload.payload_u64, snap[0].qpc_timestamp, out_path));
+        STUTTO_ASSERT(std::wstring_view(out_path) == path);
+
+        mgr.clear_resolved_path_cache();
+        STUTTO_ASSERT(!mgr.resolve(snap[0].payload.payload_u64, snap[0].qpc_timestamp, out_path));
+    }
+
     std::cout << "  -> Phase 8 persistent pre-warm ETW session tests PASSED.\n";
 }
 

@@ -788,6 +788,9 @@ inline FramePacingResult evaluate_frame_pacing(
                     dur_ms,
                     fg_tuple_sum_ms - static_cast<double>(fg_tuple_n - 1U) * fg_base_disp_ms);
                 r.duration_ms = stall_disp;
+                if (r.baseline_avg_ms > 0.0) {
+                    r.spike_ratio = stall_disp / r.baseline_avg_ms;
+                }
             }
         } else {
             r.fg_multiplier = (fg_get_conf(stats) >= 8U) ? fg_get_mult(stats) : 0U;

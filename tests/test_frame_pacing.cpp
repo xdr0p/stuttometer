@@ -5,6 +5,7 @@
 #include "stuttometer/flight_recorder.hpp"
 #include "stuttometer/session_benchmark.hpp"
 #include "stuttometer/trigger_engine.hpp"
+#include "stuttometer/correlator.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <iostream>
 #include <thread>
@@ -3457,6 +3458,94 @@ int main() {
                 STUTTO_ASSERT(r_close.fg_tuple_count == 2);
                 STUTTO_ASSERT(std::abs(r_close.fg_effective_frame_ms - 16.65) < 0.05);
                 STUTTO_ASSERT(r_close.duration_ms >= 290.0 && r_close.duration_ms <= 310.0);
+            }
+
+            // 10. Fix #5: 2x FG and 4x MFG stutters recompute spike_ratio from reconstructed stall_disp and classify as DANGER
+            {
+                // 2x FG: 120 FPS displayed (mean ~8.33 ms), 200 Hz vblank = 5.0 ms.
+                // Tuple: 0.5 ms short + 35.0 ms closing = 35.5 ms sum -> avg 17.75 ms (deflated 2.13x),
+                // reconstructed stall_disp = 35.5 - 8.33 = 27.17 ms (~3.26x -> DANGER).
+                stuttometer::RollingFrameStats stats2{};
+                stuttometer::reset_frame_stats(stats2, 0);
+                uint64_t qpc = 10000000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats2, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                    qpc += stuttometer::ms_to_qpc_delta(16.16, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats2, 16.16, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 4.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                auto s2 = stuttometer::evaluate_frame_pacing(
+                    stats2, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                STUTTO_ASSERT(s2.fg_burst_buffered);
+
+                qpc += stuttometer::ms_to_qpc_delta(35.0, qpc_freq);
+                auto r2 = stuttometer::evaluate_frame_pacing(
+                    stats2, 35.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 4.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                STUTTO_ASSERT(r2.is_stutter);
+                STUTTO_ASSERT(r2.reason == stuttometer::TriggerReason::RELATIVE_SPIKE);
+                STUTTO_ASSERT(r2.fg_tuple_count == 2);
+                STUTTO_ASSERT(r2.baseline_avg_ms > 0.0);
+                STUTTO_ASSERT(std::abs(r2.spike_ratio - (r2.duration_ms / r2.baseline_avg_ms)) < 1e-6);
+                STUTTO_ASSERT(r2.spike_ratio >= 3.0);
+
+                stuttometer::TriggerInfo info2{};
+                info2.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                info2.reason = r2.reason;
+                info2.duration_ms = r2.duration_ms;
+                info2.baseline_avg_ms = r2.baseline_avg_ms;
+                info2.spike_ratio = r2.spike_ratio;
+                STUTTO_ASSERT(stuttometer::classify_severity(info2, 5.0) == stuttometer::MetricSeverity::DANGER);
+
+                // 4x MFG: 240 FPS displayed (mean ~4.17 ms), 240 Hz vblank = 4.17 ms.
+                // Tuple: 3 x 0.5 ms short + 35.0 ms closing = 36.5 ms sum -> avg 9.125 ms (deflated 2.19x),
+                // reconstructed stall_disp = 36.5 - 3 * 4.17 = 23.99 ms (~5.75x -> DANGER).
+                stuttometer::RollingFrameStats stats4{};
+                stuttometer::reset_frame_stats(stats4, 0);
+                qpc = 20000000ULL;
+                for (int i = 0; i < 20; ++i) {
+                    for (int k = 0; k < 3; ++k) {
+                        qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                        (void)stuttometer::evaluate_frame_pacing(
+                            stats4, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                            2.0, 2.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                    }
+                    qpc += stuttometer::ms_to_qpc_delta(15.18, qpc_freq);
+                    (void)stuttometer::evaluate_frame_pacing(
+                        stats4, 15.18, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 2.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                }
+                for (int k = 0; k < 3; ++k) {
+                    qpc += stuttometer::ms_to_qpc_delta(0.5, qpc_freq);
+                    auto s4 = stuttometer::evaluate_frame_pacing(
+                        stats4, 0.5, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 2.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                    STUTTO_ASSERT(s4.fg_burst_buffered);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(35.0, qpc_freq);
+                auto r4 = stuttometer::evaluate_frame_pacing(
+                    stats4, 35.0, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 2.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                STUTTO_ASSERT(r4.is_stutter);
+                STUTTO_ASSERT(r4.reason == stuttometer::TriggerReason::RELATIVE_SPIKE);
+                STUTTO_ASSERT(r4.fg_tuple_count == 4);
+                STUTTO_ASSERT(r4.baseline_avg_ms > 0.0);
+                STUTTO_ASSERT(std::abs(r4.spike_ratio - (r4.duration_ms / r4.baseline_avg_ms)) < 1e-6);
+                STUTTO_ASSERT(r4.spike_ratio >= 3.0);
+
+                stuttometer::TriggerInfo info4{};
+                info4.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                info4.reason = r4.reason;
+                info4.duration_ms = r4.duration_ms;
+                info4.baseline_avg_ms = r4.baseline_avg_ms;
+                info4.spike_ratio = r4.spike_ratio;
+                STUTTO_ASSERT(stuttometer::classify_severity(info4, 4.17) == stuttometer::MetricSeverity::DANGER);
             }
 
             std::cout << "  -> Phase 9 Frame Generation burst aggregator tests PASSED.\n";

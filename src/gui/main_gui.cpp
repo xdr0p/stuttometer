@@ -732,6 +732,9 @@ static void clear_stutter_history() {
     g_degraded_banner_text.clear();
     reset_osd_aggregation_state();
     g_osd_toast.hide();
+    if (g_controller) {
+        g_controller->clear_degraded_state();
+    }
     if (g_current_session_state == GuiSessionState::IDLE) {
         refresh_status_text_for_state(GuiSessionState::IDLE);
     }
@@ -739,7 +742,6 @@ static void clear_stutter_history() {
         relayout_main_window();
     }
     if (g_controller) {
-        g_controller->clear_degraded_state();
         auto bench = g_controller->get_session_benchmark();
         if (bench) {
             if (g_controller->is_capturing()) {

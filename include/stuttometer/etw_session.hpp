@@ -493,7 +493,10 @@ public:
         }
     }
 
-    // Persistent pre-warmed ETW session lifecycle API (PresentMon PR #588 pattern)
+    // Persistent pre-warmed ETW session lifecycle API (PresentMon PR #588 pattern).
+    // Keeps idle User and dynamic Kernel System Logger sessions open (0 providers, 0% CPU)
+    // so kernel anti-cheats (e.g. EA AntiCheat / Javelin) do not block mid-game session
+    // creation with Error 5 (ERROR_ACCESS_DENIED) across repeated Start/Stop cycles.
     SessionStartResult prewarm_sessions(bool include_kernel = true);
     SessionStartResult begin_capture(
         FlightRecorder& recorder,
@@ -503,6 +506,7 @@ public:
     void end_capture();
     void shutdown_sessions();
     bool shutdown_sessions_if_idle() noexcept;
+    void clear_resolved_path_cache() noexcept;
 
     bool is_prewarmed() const noexcept {
         return running_.load(std::memory_order_acquire) &&
@@ -714,6 +718,7 @@ private:
 
     void prime_sync_time_unlocked() noexcept;
     void reset_per_capture_state_locked() noexcept;
+    void clear_transient_caches_locked() noexcept;
     void clear_all_caches_locked() noexcept;
     void seed_tid_to_pid_from_snapshot_locked() noexcept;
     void end_capture_locked() noexcept;
@@ -726,11 +731,12 @@ private:
     SessionStartResult prewarm_sessions_locked(bool include_kernel);
     void enable_user_providers_locked(TRACEHANDLE local_user_handle, ProviderStatus& local_status, bool& any_enabled, ULONG& first_err);
     void disable_user_providers_locked(TRACEHANDLE user_handle) noexcept;
-    bool enable_kernel_providers_locked(TRACEHANDLE kernel_handle, ULONG flags, bool enable_profile, bool is_legacy, ULONG& out_err) noexcept;
+    bool enable_kernel_providers_locked(TRACEHANDLE kernel_handle, ULONG flags, bool enable_profile, bool is_legacy, ProviderStatus& out_status, ULONG& out_err) noexcept;
     void disable_kernel_providers_locked(TRACEHANDLE kernel_handle, bool is_legacy) noexcept;
     void snapshot_loss_baselines_locked() noexcept;
     void active_flush_worker_loop();
     void drain_hotpath_warnings();
+    void ensure_schemas_validated_locked() noexcept;
     bool validate_dwm_glitch_schema(DwmGlitchSchema& out_schema) noexcept;
     bool validate_audio_glitch_schema(AudioGlitchSchema& out_schema) noexcept;
     void user_trace_consumer_loop();

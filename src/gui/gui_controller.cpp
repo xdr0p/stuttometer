@@ -132,13 +132,18 @@ void GuiController::apply_prewarm_policy_async(bool enabled, bool include_kernel
         if (prewarm_thread_.joinable()) {
             prewarm_thread_.join();
         }
-        prewarm_thread_ = std::thread([this, enabled, include_kernel]() {
+        const uint64_t my_epoch = session_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        prewarm_thread_ = std::thread([this, enabled, include_kernel, my_epoch]() {
             if (shutting_down_.load(std::memory_order_acquire) || !persistent_session_mgr_) {
                 return;
             }
             if (!enabled) {
                 if (!shutting_down_.load(std::memory_order_acquire) &&
                     persistent_session_mgr_->shutdown_sessions_if_idle()) {
+                    if (is_busy() || shutting_down_.load(std::memory_order_acquire) ||
+                        session_epoch_.load(std::memory_order_acquire) != my_epoch) {
+                        return;
+                    }
                     prewarm_failed_.store(false, std::memory_order_release);
                     prewarm_user_error_.store(0, std::memory_order_release);
                     prewarm_kernel_error_.store(0, std::memory_order_release);
@@ -153,11 +158,13 @@ void GuiController::apply_prewarm_policy_async(bool enabled, bool include_kernel
                 return;
             }
 
-            if (is_busy() || shutting_down_.load(std::memory_order_acquire)) {
+            if (is_busy() || shutting_down_.load(std::memory_order_acquire) ||
+                session_epoch_.load(std::memory_order_acquire) != my_epoch) {
                 return;
             }
             const auto res = persistent_session_mgr_->prewarm_sessions(include_kernel);
-            if (is_busy() || shutting_down_.load(std::memory_order_acquire)) {
+            if (is_busy() || shutting_down_.load(std::memory_order_acquire) ||
+                session_epoch_.load(std::memory_order_acquire) != my_epoch) {
                 return;
             }
             const uint32_t uerr = persistent_session_mgr_->user_start_error();
@@ -333,6 +340,7 @@ bool GuiController::start_session_async(const GuiConfig& config) {
         session_thread_.join();
     }
 
+    session_epoch_.fetch_add(1, std::memory_order_acq_rel);
     stop_worker_requested_.store(false, std::memory_order_release);
     last_kernel_start_error_.store(0, std::memory_order_release);
     last_user_start_error_.store(0, std::memory_order_release);
@@ -473,6 +481,15 @@ void GuiController::clear_degraded_state() noexcept {
         last_user_start_error_.store(0, std::memory_order_release);
         session_degraded_kernel_.store(false, std::memory_order_release);
         session_degraded_user_.store(false, std::memory_order_release);
+        last_start_failed_.store(false, std::memory_order_release);
+        prewarm_failed_.store(false, std::memory_order_release);
+        prewarm_user_error_.store(0, std::memory_order_release);
+        prewarm_kernel_error_.store(0, std::memory_order_release);
+        try {
+            std::lock_guard<std::mutex> lock(state_notify_mutex_);
+            last_anticheat_driver_hint_.clear();
+            prewarm_anticheat_driver_hint_.clear();
+        } catch (...) {}
     }
 }
 
@@ -681,8 +698,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
         } capture_guard{session_mgr, &prewarm_policy_enabled_, false};
 
         session_mgr->set_target_pid(engine_ptr->active_target_pid());
+        capture_guard.active = true;
         const auto start_result = session_mgr->begin_capture(flight_recorder, *engine_ptr, etw_config);
-        capture_guard.active = (start_result != SessionStartResult::FAILED);
         const uint32_t kerr = session_mgr->kernel_start_error();
         const uint32_t uerr = session_mgr->user_start_error();
         last_kernel_start_error_.store(kerr, std::memory_order_release);
@@ -702,6 +719,7 @@ void GuiController::session_worker_loop(GuiConfig config) {
                                         << ", Kernel: " << format_etw_start_error(kerr, is_admin)
                                         << (ac_hint.empty() ? std::string{} : (", driver hint: " + ac_hint))
                                         << ").\n";
+            capture_guard.finish();
             finish_session_idle();
             return;
         }
@@ -1024,8 +1042,17 @@ void GuiController::session_worker_loop(GuiConfig config) {
     const uint64_t final_ins_failures = session_mgr->insertion_failures();
     const uint32_t final_dwm_pid = session_mgr->dwm_pid();
 
-    // End capture (keeps persistent sessions warm when prewarm_policy_enabled_ is true)
+    // End capture (keeps persistent sessions warm when prewarm_policy_enabled_ is true).
+    // Clear resolved antimalware paths strictly after post-quiescence judder correlation finishes.
     capture_guard.finish();
+    struct ResolvedPathCacheGuard {
+        EtwSessionManager* mgr{nullptr};
+        ~ResolvedPathCacheGuard() noexcept {
+            if (mgr) {
+                mgr->clear_resolved_path_cache();
+            }
+        }
+    } path_cache_guard{session_mgr};
     std::vector<TriggerEngine::FlushedTrigger> flushed_judder;
     double final_present_thresh = trig_config.present_threshold_ms;
     double final_vblank_ms = trig_config.vblank_interval_ms;

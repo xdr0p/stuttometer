@@ -199,6 +199,7 @@ private:
     std::atomic<uint32_t> prewarm_kernel_error_{0};
     std::string prewarm_anticheat_driver_hint_;
     std::atomic<bool> prewarm_policy_enabled_{true};
+    std::atomic<uint64_t> session_epoch_{0};
     std::atomic<bool> shutting_down_{false};
     std::atomic<uint64_t> gui_activated_seq_{0};
     std::atomic<bool> is_enumerating_{false};
