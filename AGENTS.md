@@ -78,6 +78,10 @@ This document defines standing invariants and operational constraints for automa
 ### 2. Phased Execution Workflow
 - **Phase Decomposition:** Organize execution into discrete, logical phases based on module boundaries (e.g., Header/Types -> Engine Logic -> Integration).
 - **Single Phase per Turn:** Execute exactly one logical phase per turn. Once the phase is implemented, stop immediately, report the changes, and wait for confirmation before proceeding to subsequent phases.
+- **Final Plan Checkup Stage:** After the last execution phase and a passing CTest run, verify execution against the approved plan before wrapping up:
+  1. Run `git diff --stat` and check every changed file against the approved plan, explicitly noting any missed items, extra edits, or unrelated pre-existing dirty files.
+  2. When the user requests an external/online final review, export a scoped diff of only the planned files to `scratch/<topic>_diff.txt` via `git diff --output=scratch/<topic>_diff.txt -- <files>` (otherwise report the checkup directly in chat).
+  3. Do not leave temporary `scratch/` review files staged for commit.
 
 ### 3. Verification & Context Hygiene
 - **Deterministic Build & Test:** Run build and test commands strictly in single-pass mode (`cmake --build build --config Release`, `ctest --test-dir build -C Release --output-on-failure`). Never start watch tasks or background daemons.
@@ -90,6 +94,9 @@ This document defines standing invariants and operational constraints for automa
 ## 7. Protected Core Files & Workflow Tooling
 
 - **Workspace Tooling Invariant:** `repomix.config.json` and `split_codebase.ps1` in the repository root are permanent, core developer workflow files. Never delete, relocate, or modify them during cleanups or refactorings unless explicitly instructed by the user.
+- **External/Online vs Local Review Split:** `split_codebase.ps1` separates `codebase_part_1.txt` and `codebase_part_2.txt` (production code only) from `tests.txt`.
+  - **External/online agents** (typically given only `codebase_part_1.txt` and `codebase_part_2.txt`) focus strictly on production code, concurrency, layouts, and architecture. They must not report missing tests as bugs, though they may suggest high-value regression test scenarios.
+  - **Local agents** (with full repository, compiler, and CTest access) own live-code plan verification, Phase 1 implementation, build/CTest verification, and all `tests/` authoring or updates under the Section 5 two-phase protocol.
 - **Local Backlog Notes:** `improvements.txt` in the repository root is a gitignored symlink to the author's personal Stuttometer backlog (`E:\Projects\I I\improvements\stuttometer.txt`). Read or update it when asked about planned improvements or tracked feedback.
 
 ---
