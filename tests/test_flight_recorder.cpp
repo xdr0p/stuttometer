@@ -1306,6 +1306,90 @@ static void test_set_associative_cache_upsert_peek_erase_if_for_each() {
     std::cout << "  -> SetAssociativeCache upsert/peek/erase_if/for_each PASSED.\n";
 }
 
+static void test_fixed_table_atomic_words_non_aligned_pod() {
+    std::cout << "[TEST] Audit Finding 4: FixedInFlightTable Boehm atomic-word seqlock (non-8-byte-multiple POD)...\n";
+    struct OddPod {
+        uint64_t a{0};
+        uint64_t b{0};
+        uint32_t c{0};
+        uint8_t  tag{0};
+        // sizeof == 21 (padded to 24), non-8-byte-multiple data fields
+    };
+    static_assert(std::is_trivially_copyable_v<OddPod>);
+
+    stuttometer::FixedInFlightTable<OddPod, 64> table;
+    constexpr uint64_t SENTINEL_A = 0xDEADBEEFCAFEBABEULL;
+    constexpr uint64_t SENTINEL_B = 0x1122334455667788ULL;
+
+    // Verify lookup() leaves out_val untouched on miss
+    OddPod miss_out{SENTINEL_A, SENTINEL_B, 0x12345678U, 0xAB};
+    STUTTO_ASSERT(!table.lookup(999, miss_out));
+    STUTTO_ASSERT(miss_out.a == SENTINEL_A && miss_out.b == SENTINEL_B &&
+                  miss_out.c == 0x12345678U && miss_out.tag == 0xAB);
+
+    // Concurrent single-inserter (insert + update + upsert) + evict_stale + multiple lookup readers
+    std::atomic<bool> stop{false};
+    std::atomic<bool> torn_detected{false};
+    constexpr uint64_t BASE_KEY = 42;
+    table.insert(BASE_KEY, OddPod{1, ~1ULL, 1U, 1});
+
+    std::thread writer([&]() {
+        for (uint64_t i = 2; i <= 20000; ++i) {
+            if (i % 3 == 0) {
+                table.update(BASE_KEY, [i](OddPod& v) {
+                    v.a = i;
+                    v.b = ~i;
+                    v.c = static_cast<uint32_t>(i & 0xFFFFFFFFULL);
+                    v.tag = static_cast<uint8_t>(i & 0xFFU);
+                });
+            } else if (i % 3 == 1) {
+                table.upsert(BASE_KEY, OddPod{0, 0, 0, 0}, [i](OddPod& v) {
+                    v.a = i;
+                    v.b = ~i;
+                    v.c = static_cast<uint32_t>(i & 0xFFFFFFFFULL);
+                    v.tag = static_cast<uint8_t>(i & 0xFFU);
+                });
+            } else {
+                table.insert(BASE_KEY, OddPod{i, ~i, static_cast<uint32_t>(i & 0xFFFFFFFFULL), static_cast<uint8_t>(i & 0xFFU)});
+            }
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
+    std::thread evictor([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            table.evict_stale(1000000ULL, 999999ULL, [](const OddPod& v) { return v.a; });
+        }
+    });
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 2; ++r) {
+        readers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                OddPod out{SENTINEL_A, SENTINEL_B, 0xCAFEBABEU, 0xCD};
+                if (table.lookup(BASE_KEY, out)) {
+                    if (out.b != ~out.a ||
+                        out.c != static_cast<uint32_t>(out.a & 0xFFFFFFFFULL) ||
+                        out.tag != static_cast<uint8_t>(out.a & 0xFFU)) {
+                        torn_detected.store(true, std::memory_order_relaxed);
+                    }
+                } else {
+                    if (out.a != SENTINEL_A || out.b != SENTINEL_B ||
+                        out.c != 0xCAFEBABEU || out.tag != 0xCD) {
+                        torn_detected.store(true, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    writer.join();
+    evictor.join();
+    for (auto& t : readers) t.join();
+    STUTTO_ASSERT(!torn_detected.load());
+    std::cout << "  -> FixedInFlightTable Boehm atomic-word seqlock PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Flight Recorder & Concurrency Tests ===\n";
     try {
@@ -1336,6 +1420,7 @@ int main() {
         test_wait_free_seqlock_table_checksum_stress();
         test_fixed_table_pinned_active_find_and_erase_tombstone_saturation();
         test_set_associative_cache_upsert_peek_erase_if_for_each();
+        test_fixed_table_atomic_words_non_aligned_pod();
         std::cout << ">>> All Flight Recorder tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

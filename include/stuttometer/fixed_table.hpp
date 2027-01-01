@@ -25,10 +25,9 @@ inline void cpu_pause() noexcept {
 }
 
 // Lock-free, zero-allocation, pre-allocated open-addressing table with spin-wait & eviction.
-// Concurrency note (Seqlock over POD): slots store trivially-copyable Value payloads guarded by
-// odd/even sequence numbers and explicit acquire/release fences. While non-atomic struct reads
-// under a seqlock are formally flagged by ThreadSanitizer (TSan) under the C++ memory model, the
-// fence discipline + post-read sequence validation guarantees torn-read rejection on x64/ARM64.
+// Concurrency note (Boehm C++20 atomic-word seqlock): slots store trivially-copyable Value
+// payloads as std::atomic<uint64_t> words guarded by odd/even sequence numbers and explicit
+// acquire/release fences, eliminating C++20 data races on concurrent seqlock reads/writes.
 //
 // STANDING CONCURRENCY INVARIANT (Single-Inserter + Tombstone-Only Evictor):
 // - FixedInFlightTable is NOT multi-writer safe. Each instance MUST have strictly ONE inserting
@@ -59,11 +58,15 @@ public:
         STATE_TOMBSTONE = 3
     };
 
+    static constexpr size_t NUM_VALUE_WORDS = (sizeof(Value) + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "FixedInFlightTable requires lock-free 64-bit atomics");
+
     struct alignas(64) Slot {
         std::atomic<uint64_t> sequence{0};
         std::atomic<uint64_t> key{0};
         std::atomic<uint8_t> state{STATE_EMPTY};
-        Value value{};
+        std::atomic<uint64_t> value_words[NUM_VALUE_WORDS]{};
     };
 
     FixedInFlightTable()
@@ -83,7 +86,9 @@ public:
             slots_[i].sequence.store(0, std::memory_order_relaxed);
             slots_[i].key.store(0, std::memory_order_relaxed);
             slots_[i].state.store(STATE_EMPTY, std::memory_order_relaxed);
-            std::memset(&slots_[i].value, 0, sizeof(Value));
+            for (size_t w = 0; w < NUM_VALUE_WORDS; ++w) {
+                slots_[i].value_words[w].store(0, std::memory_order_relaxed);
+            }
         }
         insertion_failures_.store(0, std::memory_order_relaxed);
         unpaired_evictions_.store(0, std::memory_order_relaxed);
@@ -147,7 +152,7 @@ public:
                             slot.sequence.store(seq + 1, std::memory_order_release);
                             std::atomic_thread_fence(std::memory_order_release);
 
-                            std::memcpy(&slot.value, &val, sizeof(Value));
+                            store_value_words(slot, val);
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
@@ -188,7 +193,7 @@ public:
                                     std::atomic_thread_fence(std::memory_order_release);
 
                                     target_slot.key.store(key, std::memory_order_relaxed);
-                                    std::memcpy(&target_slot.value, &val, sizeof(Value));
+                                    store_value_words(target_slot, val);
 
                                     std::atomic_thread_fence(std::memory_order_release);
                                     target_slot.sequence.store(seq + 2, std::memory_order_release);
@@ -211,7 +216,7 @@ public:
                             std::atomic_thread_fence(std::memory_order_release);
 
                             slot.key.store(key, std::memory_order_relaxed);
-                            std::memcpy(&slot.value, &val, sizeof(Value));
+                            store_value_words(slot, val);
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
@@ -255,7 +260,7 @@ public:
                         std::atomic_thread_fence(std::memory_order_release);
 
                         target_slot.key.store(key, std::memory_order_relaxed);
-                        std::memcpy(&target_slot.value, &val, sizeof(Value));
+                        store_value_words(target_slot, val);
 
                         std::atomic_thread_fence(std::memory_order_release);
                         target_slot.sequence.store(seq + 2, std::memory_order_release);
@@ -324,11 +329,15 @@ public:
                                 break; // Slot was recycled for a different key, advance probe
                             }
 
+                            Value local{};
+                            load_value_words(slot, local);
+                            updater(local);
+
                             const uint64_t seq = slot.sequence.load(std::memory_order_relaxed);
                             slot.sequence.store(seq + 1, std::memory_order_release);
                             std::atomic_thread_fence(std::memory_order_release);
 
-                            updater(slot.value);
+                            store_value_words(slot, local);
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
@@ -405,11 +414,15 @@ public:
                                 break;
                             }
 
+                            Value local{};
+                            load_value_words(slot, local);
+                            updater(local);
+
                             const uint64_t seq = slot.sequence.load(std::memory_order_relaxed);
                             slot.sequence.store(seq + 1, std::memory_order_release);
                             std::atomic_thread_fence(std::memory_order_release);
 
-                            updater(slot.value);
+                            store_value_words(slot, local);
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
@@ -443,13 +456,15 @@ public:
                                     if (target_state == STATE_TOMBSTONE) {
                                         tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
                                     }
+                                    Value local = default_val;
+                                    updater(local);
+
                                     const uint64_t seq = target_slot.sequence.load(std::memory_order_relaxed);
                                     target_slot.sequence.store(seq + 1, std::memory_order_release);
                                     std::atomic_thread_fence(std::memory_order_release);
 
                                     target_slot.key.store(key, std::memory_order_relaxed);
-                                    target_slot.value = default_val;
-                                    updater(target_slot.value);
+                                    store_value_words(target_slot, local);
 
                                     std::atomic_thread_fence(std::memory_order_release);
                                     target_slot.sequence.store(seq + 2, std::memory_order_release);
@@ -464,13 +479,15 @@ public:
 
                         uint8_t target_state = STATE_EMPTY;
                         if (slot.state.compare_exchange_strong(target_state, STATE_WRITING, std::memory_order_acquire)) {
+                            Value local = default_val;
+                            updater(local);
+
                             const uint64_t seq = slot.sequence.load(std::memory_order_relaxed);
                             slot.sequence.store(seq + 1, std::memory_order_release);
                             std::atomic_thread_fence(std::memory_order_release);
 
                             slot.key.store(key, std::memory_order_relaxed);
-                            slot.value = default_val;
-                            updater(slot.value);
+                            store_value_words(slot, local);
 
                             std::atomic_thread_fence(std::memory_order_release);
                             slot.sequence.store(seq + 2, std::memory_order_release);
@@ -507,13 +524,15 @@ public:
                         if (target_state == STATE_TOMBSTONE) {
                             tombstone_count_.fetch_sub(1, std::memory_order_relaxed);
                         }
+                        Value local = default_val;
+                        updater(local);
+
                         const uint64_t seq = target_slot.sequence.load(std::memory_order_relaxed);
                         target_slot.sequence.store(seq + 1, std::memory_order_release);
                         std::atomic_thread_fence(std::memory_order_release);
 
                         target_slot.key.store(key, std::memory_order_relaxed);
-                        target_slot.value = default_val;
-                        updater(target_slot.value);
+                        store_value_words(target_slot, local);
 
                         std::atomic_thread_fence(std::memory_order_release);
                         target_slot.sequence.store(seq + 2, std::memory_order_release);
@@ -585,7 +604,7 @@ public:
                             slot.sequence.store(seq + 1, std::memory_order_release);
                             std::atomic_thread_fence(std::memory_order_release);
 
-                            std::memcpy(&out_val, &slot.value, sizeof(Value));
+                            load_value_words(slot, out_val);
                             slot.key.store(0, std::memory_order_relaxed);
 
                             std::atomic_thread_fence(std::memory_order_release);
@@ -689,13 +708,15 @@ public:
                         }
 
                         std::atomic_thread_fence(std::memory_order_acquire);
-                        std::memcpy(&out_val, &slot.value, sizeof(Value));
+                        Value temp_val{};
+                        load_value_words(slot, temp_val);
                         std::atomic_thread_fence(std::memory_order_acquire);
 
                         const uint64_t seq2 = slot.sequence.load(std::memory_order_acquire);
                         if (seq1 == seq2 &&
                             slot.state.load(std::memory_order_acquire) == STATE_VALID &&
                             slot.key.load(std::memory_order_acquire) == key) {
+                            out_val = temp_val;
                             return true;
                         }
                         if (++torn_retries > MAX_TORN_RETRIES) {
@@ -737,7 +758,7 @@ public:
 
                 std::atomic_thread_fence(std::memory_order_acquire);
                 Value temp_val{};
-                std::memcpy(&temp_val, &slot.value, sizeof(Value));
+                load_value_words(slot, temp_val);
                 std::atomic_thread_fence(std::memory_order_acquire);
 
                 const uint64_t seq2 = slot.sequence.load(std::memory_order_acquire);
@@ -785,6 +806,22 @@ public:
 private:
     static constexpr size_t MASK = Capacity - 1;
     static constexpr size_t MAX_PROBES = (Capacity < 128) ? Capacity : 128;
+
+    static void store_value_words(Slot& slot, const Value& val) noexcept {
+        uint64_t tmp[NUM_VALUE_WORDS]{};
+        std::memcpy(tmp, &val, sizeof(Value));
+        for (size_t i = 0; i < NUM_VALUE_WORDS; ++i) {
+            slot.value_words[i].store(tmp[i], std::memory_order_relaxed);
+        }
+    }
+
+    static void load_value_words(const Slot& slot, Value& out_val) noexcept {
+        uint64_t tmp[NUM_VALUE_WORDS]{};
+        for (size_t i = 0; i < NUM_VALUE_WORDS; ++i) {
+            tmp[i] = slot.value_words[i].load(std::memory_order_relaxed);
+        }
+        std::memcpy(&out_val, tmp, sizeof(Value));
+    }
 
     // Fast 64-bit splitmix hash
     static constexpr size_t hash_key(uint64_t x) noexcept {

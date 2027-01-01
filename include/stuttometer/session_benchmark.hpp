@@ -210,7 +210,8 @@ public:
     void retarget(uint32_t new_pid);
 
 private:
-    void clear_attribution_locked();
+    void clear_attribution_locked(uint32_t next_epoch);
+    void add_minor_stall_us(uint32_t current_epoch, uint64_t add_us) noexcept;
 
     // Member declaration order matching constructor initializer list
     const uint64_t qpc_freq_;
@@ -245,9 +246,15 @@ private:
     std::atomic<uint64_t> focused_max_frametime_state_{0};
     std::atomic<uint64_t> dropped_pause_frames_{0};
 
-    // Read-mostly foreground state (isolated from both hot counters and live telemetry)
-    alignas(64) std::atomic<bool> target_is_foreground_{true};
-    alignas(64) std::atomic<bool> target_ever_focused_{false};
+    // Read-mostly foreground state packed with epoch: [epoch (32 bits)][ever_focused (bit 1)][is_fg (bit 0)]
+    static constexpr uint64_t FG_BIT_IS_FG        = 1ULL << 0;
+    static constexpr uint64_t FG_BIT_EVER_FOCUSED = 1ULL << 1;
+    [[nodiscard]] static constexpr uint64_t pack_fg_state(uint32_t epoch, bool is_fg, bool ever_focused) noexcept {
+        return (static_cast<uint64_t>(epoch) << 32) |
+               (ever_focused ? FG_BIT_EVER_FOCUSED : 0ULL) |
+               (is_fg ? FG_BIT_IS_FG : 0ULL);
+    }
+    alignas(64) std::atomic<uint64_t> fg_state_{FG_BIT_IS_FG}; // epoch=0, is_fg=true, ever_focused=false
 
     // Pacing context & live telemetry (isolated onto its own cache line)
     alignas(64) std::atomic<PacingProfile> pacing_profile_{PacingProfile::AUTO_ADAPTIVE};

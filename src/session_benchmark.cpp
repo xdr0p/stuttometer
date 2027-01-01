@@ -664,20 +664,52 @@ SessionBenchmark::SessionBenchmark(uint64_t qpc_freq)
 void SessionBenchmark::set_target_foreground(
     bool is_fg, bool latch_ever_focused, uint32_t expected_pid
 ) noexcept {
-    if (expected_pid != 0) {
-        const uint32_t cur_pid = benchmark_detail::unpack_pid(
-            target_state_.load(std::memory_order_acquire));
-        if (cur_pid != expected_pid) {
+    const uint64_t t_state = target_state_.load(std::memory_order_acquire);
+    const uint32_t cur_pid = benchmark_detail::unpack_pid(t_state);
+    if (expected_pid != 0 && cur_pid != expected_pid) {
+        return;
+    }
+    const uint32_t cur_epoch = benchmark_detail::unpack_epoch(t_state);
+    uint64_t cur = fg_state_.load(std::memory_order_acquire);
+    while (true) {
+        const uint32_t fg_epoch = static_cast<uint32_t>(cur >> 32);
+        const int32_t diff = modular_epoch_diff<32>(cur_epoch, fg_epoch);
+        if (diff < 0) {
+            return; // Retarget/reset already advanced past cur_epoch
+        }
+        const bool cur_ever = (diff == 0) ? ((cur & FG_BIT_EVER_FOCUSED) != 0) : false;
+        const bool next_ever = cur_ever || (is_fg && latch_ever_focused);
+        const uint64_t desired = pack_fg_state(cur_epoch, is_fg, next_ever);
+        if (desired == cur) {
+            return;
+        }
+        if (fg_state_.compare_exchange_weak(
+                cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
             return;
         }
     }
-    if (is_fg && latch_ever_focused) {
-        if (!target_ever_focused_.load(std::memory_order_relaxed)) {
-            target_ever_focused_.store(true, std::memory_order_release);
+}
+
+void SessionBenchmark::add_minor_stall_us(uint32_t current_epoch, uint64_t add_us) noexcept {
+    constexpr uint64_t kMinorStallMask = (1ULL << 44) - 1ULL;
+    const uint64_t clamped_add = std::min(add_us, kMinorStallMask);
+    const uint64_t ep20 = static_cast<uint64_t>(current_epoch & 0xFFFFFU);
+    uint64_t cur = minor_stall_us_.load(std::memory_order_relaxed);
+    while (true) {
+        const uint64_t cur_ep = cur >> 44;
+        const int32_t diff = modular_epoch_diff<20>(ep20, cur_ep);
+        if (diff < 0) {
+            return; // Stale epoch writer: drop
         }
-    }
-    if (target_is_foreground_.load(std::memory_order_relaxed) != is_fg) {
-        target_is_foreground_.store(is_fg, std::memory_order_release);
+        const uint64_t cur_us = (diff == 0) ? (cur & kMinorStallMask) : 0ULL;
+        const uint64_t next_us = (cur_us <= kMinorStallMask - clamped_add)
+            ? (cur_us + clamped_add)
+            : kMinorStallMask;
+        const uint64_t desired = (ep20 << 44) | next_us;
+        if (minor_stall_us_.compare_exchange_weak(
+                cur, desired, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return;
+        }
     }
 }
 
@@ -735,7 +767,13 @@ void SessionBenchmark::ingest_frame(uint32_t pid, double duration_ms, uint64_t t
         }
     }
 
-    const bool is_fg = (target_pid == 0) ? true : target_is_foreground_.load(std::memory_order_acquire);
+    bool is_fg = true;
+    if (target_pid != 0) {
+        const uint64_t fg = fg_state_.load(std::memory_order_acquire);
+        if (static_cast<uint32_t>(fg >> 32) == current_epoch) {
+            is_fg = (fg & FG_BIT_IS_FG) != 0;
+        }
+    }
     const uint64_t ep24 = static_cast<uint64_t>(current_epoch & 0xFFFFFFU);
 
     // Critical #1: Once the current epoch has recorded >= 1 focused frame, unfocused
@@ -921,14 +959,7 @@ void SessionBenchmark::ingest_report(const DiagnosticReport& report) {
         }
         if (!is_judder) {
             const uint64_t add_us = saturating_double_to_u64(stall_ms * 1000.0);
-            uint64_t cur_s = minor_stall_us_.load(std::memory_order_relaxed);
-            while (true) {
-                const uint64_t next_s = (cur_s <= UINT64_MAX - add_us) ? (cur_s + add_us) : UINT64_MAX;
-                if (minor_stall_us_.compare_exchange_weak(
-                        cur_s, next_s, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                    break;
-                }
-            }
+            add_minor_stall_us(cur_epoch, add_us);
         }
     } else {
         stutters_detected_++;
@@ -988,12 +1019,15 @@ void SessionBenchmark::ingest_filtered_event(uint32_t pid, double duration_ms, T
     if (target_pid != 0 && pid != 0 && pid != target_pid) {
         return;
     }
-    if (target_pid != 0 &&
-        target_ever_focused_.load(std::memory_order_acquire) &&
-        !target_is_foreground_.load(std::memory_order_acquire)) {
-        return;
+    const uint32_t cur_epoch_fe = benchmark_detail::unpack_epoch(cur_state);
+    if (target_pid != 0) {
+        const uint64_t fg = fg_state_.load(std::memory_order_acquire);
+        if (static_cast<uint32_t>(fg >> 32) == cur_epoch_fe &&
+            (fg & FG_BIT_EVER_FOCUSED) != 0 &&
+            (fg & FG_BIT_IS_FG) == 0) {
+            return;
+        }
     }
-    const uint64_t cur_epoch_fe = benchmark_detail::unpack_epoch(cur_state);
     const uint64_t ep24_fe = static_cast<uint64_t>(cur_epoch_fe & 0xFFFFFFU);
     uint64_t cur_m_fe = minor_stutters_.load(std::memory_order_relaxed);
     while (true) {
@@ -1009,14 +1043,7 @@ void SessionBenchmark::ingest_filtered_event(uint32_t pid, double duration_ms, T
     }
     if (reason != TriggerReason::CADENCE_JUDDER) {
         const uint64_t add_us = saturating_double_to_u64(duration_ms * 1000.0);
-        uint64_t cur = minor_stall_us_.load(std::memory_order_relaxed);
-        while (true) {
-            const uint64_t next = (cur <= UINT64_MAX - add_us) ? (cur + add_us) : UINT64_MAX;
-            if (minor_stall_us_.compare_exchange_weak(
-                    cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                break;
-            }
-        }
+        add_minor_stall_us(cur_epoch_fe, add_us);
     }
 }
 
@@ -1345,7 +1372,13 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         summary.minor_stutters = ((minor_packed >> 40) == ep24_drop)
             ? (minor_packed & 0xFFFFFFFFFFULL)
             : 0ULL;
-        summary.minor_stall_ms = static_cast<double>(minor_stall_us_.load(std::memory_order_relaxed)) / 1000.0;
+        constexpr uint64_t kMinorStallMask = (1ULL << 44) - 1ULL;
+        const uint64_t ep20_snap = static_cast<uint64_t>(snap_epoch & 0xFFFFFU);
+        const uint64_t stall_packed = minor_stall_us_.load(std::memory_order_relaxed);
+        const uint64_t minor_us = ((stall_packed >> 44) == ep20_snap)
+            ? (stall_packed & kMinorStallMask)
+            : 0ULL;
+        summary.minor_stall_ms = static_cast<double>(minor_us) / 1000.0;
         summary.suppressed_transitions = suppressed_transitions_;
         summary.total_triggers = summary.stutters_detected + summary.minor_stutters;
         summary.net_stall_ms = net_stall_ms_;
@@ -1457,7 +1490,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
     return summary;
 }
 
-void SessionBenchmark::clear_attribution_locked() {
+void SessionBenchmark::clear_attribution_locked(uint32_t next_epoch) {
     hypothesis_stats_.clear();
     tag_stats_.clear();
     spike_timestamps_qpc_.clear();
@@ -1467,8 +1500,8 @@ void SessionBenchmark::clear_attribution_locked() {
     stutters_detected_ = 0;
     audio_glitches_detected_ = 0;
     suppressed_transitions_ = 0;
-    minor_stutters_.store(0, std::memory_order_relaxed);
-    minor_stall_us_.store(0, std::memory_order_relaxed);
+    minor_stutters_.store(static_cast<uint64_t>(next_epoch & 0xFFFFFFU) << 40, std::memory_order_release);
+    minor_stall_us_.store(static_cast<uint64_t>(next_epoch & 0xFFFFFU) << 44, std::memory_order_release);
     net_stall_ms_ = 0.0;
     attributed_stall_ms_ = 0.0;
     worst_stutter_ms_ = 0.0;
@@ -1512,12 +1545,15 @@ void SessionBenchmark::update_pacing_telemetry(
     }
     const uint64_t cur_state = target_state_.load(std::memory_order_acquire);
     const uint32_t target_pid = benchmark_detail::unpack_pid(cur_state);
-    if (target_pid != 0 &&
-        target_ever_focused_.load(std::memory_order_acquire) &&
-        !target_is_foreground_.load(std::memory_order_acquire)) {
-        return;
-    }
     const uint32_t cur_epoch = benchmark_detail::unpack_epoch(cur_state);
+    if (target_pid != 0) {
+        const uint64_t fg = fg_state_.load(std::memory_order_acquire);
+        if (static_cast<uint32_t>(fg >> 32) == cur_epoch &&
+            (fg & FG_BIT_EVER_FOCUSED) != 0 &&
+            (fg & FG_BIT_IS_FG) == 0) {
+            return;
+        }
+    }
     const uint64_t seq = telemetry_seq_.load(std::memory_order_relaxed);
     telemetry_seq_.store(seq + 1, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
@@ -1565,19 +1601,13 @@ void SessionBenchmark::retarget(uint32_t new_pid) {
     const uint32_t next_epoch = cur_epoch + 1;
     const uint64_t new_state = benchmark_detail::pack_target_state(new_pid, next_epoch);
 
-    clear_attribution_locked();
+    clear_attribution_locked(next_epoch);
     has_live_telemetry_.store(false, std::memory_order_release);
-    target_is_foreground_.store(true, std::memory_order_release);
-    target_ever_focused_.store(false, std::memory_order_release);
-    dropped_pause_frames_.store(0, std::memory_order_relaxed);
+    fg_state_.store(pack_fg_state(next_epoch, true, false), std::memory_order_release);
+    dropped_pause_frames_.store(static_cast<uint64_t>(next_epoch & 0xFFFFFFU) << 40, std::memory_order_release);
+    session_end_tick_ms_.store(static_cast<uint64_t>(next_epoch & 0x3FFFFFU) << 42, std::memory_order_release);
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
-    if (benchmark_detail::unpack_pid(cur_state) != new_pid) {
-        // Re-clear after publishing new_pid to close stale-PID set_target_foreground() window
-        target_is_foreground_.store(true, std::memory_order_release);
-        target_ever_focused_.store(false, std::memory_order_release);
-    }
-    session_end_tick_ms_.store(0, std::memory_order_release);
 }
 
 void SessionBenchmark::reset() {
@@ -1590,18 +1620,17 @@ void SessionBenchmark::reset() {
     const uint32_t next_epoch = cur_epoch + 1;
     const uint64_t new_state = benchmark_detail::pack_target_state(cur_pid, next_epoch);
 
-    clear_attribution_locked();
+    clear_attribution_locked(next_epoch);
     has_live_telemetry_.store(false, std::memory_order_release);
-    target_is_foreground_.store(true, std::memory_order_release);
-    target_ever_focused_.store(false, std::memory_order_release);
-    dropped_pause_frames_.store(0, std::memory_order_relaxed);
+    fg_state_.store(pack_fg_state(next_epoch, true, false), std::memory_order_release);
+    dropped_pause_frames_.store(static_cast<uint64_t>(next_epoch & 0xFFFFFFU) << 40, std::memory_order_release);
+    session_end_tick_ms_.store(static_cast<uint64_t>(next_epoch & 0x3FFFFFU) << 42, std::memory_order_release);
     // D-2: Updating epoch_start_head_ before target_state_ guarantees that any producer
     // reading the old epoch and claiming a ticket >= epoch_start_head_ publishes with the old
     // epoch and is safely excluded by the reader's epoch filter. Both reset() and retarget()
     // are serialized under summary_mutex_, eliminating any concurrent reset races.
     epoch_start_head_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
     target_state_.store(new_state, std::memory_order_release);
-    session_end_tick_ms_.store(0, std::memory_order_release);
 }
 
 } // namespace stuttometer

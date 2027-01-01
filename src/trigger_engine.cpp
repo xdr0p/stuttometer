@@ -160,8 +160,10 @@ TriggerEngine::TriggerEngine(const TriggerConfig& config, uint64_t qpc_freq)
 void TriggerEngine::set_target_foreground(
     bool is_fg, bool latch_ever_focused, uint32_t expected_pid
 ) noexcept {
+    acquire_spinlock(target_transition_lock_);
     const uint32_t cur_pid = active_target_pid();
     if (expected_pid != 0 && cur_pid != expected_pid) {
+        target_transition_lock_.clear(std::memory_order_release);
         return;
     }
     if (is_fg && latch_ever_focused) {
@@ -178,6 +180,7 @@ void TriggerEngine::set_target_foreground(
         }
         target_is_foreground_.store(is_fg, std::memory_order_release);
     }
+    target_transition_lock_.clear(std::memory_order_release);
 }
 
 void TriggerEngine::on_target_changed(uint32_t new_pid, uint64_t attach_qpc) noexcept {
@@ -185,8 +188,7 @@ void TriggerEngine::on_target_changed(uint32_t new_pid, uint64_t attach_qpc) noe
     if (last_target_pid_.exchange(new_pid, std::memory_order_acq_rel) == new_pid) {
         return;
     }
-    dxgi_observed_for_target_.store(false, std::memory_order_release);
-    last_dxgi_timestamp_qpc_.store(0, std::memory_order_release);
+    target_change_epoch_.fetch_add(1, std::memory_order_release);
     target_attach_qpc_.store((attach_qpc != 0) ? attach_qpc : get_current_qpc(), std::memory_order_release);
     target_is_foreground_.store(true, std::memory_order_release);
     target_ever_focused_.store(false, std::memory_order_release);
@@ -489,17 +491,15 @@ bool TriggerEngine::on_dxgi_present(uint32_t pid, uint32_t tid, double duration_
     if (!std::isfinite(duration_ms) || duration_ms <= 0.0) {
         return false;
     }
+    const uint64_t obs_epoch = target_change_epoch_.load(std::memory_order_acquire);
     if (!should_trigger_on_process(pid)) {
         return false;
     }
 
-    // Universal DXGI observation latch (CLI + GUI):
-    // Unconditionally latch user-mode DXGI activity for the target process to coordinate
-    // with kernel-level presentation tracking and suppress false-positive kernel stalls.
-    dxgi_observed_for_target_.store(true, std::memory_order_release);
-    last_dxgi_timestamp_qpc_.store(timestamp_qpc, std::memory_order_release);
+    // Per-PID + target-change-epoch DXGI observation cache (user_consumer_thread_ only):
+    // Prevents cross-PID stale latching across target retargeting and same-PID detach/reattach.
     if (pid != 0) {
-        dxgi_pid_timestamps_.insert(static_cast<uint64_t>(pid), timestamp_qpc);
+        dxgi_pid_timestamps_.insert(static_cast<uint64_t>(pid), DxgiPidObservation{ timestamp_qpc, obs_epoch });
     }
 
     SessionBenchmark* sink = benchmark_sink_.load(std::memory_order_acquire);
@@ -665,19 +665,19 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
     }
 
     // Concurrency-safe per-PID DXGI staleness & benchmark gate (C2-11):
-    // In targeted-PID mode, use the target latch/timestamp; in Monitor-All mode (target_pid == 0),
-    // look up per-PID DXGI timestamps so background DXGI apps do not suppress non-DXGI games.
+    // Always look up per-PID DXGI observations in dxgi_pid_timestamps_; in targeted-PID mode,
+    // also require target_change_epoch to match so stale observations never leak across retargeting.
+    const uint64_t cur_change_epoch = target_change_epoch_.load(std::memory_order_acquire);
     const uint32_t target_pid = active_target_pid();
     uint64_t last_dxgi = 0;
     bool dxgi_observed = false;
-    if (target_pid != 0) {
-        last_dxgi = last_dxgi_timestamp_qpc_.load(std::memory_order_acquire);
-        dxgi_observed = dxgi_observed_for_target_.load(std::memory_order_acquire);
-    } else if (pid != 0) {
-        uint64_t pid_dxgi_ts = 0;
-        if (dxgi_pid_timestamps_.lookup(static_cast<uint64_t>(pid), pid_dxgi_ts)) {
-            last_dxgi = pid_dxgi_ts;
-            dxgi_observed = true;
+    if (pid != 0) {
+        DxgiPidObservation obs{};
+        if (dxgi_pid_timestamps_.lookup(static_cast<uint64_t>(pid), obs)) {
+            if (target_pid == 0 || obs.target_change_epoch == cur_change_epoch) {
+                last_dxgi = obs.last_qpc;
+                dxgi_observed = true;
+            }
         }
     }
 
@@ -1127,6 +1127,14 @@ bool TriggerEngine::try_detach_pid(uint32_t pid) noexcept {
     on_target_changed(0);
     target_transition_lock_.clear(std::memory_order_release);
     return true;
+}
+
+void TriggerEngine::get_target_snapshot(uint32_t& out_pid, uint64_t& out_epoch) const noexcept {
+    acquire_spinlock(target_transition_lock_);
+    const uint64_t state = target_state_.load(std::memory_order_acquire);
+    out_pid = static_cast<uint32_t>(state >> 32);
+    out_epoch = target_transition_epoch_.load(std::memory_order_acquire);
+    target_transition_lock_.clear(std::memory_order_release);
 }
 
 void TriggerEngine::update_target_pid_and_name(

@@ -27,6 +27,7 @@ struct WatcherCallbacks {
     uint32_t (*get_active_pid)(void* user_data) = nullptr;
     bool     (*confirm_attach)(uint32_t pid, void* user_data) = nullptr;
     uint64_t (*get_transition_epoch)(void* user_data) = nullptr;
+    void     (*get_target_snapshot)(uint32_t& out_pid, uint64_t& out_epoch, void* user_data) = nullptr;
 
     // Notification callbacks (for logging)
     // Note: 'name' is a view into target_process_ which persists for the watcher's lifetime.

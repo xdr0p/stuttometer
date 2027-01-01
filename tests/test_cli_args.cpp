@@ -2578,6 +2578,113 @@ static void test_phase2_process_watcher_hardening() {
         }
     }
 
+    // Audit Finding 2: Atomic get_target_snapshot + confirm_attach defense-in-depth
+    {
+        // Case A: confirm_attach returns false (target exited right after snapshot)
+        // -> must route through try_detach, emit on_detach_success, reset attached_pid_ to 0.
+        struct ExitCtx {
+            std::atomic<uint32_t> snap_pid{4242};
+            std::atomic<uint64_t> snap_epoch{1};
+            std::atomic<int> confirm_calls{0};
+            std::atomic<int> detach_calls{0};
+            std::atomic<int> on_detach_calls{0};
+            std::atomic<int> on_attach_calls{0};
+        } exit_ctx;
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &exit_ctx;
+        cb.is_waiting = [](void*) -> bool { return true; };
+        cb.get_target_snapshot = [](uint32_t& out_pid, uint64_t& out_epoch, void* ud) {
+            auto* c = static_cast<ExitCtx*>(ud);
+            out_pid = c->snap_pid.load(std::memory_order_acquire);
+            out_epoch = c->snap_epoch.load(std::memory_order_acquire);
+        };
+        cb.confirm_attach = [](uint32_t, void* ud) -> bool {
+            static_cast<ExitCtx*>(ud)->confirm_calls.fetch_add(1, std::memory_order_relaxed);
+            return false; // Simulated exit right after snapshot
+        };
+        cb.try_detach = [](uint32_t pid, void* ud) -> bool {
+            auto* c = static_cast<ExitCtx*>(ud);
+            STUTTO_ASSERT(pid == 4242);
+            c->detach_calls.fetch_add(1, std::memory_order_relaxed);
+            c->snap_pid.store(0, std::memory_order_release);
+            c->snap_epoch.fetch_add(1, std::memory_order_release);
+            return true;
+        };
+        cb.on_detach_success = [](uint32_t, std::string_view, void* ud) {
+            static_cast<ExitCtx*>(ud)->on_detach_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+        cb.on_attach_success = [](uint32_t, std::string_view, void* ud) {
+            static_cast<ExitCtx*>(ud)->on_attach_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("nonexistent_stutto_test_proc_xyz.exe", cb, true, 4242);
+        // Trigger epoch change while snapshot still reports 4242
+        exit_ctx.snap_epoch.store(2, std::memory_order_release);
+        wait_for_polls(watcher, 2);
+        watcher.stop();
+        STUTTO_ASSERT(exit_ctx.confirm_calls.load() == 1);
+        STUTTO_ASSERT(exit_ctx.detach_calls.load() == 1);
+        STUTTO_ASSERT(exit_ctx.on_detach_calls.load() == 1);
+        STUTTO_ASSERT(exit_ctx.on_attach_calls.load() == 0);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == 0);
+    }
+
+    {
+        // Case B: Same-PID Stop(P)->Start(P) with get_target_snapshot + confirm_attach returning true
+        // -> confirm_attach runs ONCE (no double invocation), on_detach_success + on_attach_success fire,
+        //    attached_pid_ remains P, and try_detach is NOT called on the live new instance.
+        const uint32_t self_pid = static_cast<uint32_t>(GetCurrentProcessId());
+        struct RestartCtx {
+            std::atomic<uint32_t> snap_pid{0};
+            std::atomic<uint64_t> snap_epoch{1};
+            std::atomic<uint32_t> expected_pid{0};
+            std::atomic<int> confirm_calls{0};
+            std::atomic<int> detach_calls{0};
+            std::atomic<int> on_detach_calls{0};
+            std::atomic<int> on_attach_calls{0};
+        } restart_ctx;
+        restart_ctx.snap_pid.store(self_pid, std::memory_order_release);
+        restart_ctx.expected_pid.store(self_pid, std::memory_order_release);
+
+        stuttometer::WatcherCallbacks cb{};
+        cb.user_data = &restart_ctx;
+        cb.is_waiting = [](void*) -> bool { return true; };
+        cb.get_target_snapshot = [](uint32_t& out_pid, uint64_t& out_epoch, void* ud) {
+            auto* c = static_cast<RestartCtx*>(ud);
+            out_pid = c->snap_pid.load(std::memory_order_acquire);
+            out_epoch = c->snap_epoch.load(std::memory_order_acquire);
+        };
+        cb.confirm_attach = [](uint32_t pid, void* ud) -> bool {
+            auto* c = static_cast<RestartCtx*>(ud);
+            STUTTO_ASSERT(pid == c->expected_pid.load(std::memory_order_relaxed));
+            c->confirm_calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        };
+        cb.try_detach = [](uint32_t, void* ud) -> bool {
+            static_cast<RestartCtx*>(ud)->detach_calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        };
+        cb.on_detach_success = [](uint32_t, std::string_view, void* ud) {
+            static_cast<RestartCtx*>(ud)->on_detach_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+        cb.on_attach_success = [](uint32_t, std::string_view, void* ud) {
+            static_cast<RestartCtx*>(ud)->on_attach_calls.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        stuttometer::ProcessWatcher watcher;
+        watcher.start("test_cli_args.exe", cb, true, self_pid);
+        restart_ctx.snap_epoch.store(2, std::memory_order_release);
+        wait_for_polls(watcher, 2);
+        STUTTO_ASSERT(watcher.attached_pid_for_test() == self_pid);
+        watcher.stop();
+        STUTTO_ASSERT(restart_ctx.confirm_calls.load() == 1);
+        STUTTO_ASSERT(restart_ctx.detach_calls.load() == 0);
+        STUTTO_ASSERT(restart_ctx.on_detach_calls.load() == 1);
+        STUTTO_ASSERT(restart_ctx.on_attach_calls.load() == 1);
+    }
+
     std::cout << "  -> Phase 2 ProcessWatcher hardening PASSED.\n";
 }
 

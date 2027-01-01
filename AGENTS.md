@@ -80,7 +80,7 @@ This document defines standing invariants and operational constraints for automa
 - **Single Phase per Turn:** Execute exactly one logical phase per turn. Once the phase is implemented, stop immediately, report the changes, and wait for confirmation before proceeding to subsequent phases.
 - **Final Plan Checkup Stage:** After the last execution phase and a passing CTest run, verify execution against the approved plan before wrapping up:
   1. Run `git diff --stat` and check every changed file against the approved plan, explicitly noting any missed items, extra edits, or unrelated pre-existing dirty files.
-  2. When the user requests an external/online final review, export a scoped diff of only the planned files to `scratch/<topic>_diff.txt` via `git diff --output=scratch/<topic>_diff.txt -- <files>` (otherwise report the checkup directly in chat).
+  2. Always export a scoped diff of only the planned files to `scratch/<topic>_diff.txt` via `git diff --output=scratch/<topic>_diff.txt -- <files>` (in addition to reporting the checkup in chat) so it is ready for external/online final review.
   3. Do not leave temporary `scratch/` review files staged for commit.
 
 ### 3. Verification & Context Hygiene

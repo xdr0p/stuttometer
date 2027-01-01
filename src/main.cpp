@@ -499,6 +499,9 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
             callbacks.get_transition_epoch = [](void* ud) -> uint64_t {
                 return static_cast<stuttometer::TriggerEngine*>(ud)->target_transition_epoch();
             };
+            callbacks.get_target_snapshot = [](uint32_t& out_pid, uint64_t& out_epoch, void* ud) {
+                static_cast<stuttometer::TriggerEngine*>(ud)->get_target_snapshot(out_pid, out_epoch);
+            };
             static std::atomic<bool> s_cli_present_manual{false};
             static std::atomic<bool> s_cli_redact{false};
             s_cli_present_manual.store(config.present_threshold_manual, std::memory_order_release);

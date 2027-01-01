@@ -298,6 +298,16 @@ WatcherCallbacks GuiController::make_watcher_callbacks() {
         std::lock_guard<std::mutex> lock(self->trigger_engine_mutex_);
         return self->active_trigger_engine_ ? self->active_trigger_engine_->target_transition_epoch() : 0;
     };
+    cb.get_target_snapshot = [](uint32_t& out_pid, uint64_t& out_epoch, void* ud) {
+        auto* self = static_cast<GuiController*>(ud);
+        std::lock_guard<std::mutex> lock(self->trigger_engine_mutex_);
+        if (self->active_trigger_engine_) {
+            self->active_trigger_engine_->get_target_snapshot(out_pid, out_epoch);
+        } else {
+            out_pid = 0;
+            out_epoch = 0;
+        }
+    };
     cb.on_attach_success = [](uint32_t pid, std::string_view name, void* ud) {
         auto* self = static_cast<GuiController*>(ud);
         self->refresh_display_timing_for_pid(pid);

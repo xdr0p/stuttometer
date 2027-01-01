@@ -2371,7 +2371,71 @@ int main() {
             std::cout << "  -> HIGH_REFRESH configured_warn_ratio parity PASSED.\n";
         }
 
-        std::cout << "\nAll 49 Session Benchmark tests PASSED successfully!\n";
+        {
+            std::cout << "[TEST] Audit Finding 3 & 6b: minor_stall_us_ epoch isolation, saturation & fg_state_...\n";
+            // 1. Saturation / underflow guard on huge finite durations (1e20 ms)
+            {
+                stuttometer::SessionBenchmark bench(10000000ULL);
+                bench.retarget(7001);
+                bench.ingest_filtered_event(7001, 1e20, stuttometer::TriggerReason::RELATIVE_SPIKE);
+                const auto s1 = bench.get_summary(false);
+                constexpr double kMaxMinorStallMs = static_cast<double>((1ULL << 44) - 1ULL) / 1000.0;
+                STUTTO_ASSERT(s1.minor_stutters == 1);
+                STUTTO_ASSERT(std::abs(s1.minor_stall_ms - kMaxMinorStallMs) < 1.0);
+
+                bench.reset();
+                const auto s2 = bench.get_summary(false);
+                STUTTO_ASSERT(s2.minor_stutters == 0);
+                STUTTO_ASSERT(s2.minor_stall_ms == 0.0);
+            }
+
+            // 2. Concurrent ingest_filtered_event() vs reset()/retarget(): no cross-epoch leak
+            {
+                stuttometer::SessionBenchmark bench(10000000ULL);
+                bench.retarget(7002);
+                std::atomic<bool> stop{false};
+                std::thread writer([&]() {
+                    while (!stop.load(std::memory_order_relaxed)) {
+                        bench.ingest_filtered_event(7002, 25.0, stuttometer::TriggerReason::RELATIVE_SPIKE);
+                    }
+                });
+                for (int i = 0; i < 40; ++i) {
+                    bench.retarget((i % 2 == 0) ? 7003 : 7002);
+                    const auto s = bench.get_summary(false);
+                    if (s.minor_stutters == 0) {
+                        STUTTO_ASSERT(s.minor_stall_ms == 0.0);
+                    }
+                }
+                stop.store(true, std::memory_order_relaxed);
+                writer.join();
+
+                // After quiescence + retarget to a fresh PID with zero events, both MUST be 0
+                bench.retarget(7004);
+                const auto s_clean = bench.get_summary(false);
+                STUTTO_ASSERT(s_clean.minor_stutters == 0);
+                STUTTO_ASSERT(s_clean.minor_stall_ms == 0.0);
+            }
+
+            // 3. set_target_foreground(true, true, old_pid) racing against retarget(new_pid)
+            {
+                stuttometer::SessionBenchmark bench(10000000ULL);
+                bench.retarget(8001);
+                bench.set_target_foreground(true, true, 8001);
+                // Retarget resets fg_state_ to (next_epoch, is_fg=true, ever_focused=false)
+                bench.retarget(8002);
+                // Stale call for old PID must be ignored
+                bench.set_target_foreground(true, true, 8001);
+                // Dropping foreground before 8002 was ever focused must NOT suppress filtered events
+                bench.set_target_foreground(false, false, 8002);
+                bench.ingest_filtered_event(8002, 12.0, stuttometer::TriggerReason::RELATIVE_SPIKE);
+                const auto s = bench.get_summary(false);
+                STUTTO_ASSERT(s.minor_stutters == 1);
+                STUTTO_ASSERT(std::abs(s.minor_stall_ms - 12.0) < 0.01);
+            }
+            std::cout << "  -> minor_stall_us_ epoch isolation, saturation & fg_state_ PASSED.\n";
+        }
+
+        std::cout << "\nAll 50 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

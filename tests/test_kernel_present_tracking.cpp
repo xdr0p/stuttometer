@@ -2349,6 +2349,63 @@ static void test_vulkan_judder_bypasses_vblank_floor() {
     std::cout << "  -> Vulkan/OpenGL judder vblank-floor bypass PASSED.\n";
 }
 
+static void test_dxgi_epoch_isolation_and_fg_latch() {
+    std::cout << "[TEST] Audit Findings 5 & 6a: DXGI epoch isolation & TriggerEngine fg latch...\n";
+    constexpr uint64_t QPC_FREQ = 10000000ULL;
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 0; // Start in Monitor-All
+    cfg.enable_kernel_frame_stall = true;
+    cfg.enable_relative_spike = true;
+    cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::STATIC_ONLY;
+    cfg.present_threshold_ms = 20.0;
+    cfg.vblank_interval_ms = 16.666;
+    cfg.kernel_frame_stall_min_missed_vblanks = 1;
+    cfg.cooldown_ms = 0.0;
+
+    stuttometer::TriggerEngine engine(cfg, QPC_FREQ);
+    stuttometer::SessionBenchmark bench(QPC_FREQ);
+    engine.set_benchmark_sink(&bench);
+
+    const uint64_t t0 = stuttometer::get_current_qpc();
+    // 1. DXGI present from pid_A while in Monitor-All
+    (void)engine.on_dxgi_present(1111, 10, 16.0, t0, 1001, 0);
+
+    // 2. Retarget to Vulkan pid_B (never emits DXGI presents)
+    engine.update_target_pid(2222, false);
+    bench.retarget(2222);
+
+    // Kernel frame stall > 1s after attach MUST still ingest into SessionBenchmark (not suppressed by pid_A)
+    const uint64_t t_after = stuttometer::get_current_qpc() + QPC_FREQ * 2ULL;
+    (void)engine.on_kernel_frame_stall(2222, 20, 40.0, t_after, 2002, 0);
+    STUTTO_ASSERT(bench.get_summary(false).total_frames == 1);
+
+    // 3. Same-PID detach + reattach invalidates stale DXGI observation via target_change_epoch_
+    engine.update_target_pid_and_name(3333, "game.exe", false);
+    bench.retarget(3333);
+    (void)engine.on_dxgi_present(3333, 30, 16.0, t_after, 3003, 0);
+    STUTTO_ASSERT(engine.try_detach_pid(3333));
+    STUTTO_ASSERT(engine.try_attach_pid(3333));
+    bench.retarget(3333);
+    // Use timestamp > 1s after attach; stale DXGI observation from prior epoch must NOT suppress ingestion
+    const uint64_t t_reattach = stuttometer::get_current_qpc() + QPC_FREQ * 2ULL;
+    (void)engine.on_kernel_frame_stall(3333, 30, 40.0, t_reattach, 3003, 0);
+    STUTTO_ASSERT(bench.get_summary(false).total_frames == 1);
+
+    // 4. Stale set_target_foreground(true, true, old_pid) after retarget must not latch ever_focused on new_pid
+    {
+        stuttometer::TriggerEngine engine_fg(cfg, QPC_FREQ);
+        engine_fg.update_target_pid(3333, false);
+        engine_fg.set_target_foreground(true, true, 3333);
+        engine_fg.update_target_pid(4444, false);
+        engine_fg.set_target_foreground(true, true, 3333); // stale PID -> ignored
+        engine_fg.set_target_foreground(false, false, 4444); // never focused -> must NOT suppress triggers
+        const uint64_t t_fg = stuttometer::get_current_qpc() + QPC_FREQ * 3ULL;
+        STUTTO_ASSERT(engine_fg.on_dxgi_present(4444, 40, 50.0, t_fg, 4004, 0));
+    }
+
+    std::cout << "  -> DXGI epoch isolation & TriggerEngine fg latch PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Kernel Present & GPU Tracking Tests ===\n";
     try {
@@ -2389,6 +2446,7 @@ int main() {
         test_dxgkrnl_mmioflip_pid0_and_sentinel_filtered();
         test_monitor_all_cross_pid_gpu_upgrade_isolation();
         test_vulkan_judder_bypasses_vblank_floor();
+        test_dxgi_epoch_isolation_and_fg_latch();
         std::cout << ">>> All Kernel Present & GPU Tracking tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

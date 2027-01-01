@@ -84,7 +84,14 @@ void ProcessWatcher::start(std::string target_process, WatcherCallbacks callback
     target_process_ = std::move(target_process);
     exact_match_only_ = exact_match_only;
     attached_pid_.store(initial_attached_pid, std::memory_order_release);
-    attached_epoch_ = callbacks.get_transition_epoch ? callbacks.get_transition_epoch(callbacks.user_data) : 0;
+    if (callbacks.get_target_snapshot) {
+        uint32_t ignored_pid = 0;
+        uint64_t init_epoch = 0;
+        callbacks.get_target_snapshot(ignored_pid, init_epoch, callbacks.user_data);
+        attached_epoch_ = init_epoch;
+    } else {
+        attached_epoch_ = callbacks.get_transition_epoch ? callbacks.get_transition_epoch(callbacks.user_data) : 0;
+    }
     stop_flag_.store(false, std::memory_order_release);
     is_running_.store(true, std::memory_order_release);
     worker_thread_ = std::thread(&ProcessWatcher::worker_loop, this, callbacks);
@@ -248,54 +255,93 @@ void ProcessWatcher::worker_loop(WatcherCallbacks callbacks) {
         // Reconcile local attached_pid_ against TriggerEngine's live active PID on every poll,
         // routing ETW-won transitions through the idempotent transition callbacks.
         uint32_t just_detached_pid = 0;
-        if (callbacks.get_active_pid) {
-            const uint32_t engine_pid = callbacks.get_active_pid(callbacks.user_data);
-            const uint64_t engine_epoch = callbacks.get_transition_epoch
-                ? callbacks.get_transition_epoch(callbacks.user_data)
-                : 0;
+        if (callbacks.get_target_snapshot || callbacks.get_active_pid) {
+            uint32_t engine_pid = 0;
+            uint64_t engine_epoch = 0;
+            bool has_epoch = false;
+            if (callbacks.get_target_snapshot) {
+                callbacks.get_target_snapshot(engine_pid, engine_epoch, callbacks.user_data);
+                has_epoch = true;
+            } else {
+                engine_pid = callbacks.get_active_pid(callbacks.user_data);
+                if (callbacks.get_transition_epoch) {
+                    engine_epoch = callbacks.get_transition_epoch(callbacks.user_data);
+                    has_epoch = true;
+                }
+            }
             const uint32_t current_attached = attached_pid_.load(std::memory_order_relaxed);
-            const bool has_epoch = (callbacks.get_transition_epoch != nullptr);
             const bool epoch_changed = has_epoch && (engine_epoch != attached_epoch_);
 
             if (engine_pid != current_attached || (current_attached != 0 && epoch_changed)) {
-                bool detached_ok = (current_attached == 0);
-                if (current_attached != 0) {
-                    if (engine_pid == current_attached && epoch_changed) {
-                        // Same-PID Stop(P)->Start(P) detected via transition epoch:
-                        // notify detach without tearing down the live new instance of P.
-                        detached_ok = true;
-                    } else {
-                        detached_ok = callbacks.try_detach &&
-                                      callbacks.try_detach(current_attached, callbacks.user_data);
-                        if (!detached_ok && epoch_changed && (engine_pid == 0 || engine_pid != current_attached)) {
-                            // Engine already transitioned away from current_attached and detach ring overflowed;
-                            // recover via monotonic transition epoch without livelocking.
-                            detached_ok = true;
-                        }
-                    }
-                    if (detached_ok) {
-                        attached_pid_.store(0, std::memory_order_release);
-                        just_detached_pid = current_attached;
+                if (current_attached != 0 && engine_pid == current_attached && epoch_changed && callbacks.confirm_attach) {
+                    if (callbacks.confirm_attach(engine_pid, callbacks.user_data)) {
+                        // Confirmed new live instance of same PID P: do not set just_detached_pid
+                        // and do not run the trailing detach/attach path.
+                        attached_pid_.store(engine_pid, std::memory_order_release);
+                        attached_epoch_ = engine_epoch;
                         if (callbacks.on_detach_success) {
                             callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
-                        }
-                    }
-                }
-                if (detached_ok && engine_pid != 0) {
-                    const bool attached_ok = callbacks.confirm_attach
-                        ? callbacks.confirm_attach(engine_pid, callbacks.user_data)
-                        : (callbacks.try_attach && callbacks.try_attach(engine_pid, callbacks.user_data));
-                    if (attached_ok) {
-                        attached_pid_.store(engine_pid, std::memory_order_release);
-                        if (has_epoch) {
-                            attached_epoch_ = engine_epoch;
                         }
                         if (callbacks.on_attach_success) {
                             callbacks.on_attach_success(engine_pid, name_view, callbacks.user_data);
                         }
+                    } else if (callbacks.try_detach &&
+                               callbacks.try_detach(current_attached, callbacks.user_data)) {
+                        // P exited right after snapshot (or legacy torn read): route through try_detach
+                        // so GUI/benchmark detach notifications always fire.
+                        attached_pid_.store(0, std::memory_order_release);
+                        just_detached_pid = current_attached;
+                        uint32_t refreshed_pid = 0;
+                        uint64_t refreshed_epoch = engine_epoch;
+                        if (callbacks.get_target_snapshot) {
+                            callbacks.get_target_snapshot(refreshed_pid, refreshed_epoch, callbacks.user_data);
+                        } else if (callbacks.get_transition_epoch) {
+                            refreshed_epoch = callbacks.get_transition_epoch(callbacks.user_data);
+                        }
+                        attached_epoch_ = refreshed_epoch;
+                        if (callbacks.on_detach_success) {
+                            callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                        }
                     }
-                } else if (detached_ok && has_epoch) {
-                    attached_epoch_ = engine_epoch;
+                } else {
+                    bool detached_ok = (current_attached == 0);
+                    if (current_attached != 0) {
+                        if (engine_pid == current_attached && epoch_changed) {
+                            // Legacy mock without confirm_attach
+                            detached_ok = true;
+                        } else {
+                            detached_ok = callbacks.try_detach &&
+                                          callbacks.try_detach(current_attached, callbacks.user_data);
+                            if (!detached_ok && epoch_changed && (engine_pid == 0 || engine_pid != current_attached)) {
+                                // Engine already transitioned away from current_attached and detach ring overflowed;
+                                // recover via monotonic transition epoch without livelocking.
+                                detached_ok = true;
+                            }
+                        }
+                        if (detached_ok) {
+                            attached_pid_.store(0, std::memory_order_release);
+                            just_detached_pid = current_attached;
+                            if (callbacks.on_detach_success) {
+                                callbacks.on_detach_success(current_attached, name_view, callbacks.user_data);
+                            }
+                        }
+                    }
+                    if (detached_ok && engine_pid != 0) {
+                        const bool attached_ok = callbacks.confirm_attach
+                            ? callbacks.confirm_attach(engine_pid, callbacks.user_data)
+                            : (callbacks.try_attach && callbacks.try_attach(engine_pid, callbacks.user_data));
+                        if (attached_ok) {
+                            attached_pid_.store(engine_pid, std::memory_order_release);
+                            if (has_epoch) {
+                                attached_epoch_ = engine_epoch;
+                            }
+                            if (callbacks.on_attach_success) {
+                                callbacks.on_attach_success(engine_pid, name_view, callbacks.user_data);
+                            }
+                        }
+                    } else if (detached_ok && has_epoch) {
+                        attached_epoch_ = engine_epoch;
+                    }
                 }
             } else if (has_epoch && engine_epoch != attached_epoch_) {
                 attached_epoch_ = engine_epoch;

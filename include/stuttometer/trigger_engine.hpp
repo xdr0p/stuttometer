@@ -197,6 +197,8 @@ public:
         return target_transition_epoch_.load(std::memory_order_acquire);
     }
 
+    void get_target_snapshot(uint32_t& out_pid, uint64_t& out_epoch) const noexcept;
+
     // Confirm-only reconciliation check: returns true strictly when engine is already attached to `pid`.
     // Never mutates waiting -> attached state (prevents dead-PID resurrection).
     bool confirm_attached_pid(uint32_t pid) const noexcept {
@@ -254,8 +256,8 @@ public:
                 : s.last_frame_timestamp_qpc;
             return current_qpc > ts && (current_qpc - ts) > max_age_qpc;
         });
-        dxgi_pid_timestamps_.erase_if([current_qpc, max_age_qpc](const uint64_t& ts) noexcept {
-            return current_qpc > ts && (current_qpc - ts) > max_age_qpc;
+        dxgi_pid_timestamps_.erase_if([current_qpc, max_age_qpc](const DxgiPidObservation& obs) noexcept {
+            return current_qpc > obs.last_qpc && (current_qpc - obs.last_qpc) > max_age_qpc;
         });
     }
 
@@ -439,9 +441,7 @@ private:
     const uint64_t watchdog_qpc_;
 
     std::atomic<SessionBenchmark*> benchmark_sink_{nullptr};
-    // Note: latch is per-TriggerEngine-instance; relies on sink being null in monitor-all (Resolves M-10-4)
-    std::atomic<bool> dxgi_observed_for_target_{false};
-    std::atomic<uint64_t> last_dxgi_timestamp_qpc_{0};
+    std::atomic<uint64_t> target_change_epoch_{0};
     std::atomic<uint64_t> target_attach_qpc_{0};
     std::atomic<uint32_t> last_target_pid_{0};
     std::atomic<bool> has_target_name_{false};
@@ -461,7 +461,7 @@ private:
     // Load-bearing invariant: NEVER hold across user/GUI callbacks, SessionBenchmark mutexes,
     // or blocking Win32 calls. Hot-path readers (should_trigger_on_process, resolve_non_game_target_pid)
     // remain strictly lock-free.
-    std::atomic_flag target_transition_lock_{};
+    mutable std::atomic_flag target_transition_lock_{};
 
     // Indivisible 64-bit atomic target state: High 32-bits = target_pid, Low 32-bits = waiting_for_process flag
     std::atomic<uint64_t> target_state_{0};
@@ -511,9 +511,15 @@ private:
 
     // Stream-level single-threaded LRU set-associative pacing table (user_consumer_thread_ only)
     internal::SetAssociativeCache<RollingFrameStats, 256, 8> pacing_table_;
-    // Per-PID last DXGI presentation QPC for Monitor-All mode staleness & benchmark gating.
+    // Per-PID last DXGI presentation QPC + target_change_epoch for staleness & benchmark gating.
     // Populated in on_dxgi_present (pid != 0), lazily evicted on user_consumer_thread_.
-    internal::SetAssociativeCache<uint64_t, 256, 8> dxgi_pid_timestamps_;
+    struct DxgiPidObservation {
+        uint64_t last_qpc{0};
+        uint64_t target_change_epoch{0};
+    };
+    static_assert(std::is_trivially_copyable_v<DxgiPidObservation>,
+                  "DxgiPidObservation must be trivially copyable");
+    internal::SetAssociativeCache<DxgiPidObservation, 256, 8> dxgi_pid_timestamps_;
     uint64_t pacing_max_age_qpc_{0};
     uint32_t pacing_evict_frame_counter_{0};
 

@@ -933,7 +933,7 @@ SessionStartResult EtwSessionManager::prewarm_sessions_locked(bool include_kerne
         user_start_error_.store(0, std::memory_order_release);
     } else {
         // Tear down ONLY the unhealthy user session (never touch a healthy kernel session).
-        user_stop_requested_.store(true, std::memory_order_release);
+        user_stop_requested_.store(true, std::memory_order_seq_cst);
         if (stop_trace_session_handle(user_session_handle_) != ERROR_SUCCESS) {
             close_trace_consumer_handle(user_trace_handle_);
         }
@@ -990,7 +990,7 @@ SessionStartResult EtwSessionManager::prewarm_sessions_locked(bool include_kerne
     if (!include_kernel) {
         if (!capturing_.load(std::memory_order_acquire) &&
             (kernel_session_handle_.load(std::memory_order_acquire) != 0 || kernel_consumer_thread_.joinable())) {
-            kernel_stop_requested_.store(true, std::memory_order_release);
+            kernel_stop_requested_.store(true, std::memory_order_seq_cst);
             if (stop_trace_session_handle(kernel_session_handle_) != ERROR_SUCCESS) {
                 close_trace_consumer_handle(kernel_trace_handle_);
             }
@@ -1011,7 +1011,7 @@ SessionStartResult EtwSessionManager::prewarm_sessions_locked(bool include_kerne
     } else if (kernel_healthy) {
         kernel_start_error_.store(0, std::memory_order_release);
     } else {
-        kernel_stop_requested_.store(true, std::memory_order_release);
+        kernel_stop_requested_.store(true, std::memory_order_seq_cst);
         if (stop_trace_session_handle(kernel_session_handle_) != ERROR_SUCCESS) {
             close_trace_consumer_handle(kernel_trace_handle_);
         }
@@ -1387,7 +1387,7 @@ void EtwSessionManager::end_capture_locked() noexcept {
     // 6. Never hold legacy NT Kernel Logger (slot 0, a global singleton that would block other
     // profilers like WPA/xperf/PresentMon) or Win10 on-demand kernel logger idle between captures.
     if (kernel_is_legacy_fallback_ || kernel_started_on_demand_) {
-        kernel_stop_requested_.store(true, std::memory_order_release);
+        kernel_stop_requested_.store(true, std::memory_order_seq_cst);
         if (stop_trace_session_handle(kernel_session_handle_) != ERROR_SUCCESS) {
             close_trace_consumer_handle(kernel_trace_handle_);
         }
@@ -1428,9 +1428,9 @@ bool EtwSessionManager::shutdown_sessions_if_idle() noexcept {
 void EtwSessionManager::shutdown_sessions_locked() noexcept {
     end_capture_locked();
 
-    running_.store(false, std::memory_order_release);
-    user_stop_requested_.store(true, std::memory_order_release);
-    kernel_stop_requested_.store(true, std::memory_order_release);
+    running_.store(false, std::memory_order_seq_cst);
+    user_stop_requested_.store(true, std::memory_order_seq_cst);
+    kernel_stop_requested_.store(true, std::memory_order_seq_cst);
 
     if (stop_trace_session_handle(user_session_handle_) != ERROR_SUCCESS) {
         close_trace_consumer_handle(user_trace_handle_);
@@ -1508,10 +1508,10 @@ SessionStartResult EtwSessionManager::start() {
         void commit() noexcept { active = false; }
         ~StartRollbackGuard() noexcept {
             if (!active || !self) return;
-            self->running_.store(false, std::memory_order_release);
+            self->running_.store(false, std::memory_order_seq_cst);
             self->flush_stop_requested_.store(true, std::memory_order_release);
-            self->user_stop_requested_.store(true, std::memory_order_release);
-            self->kernel_stop_requested_.store(true, std::memory_order_release);
+            self->user_stop_requested_.store(true, std::memory_order_seq_cst);
+            self->kernel_stop_requested_.store(true, std::memory_order_seq_cst);
             {
                 std::lock_guard<std::mutex> cv_lk(self->flush_cv_mutex_);
             }
@@ -1939,20 +1939,20 @@ ULONG EtwSessionManager::stop_trace_session_handle(std::atomic<TRACEHANDLE>& ses
 }
 
 void EtwSessionManager::close_trace_consumer_handle(std::atomic<TRACEHANDLE>& trace_atomic) noexcept {
-    TRACEHANDLE trace = trace_atomic.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel);
+    TRACEHANDLE trace = trace_atomic.exchange(INVALID_PROCESSTRACE_HANDLE, std::memory_order_seq_cst);
     if (trace != 0 && trace != INVALID_PROCESSTRACE_HANDLE) {
         CloseTrace(trace);
     }
 }
 
 void EtwSessionManager::stop_user_session() noexcept {
-    user_stop_requested_.store(true, std::memory_order_release);
+    user_stop_requested_.store(true, std::memory_order_seq_cst);
     stop_trace_session_handle(user_session_handle_);
     close_trace_consumer_handle(user_trace_handle_);
 }
 
 void EtwSessionManager::stop_kernel_session() noexcept {
-    kernel_stop_requested_.store(true, std::memory_order_release);
+    kernel_stop_requested_.store(true, std::memory_order_seq_cst);
     stop_trace_session_handle(kernel_session_handle_);
     close_trace_consumer_handle(kernel_trace_handle_);
 }
@@ -1960,14 +1960,14 @@ void EtwSessionManager::stop_kernel_session() noexcept {
 void EtwSessionManager::stop() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
 
-    running_.store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_seq_cst);
     capturing_.store(false, std::memory_order_seq_cst);
     user_providers_active_.store(false, std::memory_order_release);
     kernel_providers_active_.store(false, std::memory_order_release);
     capture_start_qpc_.store(0, std::memory_order_release);
     flush_stop_requested_.store(true, std::memory_order_release);
-    user_stop_requested_.store(true, std::memory_order_release);
-    kernel_stop_requested_.store(true, std::memory_order_release);
+    user_stop_requested_.store(true, std::memory_order_seq_cst);
+    kernel_stop_requested_.store(true, std::memory_order_seq_cst);
     {
         std::lock_guard<std::mutex> cv_lk(flush_cv_mutex_);
     }
@@ -2418,13 +2418,13 @@ void EtwSessionManager::user_trace_consumer_loop() {
         user_consumer_failed_.store(true, std::memory_order_release);
         return;
     }
-    user_trace_handle_.store(h, std::memory_order_release);
+    user_trace_handle_.store(h, std::memory_order_seq_cst);
 
-    if (!running_.load(std::memory_order_acquire) ||
-        user_stop_requested_.load(std::memory_order_acquire) ||
-        user_trace_handle_.load(std::memory_order_acquire) != h) {
+    if (!running_.load(std::memory_order_seq_cst) ||
+        user_stop_requested_.load(std::memory_order_seq_cst) ||
+        user_trace_handle_.load(std::memory_order_seq_cst) != h) {
         TRACEHANDLE expected = h;
-        if (user_trace_handle_.compare_exchange_strong(expected, INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel)) {
+        if (user_trace_handle_.compare_exchange_strong(expected, INVALID_PROCESSTRACE_HANDLE, std::memory_order_seq_cst)) {
             CloseTrace(h);
         }
         return;
@@ -2459,13 +2459,13 @@ void EtwSessionManager::kernel_trace_consumer_loop() {
         kernel_consumer_failed_.store(true, std::memory_order_release);
         return;
     }
-    kernel_trace_handle_.store(h, std::memory_order_release);
+    kernel_trace_handle_.store(h, std::memory_order_seq_cst);
 
-    if (!running_.load(std::memory_order_acquire) ||
-        kernel_stop_requested_.load(std::memory_order_acquire) ||
-        kernel_trace_handle_.load(std::memory_order_acquire) != h) {
+    if (!running_.load(std::memory_order_seq_cst) ||
+        kernel_stop_requested_.load(std::memory_order_seq_cst) ||
+        kernel_trace_handle_.load(std::memory_order_seq_cst) != h) {
         TRACEHANDLE expected = h;
-        if (kernel_trace_handle_.compare_exchange_strong(expected, INVALID_PROCESSTRACE_HANDLE, std::memory_order_acq_rel)) {
+        if (kernel_trace_handle_.compare_exchange_strong(expected, INVALID_PROCESSTRACE_HANDLE, std::memory_order_seq_cst)) {
             CloseTrace(h);
         }
         return;
