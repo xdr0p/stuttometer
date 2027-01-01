@@ -132,7 +132,8 @@ void copy_session_bundle(HWND hwnd) {
     const bool effective_redact = redact ||
         std::any_of(reports.begin(), reports.end(),
             [](const DiagnosticReport& r) { return r.redacted; });
-    const nlohmann::json config_snapshot = serialize_gui_settings_to_json(g_settings_config, 0, 0, false);
+    nlohmann::json config_snapshot = serialize_gui_settings_to_json(g_settings_config, 0, 0, false);
+    config_snapshot["capture_mode"] = std::string(capture_mode_to_string(summary.effective_capture_mode()));
     std::string json;
     bool ok = SessionBundleExporter::export_session_string(
         json, reports, summary, effective_redact, nullptr, &config_snapshot, &raw_windows
@@ -164,7 +165,8 @@ void export_session_bundle(HWND hwnd) {
         const bool effective_redact = redact ||
             std::any_of(reports.begin(), reports.end(),
                 [](const DiagnosticReport& r) { return r.redacted; });
-        const nlohmann::json config_snapshot = serialize_gui_settings_to_json(g_settings_config, 0, 0, false);
+        nlohmann::json config_snapshot = serialize_gui_settings_to_json(g_settings_config, 0, 0, false);
+        config_snapshot["capture_mode"] = std::string(capture_mode_to_string(summary.effective_capture_mode()));
         const bool ok = SessionBundleExporter::export_session(
             out_path,
             reports,

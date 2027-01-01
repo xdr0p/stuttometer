@@ -26,6 +26,7 @@ struct CorrelateOptions {
     uint32_t dwm_pid{0};
     double correlation_post_ms{-1.0};
     double configured_warn_ratio{0.0};
+    CaptureMode capture_mode{CaptureMode::MONITOR_ALL};
 };
 
 struct CorrelatorThresholds {
@@ -277,6 +278,7 @@ struct DiagnosticReport {
     double hardware_vblank_ms{0.0};
     double configured_warn_ratio{0.0};
     std::string provider_tier{"standard"};
+    CaptureMode capture_mode{CaptureMode::MONITOR_ALL};
     bool redacted{false};
     uint64_t qpc_frequency{0};
 

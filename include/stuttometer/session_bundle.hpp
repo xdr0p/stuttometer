@@ -72,7 +72,11 @@ public:
 
     bool write_report(const DiagnosticReport& report, bool redact = false);
     bool write_summary(const BenchmarkSummary& summary, bool redact = false);
-    bool write_cli_summary(uint64_t reports_total, double duration_ms);
+    bool write_cli_summary(
+        uint64_t reports_total,
+        double duration_ms,
+        CaptureMode capture_mode = CaptureMode::UNSPECIFIED
+    );
 
     void close();
 

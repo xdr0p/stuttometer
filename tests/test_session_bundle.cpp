@@ -809,6 +809,89 @@ static void test_phase7_config_id_remap_and_summary_latch() {
     std::cout << "  -> Phase 7 SessionBundle tests PASSED.\n";
 }
 
+static void test_capture_mode_in_bundle_and_cli_summary() {
+    std::cout << "[TEST] CaptureMode in SessionBundleWriter, redaction exemption, and mixed-mode SessionBundleExporter...\n";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "stutto_test_capture_mode_bundle";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1. SessionBundleWriter header config_snapshot & write_cli_summary
+    {
+        const auto fp = tmp_dir / "cli_waiting_to_targeted.jsonl";
+        stuttometer::SessionBundleWriter w;
+        const nlohmann::json cfg = {
+            {"provider_tier", "standard"},
+            {"capture_mode", "waiting_for_process"}
+        };
+        STUTTO_ASSERT(w.open(fp, cfg, /*redact=*/true));
+        STUTTO_ASSERT(w.write_cli_summary(2, 1234.5, stuttometer::CaptureMode::TARGETED));
+        w.close();
+
+        std::ifstream ifs(fp);
+        std::string hdr_line, sum_line;
+        STUTTO_ASSERT(std::getline(ifs, hdr_line));
+        STUTTO_ASSERT(std::getline(ifs, sum_line));
+        const auto hdr = nlohmann::json::parse(hdr_line);
+        const auto sum = nlohmann::json::parse(sum_line);
+        STUTTO_ASSERT(hdr["config_snapshot"]["capture_mode"] == "waiting_for_process");
+        STUTTO_ASSERT(hdr["config_snapshot"]["provider_tier"] == "standard");
+        STUTTO_ASSERT(sum["capture_mode"] == "targeted");
+    }
+
+    // 2. write_cli_summary omits capture_mode when defaulted (UNSPECIFIED)
+    {
+        const auto fp = tmp_dir / "cli_default_summary.jsonl";
+        stuttometer::SessionBundleWriter w;
+        STUTTO_ASSERT(w.open(fp, nlohmann::json::object(), false));
+        STUTTO_ASSERT(w.write_cli_summary(0, 50.0));
+        w.close();
+
+        std::ifstream ifs(fp);
+        std::string hdr_line, sum_line;
+        STUTTO_ASSERT(std::getline(ifs, hdr_line));
+        STUTTO_ASSERT(std::getline(ifs, sum_line));
+        const auto sum = nlohmann::json::parse(sum_line);
+        STUTTO_ASSERT(!sum.contains("capture_mode"));
+    }
+
+    // 3. SessionBundleExporter preserves mixed-mode per-report capture_mode alongside summary & config_snapshot
+    {
+        stuttometer::DiagnosticReport r_mon{};
+        r_mon.capture_mode = stuttometer::CaptureMode::MONITOR_ALL;
+        r_mon.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        r_mon.trigger.target_pid = 1001;
+
+        stuttometer::DiagnosticReport r_tgt{};
+        r_tgt.capture_mode = stuttometer::CaptureMode::TARGETED;
+        r_tgt.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        r_tgt.trigger.target_pid = 2002;
+
+        std::vector<stuttometer::DiagnosticReport> reports = { r_mon, r_tgt };
+        stuttometer::BenchmarkSummary summary{};
+        summary.capture_mode = stuttometer::CaptureMode::TARGETED;
+        summary.target_pid = 2002;
+        const nlohmann::json cfg_snap = {
+            {"capture_mode", "targeted"},
+            {"provider_tier", "standard"}
+        };
+
+        std::string out_json;
+        STUTTO_ASSERT(stuttometer::SessionBundleExporter::export_session_string(
+            out_json, reports, summary, /*redact=*/true, nullptr, &cfg_snap
+        ));
+        const auto j = nlohmann::json::parse(out_json);
+        STUTTO_ASSERT(j["config_snapshot"]["capture_mode"] == "targeted");
+        STUTTO_ASSERT(j["benchmark_summary"]["capture_mode"] == "targeted");
+        STUTTO_ASSERT(j["reports"].size() == 2);
+        STUTTO_ASSERT(j["reports"][0]["configuration"]["capture_mode"] == "monitor_all");
+        STUTTO_ASSERT(j["reports"][1]["configuration"]["capture_mode"] == "targeted");
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "  -> CaptureMode SessionBundle tests PASSED.\n";
+}
+
 int main() {
     test_writer_header_flush_and_reopen();
     test_writer_redaction_and_cli_summary();
@@ -821,6 +904,7 @@ int main() {
     test_bundle_invalid_utf8_and_atomic_export();
     test_phase5_filename_uniqueness_append_newline_and_annotation_redaction();
     test_phase7_config_id_remap_and_summary_latch();
+    test_capture_mode_in_bundle_and_cli_summary();
     std::cout << "[PASS] All SessionBundle tests passed!\n";
     return 0;
 }

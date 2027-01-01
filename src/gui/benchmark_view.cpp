@@ -537,10 +537,15 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
             SetBkMode(mem_dc, TRANSPARENT);
 
             // Target Process & PID
+            const CaptureMode mode = summary.effective_capture_mode();
             std::wstring w_proc = std::wstring(i18n::tr(i18n::StrId::ProcessAllSystemWide));
-            if (!is_capturing && !has_data && summary.is_monitor_all) {
+            if (!is_capturing && !has_data && mode != CaptureMode::TARGETED) {
                 w_proc = std::wstring(i18n::tr(i18n::StrId::BenchNoActiveSession));
-            } else if (summary.is_monitor_all) {
+            } else if (mode == CaptureMode::WAITING_FOR_PROCESS) {
+                w_proc = !g_armed_target_name.empty()
+                    ? (state->redact ? L"Process_REDACTED" : utf8_to_wide(g_armed_target_name))
+                    : std::wstring(i18n::tr(i18n::StrId::StatusWaitingTarget));
+            } else if (mode == CaptureMode::MONITOR_ALL) {
                 w_proc = std::wstring(i18n::tr(i18n::StrId::ProcessAllSystemWide));
             } else if (!summary.target_process.empty()) {
                 w_proc = utf8_to_wide(summary.target_process);
@@ -571,12 +576,16 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                         });
                     }
                 } else if (is_capturing) {
-                    if (summary.is_monitor_all && g_is_target_waiting && !g_armed_target_name.empty()) {
-                        const std::wstring armed_label = state->redact
-                            ? L"Process_REDACTED"
-                            : utf8_to_wide(g_armed_target_name);
-                        sub_text = i18n::tr_fmt(i18n::StrId::BenchSubWaitingTargetFmt, { armed_label });
-                    } else if (summary.is_monitor_all) {
+                    if (mode == CaptureMode::WAITING_FOR_PROCESS) {
+                        if (!g_armed_target_name.empty()) {
+                            const std::wstring armed_label = state->redact
+                                ? L"Process_REDACTED"
+                                : utf8_to_wide(g_armed_target_name);
+                            sub_text = i18n::tr_fmt(i18n::StrId::BenchSubWaitingTargetFmt, { armed_label });
+                        } else {
+                            sub_text = std::wstring(i18n::tr(i18n::StrId::StatusWaitingTarget));
+                        }
+                    } else if (mode == CaptureMode::MONITOR_ALL) {
                         sub_text = std::wstring(i18n::tr(i18n::StrId::BenchSubActiveSystemWide));
                     } else {
                         sub_text = std::wstring(i18n::tr(i18n::StrId::BenchSubActiveWaitingFrames));
@@ -762,7 +771,12 @@ static LRESULT CALLBACK BenchmarkWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                 SetTextColor(mem_dc, RGB(148, 163, 184));
                 RECT msg_rc = { cadence_rc.left + scale(16), cadence_rc.top + scale(36), cadence_rc.right - scale(16), cadence_rc.top + scale(62) };
                 DrawTextW(mem_dc, i18n::tr(i18n::StrId::BenchCadenceNoTarget).data(), -1, &msg_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            } else if (summary.is_monitor_all) {
+            } else if (mode == CaptureMode::WAITING_FOR_PROCESS) {
+                SelectObject(mem_dc, state->font_regular);
+                SetTextColor(mem_dc, RGB(148, 163, 184));
+                RECT msg_rc = { cadence_rc.left + scale(16), cadence_rc.top + scale(36), cadence_rc.right - scale(16), cadence_rc.top + scale(62) };
+                DrawTextW(mem_dc, i18n::tr(i18n::StrId::BenchCadenceWaitingTarget).data(), -1, &msg_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            } else if (mode == CaptureMode::MONITOR_ALL) {
                 SelectObject(mem_dc, state->font_regular);
                 SetTextColor(mem_dc, RGB(148, 163, 184));
                 RECT msg_rc = { cadence_rc.left + scale(16), cadence_rc.top + scale(36), cadence_rc.right - scale(16), cadence_rc.top + scale(62) };

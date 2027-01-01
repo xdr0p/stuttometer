@@ -54,6 +54,23 @@ enum class TriggerState : uint8_t {
     COOLDOWN        = 4
 };
 
+enum class CaptureMode : uint8_t {
+    MONITOR_ALL         = 0,
+    TARGETED            = 1,
+    WAITING_FOR_PROCESS = 2,
+    UNSPECIFIED         = 3 // Internal default for manual struct construction / optional args
+};
+
+[[nodiscard]] constexpr inline std::string_view capture_mode_to_string(CaptureMode m) noexcept {
+    switch (m) {
+        case CaptureMode::MONITOR_ALL:         return "monitor_all";
+        case CaptureMode::TARGETED:            return "targeted";
+        case CaptureMode::WAITING_FOR_PROCESS: return "waiting_for_process";
+        case CaptureMode::UNSPECIFIED:
+        default:                               return "monitor_all";
+    }
+}
+
 // POD trivially-copyable trigger record with explicit 8-byte alignment ordering
 struct TriggerInfo {
     uint64_t trigger_timestamp_qpc{0};  // offset  0, size 8
@@ -212,6 +229,22 @@ public:
     bool is_target_waiting() const noexcept {
         const uint64_t state = target_state_.load(std::memory_order_acquire);
         return (state & 1ULL) != 0;
+    }
+
+    [[nodiscard]] bool is_targeted_mode() const noexcept {
+        const uint64_t state = target_state_.load(std::memory_order_acquire);
+        const uint32_t pid = static_cast<uint32_t>(state >> 32);
+        const bool waiting = (state & 1ULL) != 0;
+        return pid != 0 || waiting || has_target_name_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] CaptureMode capture_mode() const noexcept {
+        const uint64_t state = target_state_.load(std::memory_order_acquire);
+        const uint32_t pid = static_cast<uint32_t>(state >> 32);
+        const bool waiting = (state & 1ULL) != 0;
+        if (pid != 0) return CaptureMode::TARGETED;
+        if (waiting)  return CaptureMode::WAITING_FOR_PROCESS;
+        return CaptureMode::MONITOR_ALL;
     }
 
     TriggerState current_state() const noexcept { return state_.load(std::memory_order_relaxed); }

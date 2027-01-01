@@ -464,6 +464,14 @@ std::string BenchmarkSummary::to_markdown() const {
     oss << "# Stuttometer Session Benchmark Summary\n\n";
     oss << "- **Target Process:** " << (target_process.empty() ? "N/A" : target_process)
         << " (PID: " << (target_pid == 0 ? "N/A" : std::to_string(target_pid)) << ")\n";
+    const CaptureMode mode = effective_capture_mode();
+    const char* mode_label = "Monitor-All";
+    if (mode == CaptureMode::TARGETED) {
+        mode_label = "Targeted";
+    } else if (mode == CaptureMode::WAITING_FOR_PROCESS) {
+        mode_label = "Waiting for Process";
+    }
+    oss << "- **Capture Mode:** " << mode_label << "\n";
 
     const unsigned total_sec = static_cast<unsigned>(duration_ms / 1000.0);
     const unsigned mins = total_sec / 60;
@@ -528,9 +536,12 @@ std::string BenchmarkSummary::to_markdown() const {
     oss << "## Observed Presentation Cadence\n\n";
     oss << "| Metric | Value |\n";
     oss << "| :--- | :--- |\n";
-    if (is_monitor_all) {
+    if (mode == CaptureMode::MONITOR_ALL) {
         oss << "| Active Profile | N/A (Monitor-All) |\n";
         oss << "| Status | Cadence telemetry unavailable in Monitor-All mode (select a target process) |\n\n";
+    } else if (mode == CaptureMode::WAITING_FOR_PROCESS) {
+        oss << "| Active Profile | " << pacing_profile_to_string(pacing_profile) << " |\n";
+        oss << "| Status | Waiting for target process to launch |\n\n";
     } else if (binding_floor_source == BindingFloorSource::NONE) {
         oss << "| Active Profile | " << pacing_profile_to_string(pacing_profile) << " |\n";
         oss << "| Baseline Cadence | Pending warmup (\u22658 frames) |\n";
@@ -575,6 +586,7 @@ std::string BenchmarkSummary::to_json() const {
     j["schema_version"] = "1.5";
     j["target_process"] = target_process;
     j["target_pid"] = target_pid;
+    j["capture_mode"] = std::string(capture_mode_to_string(effective_capture_mode()));
     j["duration_ms"] = duration_ms;
     j["total_frames"] = total_frames;
     j["stutters_detected"] = stutters_detected;
@@ -1052,6 +1064,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
 
     BenchmarkSummary summary{};
     summary.redacted = redact;
+    const CaptureMode snap_capture_mode = capture_mode_;
 
     const PacingProfile snap_profile = pacing_profile_.load(std::memory_order_relaxed);
     const FrameTriggerMode snap_mode = trigger_mode_.load(std::memory_order_relaxed);
@@ -1105,6 +1118,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
             BenchmarkSummary empty_summary{};
             empty_summary.redacted = redact;
             empty_summary.is_monitor_all = (snap_pid == 0);
+            empty_summary.capture_mode = snap_capture_mode;
             empty_summary.target_pid = redact ? 0 : snap_pid;
             empty_summary.pacing_profile = snap_profile;
             empty_summary.static_floor_ms = calculate_effective_static_threshold(snap_present_threshold);
@@ -1206,6 +1220,7 @@ BenchmarkSummary SessionBenchmark::get_summary(bool redact) const {
         summary.unfocused_frames_excluded = 0;
     }
     summary.is_monitor_all = (snap_pid == 0);
+    summary.capture_mode = snap_capture_mode;
     summary.target_pid = redact ? 0 : snap_pid;
     summary.pacing_profile = snap_profile;
     summary.static_floor_ms = calculate_effective_static_threshold(snap_present_threshold);
@@ -1592,7 +1607,7 @@ void SessionBenchmark::freeze_duration() noexcept {
     }
 }
 
-void SessionBenchmark::retarget(uint32_t new_pid) {
+void SessionBenchmark::retarget(uint32_t new_pid, CaptureMode mode) {
     std::lock_guard<std::mutex> sum_lock(summary_mutex_);
     std::lock_guard<std::mutex> attr_lock(attribution_mutex_);
 
@@ -1600,6 +1615,14 @@ void SessionBenchmark::retarget(uint32_t new_pid) {
     const uint32_t cur_epoch = benchmark_detail::unpack_epoch(cur_state);
     const uint32_t next_epoch = cur_epoch + 1;
     const uint64_t new_state = benchmark_detail::pack_target_state(new_pid, next_epoch);
+
+    if (new_pid != 0) {
+        capture_mode_ = CaptureMode::TARGETED;
+    } else if (mode == CaptureMode::WAITING_FOR_PROCESS) {
+        capture_mode_ = CaptureMode::WAITING_FOR_PROCESS;
+    } else {
+        capture_mode_ = CaptureMode::MONITOR_ALL;
+    }
 
     clear_attribution_locked(next_epoch);
     has_live_telemetry_.store(false, std::memory_order_release);

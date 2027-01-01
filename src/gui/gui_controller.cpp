@@ -529,13 +529,14 @@ void GuiController::update_target_filter(uint32_t pid, const std::string& proces
                 active_trigger_engine_->set_benchmark_sink(nullptr);
             }
             if (session_benchmark_) {
-                session_benchmark_->retarget(0);
+                session_benchmark_->retarget(0, CaptureMode::MONITOR_ALL);
             }
             sync_target_foreground_for_engine(active_trigger_engine_.get(), 0, /*latch_ever_focused=*/false);
         } else {
             // Targeted or waiting mode: Retarget & sync foreground FIRST, then attach sink
             if (session_benchmark_) {
-                session_benchmark_->retarget(pid);
+                const CaptureMode next_mode = (pid != 0) ? CaptureMode::TARGETED : CaptureMode::WAITING_FOR_PROCESS;
+                session_benchmark_->retarget(pid, next_mode);
             }
             sync_target_foreground_for_engine(active_trigger_engine_.get(), pid, /*latch_ever_focused=*/(pid != 0));
             if (active_trigger_engine_) {
@@ -648,11 +649,14 @@ void GuiController::session_worker_loop(GuiConfig config) {
             );
             if (config.target_pid != 0 || !config.target_process_name.empty()) {
                 // Retarget BEFORE attaching sink (Resolves S-10-2); foreground is synced under lock upon publish
-                session_benchmark_->retarget(config.target_pid);
+                const CaptureMode init_mode = (config.target_pid != 0)
+                    ? CaptureMode::TARGETED
+                    : CaptureMode::WAITING_FOR_PROCESS;
+                session_benchmark_->retarget(config.target_pid, init_mode);
                 trigger_engine->set_benchmark_sink(session_benchmark_.get());
             } else {
                 // In monitor-all mode, retarget to 0 so no stale target PID persists from a prior session (sink remains null)
-                session_benchmark_->retarget(0);
+                session_benchmark_->retarget(0, CaptureMode::MONITOR_ALL);
             }
         }
         TriggerEngine* engine_ptr = trigger_engine.get();
@@ -778,9 +782,9 @@ void GuiController::session_worker_loop(GuiConfig config) {
     CorrelationEngine correlator(driver_resolver, thresholds, session_mgr);
 
     // Dedicated background thread for asynchronous process name watcher (zero jitter on trigger loop)
+    uint32_t watch_pid = config.target_pid;
+    std::string watch_name = config.target_process_name;
     {
-        uint32_t watch_pid = config.target_pid;
-        std::string watch_name = config.target_process_name;
         {
             std::lock_guard<std::mutex> tl(trigger_engine_mutex_);
             if (has_desired_target_override_) {
@@ -805,8 +809,15 @@ void GuiController::session_worker_loop(GuiConfig config) {
         } else if (config.auto_save_mode == AutoSaveMode::SESSION_BUNDLE) {
             std::string output_dir_utf8 = utf16_to_utf8(config.output_dir);
             std::replace(output_dir_utf8.begin(), output_dir_utf8.end(), '\\', '/');
+            const CaptureMode initial_bundle_mode =
+                (watch_pid != 0)
+                    ? CaptureMode::TARGETED
+                    : (!watch_name.empty()
+                           ? CaptureMode::WAITING_FOR_PROCESS
+                           : CaptureMode::MONITOR_ALL);
             const nlohmann::json cfg_snap = {
                 {"provider_tier", config.provider_tier},
+                {"capture_mode", capture_mode_to_string(initial_bundle_mode)},
                 {"window_pre_ms", config.window_pre_ms},
                 {"window_post_ms", config.window_post_ms},
                 {"cooldown_ms", config.cooldown_ms},
@@ -965,11 +976,13 @@ void GuiController::session_worker_loop(GuiConfig config) {
 
                 double live_present_thresh = trig_config.present_threshold_ms;
                 double live_vblank_ms = trig_config.vblank_interval_ms;
+                bool live_is_targeted = (trig_config.target_pid != 0 || !trig_config.target_process_name.empty());
                 {
                     std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
                     if (active_trigger_engine_) {
                         live_present_thresh = active_trigger_engine_->present_threshold_ms();
                         live_vblank_ms = active_trigger_engine_->vblank_interval_ms();
+                        live_is_targeted = active_trigger_engine_->is_targeted_mode();
                     }
                 }
 
@@ -985,7 +998,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
                     .dwm_pid = session_mgr->dwm_pid(),
                     .correlation_post_ms = config.window_post_ms,
                     .configured_warn_ratio = resolve_configured_warn_ratio(
-                        trig_config.pacing_profile, trig_config.spike_multiplier)
+                        trig_config.pacing_profile, trig_config.spike_multiplier),
+                    .capture_mode = live_is_targeted ? CaptureMode::TARGETED : CaptureMode::MONITOR_ALL
                 };
 
                 auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
@@ -1066,11 +1080,13 @@ void GuiController::session_worker_loop(GuiConfig config) {
     std::vector<TriggerEngine::FlushedTrigger> flushed_judder;
     double final_present_thresh = trig_config.present_threshold_ms;
     double final_vblank_ms = trig_config.vblank_interval_ms;
+    bool final_is_targeted = (trig_config.target_pid != 0 || !trig_config.target_process_name.empty());
     {
         std::lock_guard<std::mutex> lock(trigger_engine_mutex_);
         if (active_trigger_engine_) {
             final_present_thresh = active_trigger_engine_->present_threshold_ms();
             final_vblank_ms = active_trigger_engine_->vblank_interval_ms();
+            final_is_targeted = active_trigger_engine_->is_targeted_mode();
             active_trigger_engine_->flush_pending_judder_episodes(get_current_qpc(), flushed_judder);
         }
     }
@@ -1106,7 +1122,8 @@ void GuiController::session_worker_loop(GuiConfig config) {
                 .dwm_pid = final_dwm_pid,
                 .correlation_post_ms = config.window_post_ms,
                 .configured_warn_ratio = resolve_configured_warn_ratio(
-                    trig_config.pacing_profile, trig_config.spike_multiplier)
+                    trig_config.pacing_profile, trig_config.spike_multiplier),
+                .capture_mode = final_is_targeted ? CaptureMode::TARGETED : CaptureMode::MONITOR_ALL
             };
 
             auto report = correlator.correlate(

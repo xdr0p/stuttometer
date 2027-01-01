@@ -144,6 +144,14 @@ struct BenchmarkSummary {
     // is_monitor_all: true when no target PID is currently attached (target_pid == 0),
     // which covers both true Monitor-All mode and waiting-by-name mode before target launch.
     bool is_monitor_all{false};
+    CaptureMode capture_mode{CaptureMode::UNSPECIFIED};
+
+    [[nodiscard]] constexpr CaptureMode effective_capture_mode() const noexcept {
+        if (capture_mode != CaptureMode::UNSPECIFIED) {
+            return capture_mode;
+        }
+        return is_monitor_all ? CaptureMode::MONITOR_ALL : CaptureMode::TARGETED;
+    }
     PacingProfile pacing_profile{PacingProfile::AUTO_ADAPTIVE};
     double rolling_baseline_ms{0.0};
     double rolling_fps{0.0};
@@ -207,7 +215,7 @@ public:
     BenchmarkSummary get_summary(bool redact = false) const;
     void freeze_duration() noexcept;
     void reset();
-    void retarget(uint32_t new_pid);
+    void retarget(uint32_t new_pid, CaptureMode mode = CaptureMode::UNSPECIFIED);
 
 private:
     void clear_attribution_locked(uint32_t next_epoch);
@@ -271,10 +279,11 @@ private:
     std::atomic<double> live_effective_delta_{4.0};
 
     // Concurrency control:
-    // summary_mutex_ guards get_summary execution, scratch_buffer_, and cached periodic trend
+    // summary_mutex_ guards get_summary execution, scratch_buffer_, capture_mode_, and cached periodic trend
     // attribution_mutex_ guards cumulative culprit statistics and spike_timestamps_qpc_
     mutable std::mutex summary_mutex_;
     mutable std::mutex attribution_mutex_;
+    CaptureMode capture_mode_{CaptureMode::MONITOR_ALL};
     mutable bool cached_periodic_valid_{false};
     mutable uint64_t cached_periodic_epoch_{0};
     mutable PeriodicTrend cached_periodic_trend_{};

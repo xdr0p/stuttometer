@@ -2470,7 +2470,124 @@ int main() {
             std::cout << "  -> Refocus-discarded frame excluded from SessionBenchmark PASSED.\n";
         }
 
-        std::cout << "\nAll 50 Session Benchmark tests PASSED successfully!\n";
+        {
+            std::cout << "[TEST] CaptureMode transitions, redaction, reset/freeze preservation & manual struct compat...\n";
+            using stuttometer::CaptureMode;
+            constexpr uint64_t qpc_freq = 10000000ULL;
+            stuttometer::SessionBenchmark bench(qpc_freq);
+
+            // 1. Default constructed SessionBenchmark -> monitor_all
+            {
+                const auto s = bench.get_summary(false);
+                STUTTO_ASSERT(s.capture_mode == CaptureMode::MONITOR_ALL);
+                STUTTO_ASSERT(s.is_monitor_all);
+                const auto j = nlohmann::json::parse(s.to_json());
+                STUTTO_ASSERT(j["schema_version"] == "1.5");
+                STUTTO_ASSERT(j["capture_mode"] == "monitor_all");
+                const std::string md = s.to_markdown();
+                STUTTO_ASSERT(md.find("**Capture Mode:** Monitor-All") != std::string::npos);
+            }
+
+            // 2. retarget(0, WAITING_FOR_PROCESS) -> waiting_for_process; reset() preserves it
+            bench.retarget(0, CaptureMode::WAITING_FOR_PROCESS);
+            {
+                const auto s = bench.get_summary(false);
+                STUTTO_ASSERT(s.capture_mode == CaptureMode::WAITING_FOR_PROCESS);
+                const auto j = nlohmann::json::parse(s.to_json());
+                STUTTO_ASSERT(j["capture_mode"] == "waiting_for_process");
+                const std::string md = s.to_markdown();
+                STUTTO_ASSERT(md.find("**Capture Mode:** Waiting for Process") != std::string::npos);
+                STUTTO_ASSERT(md.find("Waiting for target process to launch") != std::string::npos);
+            }
+            bench.reset();
+            {
+                const auto s = bench.get_summary(false);
+                STUTTO_ASSERT(s.capture_mode == CaptureMode::WAITING_FOR_PROCESS);
+            }
+
+            // 3. retarget(1234) -> targeted; freeze_duration() preserves it; redaction with 0 frames keeps targeted
+            bench.retarget(1234);
+            bench.freeze_duration();
+            {
+                const auto s_raw = bench.get_summary(false);
+                STUTTO_ASSERT(s_raw.capture_mode == CaptureMode::TARGETED);
+                STUTTO_ASSERT(s_raw.target_pid == 1234);
+                const auto s_red = bench.get_summary(true);
+                STUTTO_ASSERT(s_red.target_pid == 0);
+                STUTTO_ASSERT(s_red.capture_mode == CaptureMode::TARGETED);
+                const auto j_red = nlohmann::json::parse(s_red.to_json());
+                STUTTO_ASSERT(j_red["capture_mode"] == "targeted");
+                STUTTO_ASSERT(j_red["target_pid"] == 0);
+            }
+
+            // 4. Normalization invariants on retarget()
+            bench.retarget(5678, CaptureMode::MONITOR_ALL);
+            STUTTO_ASSERT(bench.get_summary(false).capture_mode == CaptureMode::TARGETED);
+            bench.retarget(0, CaptureMode::TARGETED);
+            STUTTO_ASSERT(bench.get_summary(false).capture_mode == CaptureMode::MONITOR_ALL);
+
+            // 5. Hand-constructed BenchmarkSummary backward compatibility
+            {
+                stuttometer::BenchmarkSummary mon{};
+                mon.is_monitor_all = true;
+                STUTTO_ASSERT(nlohmann::json::parse(mon.to_json())["capture_mode"] == "monitor_all");
+                STUTTO_ASSERT(mon.to_markdown().find("**Capture Mode:** Monitor-All") != std::string::npos);
+
+                stuttometer::BenchmarkSummary tgt{};
+                tgt.is_monitor_all = false;
+                tgt.target_pid = 42;
+                STUTTO_ASSERT(nlohmann::json::parse(tgt.to_json())["capture_mode"] == "targeted");
+                STUTTO_ASSERT(tgt.to_markdown().find("**Capture Mode:** Targeted") != std::string::npos);
+            }
+
+            std::cout << "  -> CaptureMode SessionBenchmark tests PASSED.\n";
+        }
+
+        {
+            std::cout << "[TEST] TriggerEngine::is_targeted_mode() & capture_mode() transitions...\n";
+            using stuttometer::CaptureMode;
+            constexpr uint64_t qpc_freq = 10000000ULL;
+
+            // 1. Monitor-All mode
+            stuttometer::TriggerConfig mon_cfg{};
+            stuttometer::TriggerEngine mon_eng(mon_cfg, qpc_freq);
+            STUTTO_ASSERT(mon_eng.capture_mode() == CaptureMode::MONITOR_ALL);
+            STUTTO_ASSERT(!mon_eng.is_targeted_mode());
+
+            // 2. Armed / waiting by process name
+            stuttometer::TriggerConfig wait_cfg{};
+            wait_cfg.target_process_name = "Game.exe";
+            stuttometer::TriggerEngine wait_eng(wait_cfg, qpc_freq);
+            wait_eng.update_target_pid_and_name(0, "Game.exe", /*waiting_for_process=*/true);
+            STUTTO_ASSERT(wait_eng.capture_mode() == CaptureMode::WAITING_FOR_PROCESS);
+            STUTTO_ASSERT(wait_eng.is_targeted_mode());
+
+            // 3. Attached to target PID
+            STUTTO_ASSERT(wait_eng.try_attach_pid(1234));
+            STUTTO_ASSERT(wait_eng.capture_mode() == CaptureMode::TARGETED);
+            STUTTO_ASSERT(wait_eng.is_targeted_mode());
+
+            // 4. Detached (simulates target exit during COLLECTING_POST): still targeted mode
+            STUTTO_ASSERT(wait_eng.try_detach_pid(1234));
+            STUTTO_ASSERT(wait_eng.capture_mode() == CaptureMode::WAITING_FOR_PROCESS);
+            STUTTO_ASSERT(wait_eng.is_targeted_mode());
+
+            // 5. Switched back to Monitor-All
+            wait_eng.update_target_pid_and_name(0, "", /*waiting_for_process=*/false);
+            STUTTO_ASSERT(wait_eng.capture_mode() == CaptureMode::MONITOR_ALL);
+            STUTTO_ASSERT(!wait_eng.is_targeted_mode());
+
+            // 6. Direct manual PID (no process name)
+            stuttometer::TriggerConfig pid_cfg{};
+            pid_cfg.target_pid = 4321;
+            stuttometer::TriggerEngine pid_eng(pid_cfg, qpc_freq);
+            STUTTO_ASSERT(pid_eng.capture_mode() == CaptureMode::TARGETED);
+            STUTTO_ASSERT(pid_eng.is_targeted_mode());
+
+            std::cout << "  -> TriggerEngine CaptureMode tests PASSED.\n";
+        }
+
+        std::cout << "\nAll 52 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "\nTest suite failed with exception: " << ex.what() << "\n";

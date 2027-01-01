@@ -347,8 +347,15 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
     // Open session bundle after query_display_refresh_info() and before session_mgr.start() (M-20).
     stuttometer::SessionBundleWriter bundle_writer;
     if (!config.session_file.empty() || (!output_dir.empty() && config.auto_save_mode == "session_bundle")) {
+        const stuttometer::CaptureMode initial_capture_mode =
+            (target_pid != 0)
+                ? stuttometer::CaptureMode::TARGETED
+                : (!target_process_name.empty()
+                       ? stuttometer::CaptureMode::WAITING_FOR_PROCESS
+                       : stuttometer::CaptureMode::MONITOR_ALL);
         const nlohmann::json cfg_snap = {
             {"provider_tier", provider_tier},
+            {"capture_mode", stuttometer::capture_mode_to_string(initial_capture_mode)},
             {"window_pre_ms", window_pre_ms},
             {"window_post_ms", window_post_ms},
             {"cooldown_ms", cooldown_ms},
@@ -659,7 +666,10 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                         .dwm_pid = session_mgr.dwm_pid(),
                         .correlation_post_ms = window_post_ms,
                         .configured_warn_ratio = stuttometer::resolve_configured_warn_ratio(
-                            trig_config.pacing_profile, trig_config.spike_multiplier)
+                            trig_config.pacing_profile, trig_config.spike_multiplier),
+                        .capture_mode = trigger_engine.is_targeted_mode()
+                            ? stuttometer::CaptureMode::TARGETED
+                            : stuttometer::CaptureMode::MONITOR_ALL
                     };
 
                     auto report = correlator.correlate(snapshot_buffer, trigger_info, qpc_freq, correlate_opts, p_ctx, drops, unpaired_evicts, ins_failures, flight_recorder.total_dropped_events());
@@ -815,7 +825,10 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
                     .dwm_pid = final_dwm_pid,
                     .correlation_post_ms = window_post_ms,
                     .configured_warn_ratio = stuttometer::resolve_configured_warn_ratio(
-                        trig_config.pacing_profile, trig_config.spike_multiplier)
+                        trig_config.pacing_profile, trig_config.spike_multiplier),
+                    .capture_mode = trigger_engine.is_targeted_mode()
+                        ? stuttometer::CaptureMode::TARGETED
+                        : stuttometer::CaptureMode::MONITOR_ALL
                 };
 
                 auto report = correlator.correlate(
@@ -898,7 +911,16 @@ static int run_stuttometer_cli(int argc, const char* const* argv) {
         }
         if (bundle_writer.is_open()) {
             const double session_dur_ms = stuttometer::qpc_delta_to_ms(stuttometer::get_current_qpc() - session_start_qpc, qpc_freq);
-            if (!bundle_writer.write_cli_summary(bundle_report_count, session_dur_ms)) {
+            const bool ever_attached = (target_pid != 0) ||
+                                       (trigger_engine.active_target_pid() != 0) ||
+                                       (trigger_engine.target_transition_epoch() > 0);
+            const stuttometer::CaptureMode final_capture_mode =
+                ever_attached
+                    ? stuttometer::CaptureMode::TARGETED
+                    : (!target_process_name.empty()
+                           ? stuttometer::CaptureMode::WAITING_FOR_PROCESS
+                           : stuttometer::CaptureMode::MONITOR_ALL);
+            if (!bundle_writer.write_cli_summary(bundle_report_count, session_dur_ms, final_capture_mode)) {
                 std::osyncstream(std::cerr) << "error: [STUTTOMETER] Failed to write session bundle CLI summary.\n";
                 exit_with_io_error = true;
             }

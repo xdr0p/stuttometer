@@ -60,6 +60,7 @@ constexpr int IDC_SET_CHK_TRANSITION_SALIENCE = 2040;
 constexpr int IDC_SET_COMBO_UI_SCALE          = 2041;
 constexpr int IDC_SET_CHK_PREWARM             = 2042;
 constexpr int IDC_SET_COMBO_LANGUAGE          = 2043;
+constexpr int IDC_SET_COMBO_OSD_SEVERITY      = 2044;
 
 
 
@@ -164,6 +165,7 @@ struct SettingsDialogState {
     HWND h_btn_browse_auto_save{nullptr};
     HWND h_chk_osd{nullptr};
     HWND h_combo_osd_pos{nullptr};
+    HWND h_combo_osd_severity{nullptr};
     HWND h_chk_advanced{nullptr};
     HWND h_combo_tier{nullptr};
     HWND h_edit_pre_win{nullptr};
@@ -406,6 +408,7 @@ static void update_settings_dependencies(SettingsDialogState* state) {
 
     bool osd_enabled = (SendMessageW(state->h_chk_osd, BM_GETCHECK, 0, 0) == BST_CHECKED);
     EnableWindow(state->h_combo_osd_pos, osd_enabled ? TRUE : FALSE);
+    EnableWindow(state->h_combo_osd_severity, osd_enabled ? TRUE : FALSE);
 
     HWND SettingsDialogState::* const advanced_controls[] = {
         &SettingsDialogState::h_combo_tier,
@@ -512,7 +515,7 @@ struct SettingsLayout {
     int c3_x{0}, c3_y{0}, c3_w{0}, c3_h{0};
     int c4_x{0}, c4_y{0}, c4_w{0}, c4_h{0};
 
-    int r1_y{0}, r2_y{0}, r3_y{0}, r4_y{0}, r5_y{0}, r6_y{0}, r7_osd_y{0};
+    int r1_y{0}, r2_y{0}, r3_y{0}, r4_y{0}, r5_y{0}, r6_y{0}, r7_osd_y{0}, r8_osd_sev_y{0};
     int r10_y{0}, r11_y{0}, r11_prewarm_y{0}, r12_y{0}, r13_y{0}, r14_y{0};
     int p0_y{0}, p1_y{0}, p2_y{0}, p3_y{0}, p4_y{0}, p5_hint_y{0}, p6_jud_y{0}, p7_sal_y{0};
     int sm_edit_x{0}, md_edit_x{0}, j_edit_x{0}, th_pacing_w{0};
@@ -536,7 +539,7 @@ static SettingsLayout compute_settings_layout(HWND hwnd, UINT dpi, int content_w
     L.width = client_rc.right;
     L.height = client_rc.bottom;
 
-    const int target_h = scale_px(592, L.dpi);
+    const int target_h = scale_px(620, L.dpi);
     if (L.height < target_h) {
         L.v_scale = (std::max)(0.85, static_cast<double>(L.height) / static_cast<double>(target_h));
     }
@@ -554,7 +557,7 @@ static SettingsLayout compute_settings_layout(HWND hwnd, UINT dpi, int content_w
     L.c1_x = c_left_x;
     L.c1_y = L.scale_y(16);
     L.c1_w = L.col_w;
-    L.c1_h = L.scale_y(236);
+    L.c1_h = L.scale_y(260);
     L.r1_y = L.c1_y + L.scale_y(30);
     L.r2_y = L.c1_y + L.scale_y(58);
     L.r3_y = L.c1_y + L.scale_y(86);
@@ -562,12 +565,13 @@ static SettingsLayout compute_settings_layout(HWND hwnd, UINT dpi, int content_w
     L.r5_y = L.c1_y + L.scale_y(142);
     L.r6_y = L.c1_y + L.scale_y(170);
     L.r7_osd_y = L.c1_y + L.scale_y(198);
+    L.r8_osd_sev_y = L.c1_y + L.scale_y(226);
 
     // Card 3: Advanced Engine & Buffer Tuning (Right Top)
     L.c3_x = c_right_x;
     L.c3_y = L.scale_y(16);
     L.c3_w = L.col_w;
-    L.c3_h = L.scale_y(236);
+    L.c3_h = L.scale_y(260);
     L.r10_y = L.c3_y + L.scale_y(30);
     L.r11_y = L.c3_y + L.scale_y(58);
     L.r11_prewarm_y = L.c3_y + L.scale_y(86);
@@ -577,7 +581,7 @@ static SettingsLayout compute_settings_layout(HWND hwnd, UINT dpi, int content_w
 
     // Card 2: Frame Pacing & Judder Triggers (Left Bottom)
     L.c2_x = c_left_x;
-    L.c2_y = L.scale_y(266);
+    L.c2_y = L.scale_y(290);
     L.c2_w = L.col_w;
     L.c2_h = L.scale_y(260);
     L.p0_y = L.c2_y + L.scale_y(30);
@@ -595,7 +599,7 @@ static SettingsLayout compute_settings_layout(HWND hwnd, UINT dpi, int content_w
 
     // Card 4: Kernel & System Anomaly Thresholds (Right Bottom)
     L.c4_x = c_right_x;
-    L.c4_y = L.scale_y(266);
+    L.c4_y = L.scale_y(290);
     L.c4_w = L.col_w;
     L.c4_h = L.scale_y(260);
     L.k1_y = L.c4_y + L.scale_y(58);
@@ -703,8 +707,9 @@ static void layout_settings_controls(HWND hwnd, SettingsDialogState* state) {
     MoveWindow(state->h_btn_browse_auto_save, edit_as_x + edit_as_w + scale_px(8, dpi), L.r6_y - sy, browse_w, L.ctrl_h, TRUE);
 
     MoveWindow(state->h_chk_osd, L.c1_x + scale_px(14, dpi), L.r7_osd_y - sy + (L.ctrl_h - scale_px(18, dpi)) / 2, scale_px(18, dpi), scale_px(18, dpi), TRUE);
-    state->rc_lbl_osd = { L.c1_x + scale_px(32, dpi), L.r7_osd_y, L.c1_x + scale_px(214, dpi), L.r7_osd_y + L.ctrl_h };
-    MoveWindow(state->h_combo_osd_pos, L.c1_x + scale_px(300, dpi), L.r7_osd_y - sy + scale_px(1, dpi), L.c1_w - scale_px(314, dpi), scale_px(150, dpi), TRUE);
+    state->rc_lbl_osd = { L.c1_x + scale_px(32, dpi), L.r7_osd_y, (std::min<int>)(L.c1_x + scale_px(32, dpi) + static_cast<int>(sz_osd.cx) + scale_px(6, dpi), L.c1_x + L.c1_w - scale_px(14, dpi)), L.r7_osd_y + L.ctrl_h };
+    MoveWindow(state->h_combo_osd_pos, L.c1_x + scale_px(94, dpi), L.r8_osd_sev_y - sy + scale_px(1, dpi), scale_px(114, dpi), scale_px(150, dpi), TRUE);
+    MoveWindow(state->h_combo_osd_severity, L.c1_x + scale_px(276, dpi), L.r8_osd_sev_y - sy + scale_px(1, dpi), L.c1_w - scale_px(290, dpi), scale_px(150, dpi), TRUE);
 
     // ==========================================
     // RIGHT COLUMN: Card 3 (Advanced Engine & Buffer Tuning)
@@ -878,8 +883,13 @@ static void paint_settings_cards(HDC mem_dc, const SettingsLayout& L, SettingsDi
     SetTextColor(mem_dc, COLOR_TEXT_LABEL);
     DrawTextW(mem_dc, i18n::tr(i18n::StrId::SettingsChkOsdToast).data(), -1, &state->rc_lbl_osd, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    RECT rc_lbl_pos = { L.c1_x + scale_px(218, dpi), L.r7_osd_y, L.c1_x + scale_px(292, dpi), L.r7_osd_y + L.ctrl_h };
-    DrawTextW(mem_dc, i18n::tr(i18n::StrId::SettingsLblPosition).data(), -1, &rc_lbl_pos, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    const bool osd_enabled = (SendMessageW(state->h_chk_osd, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    SetTextColor(mem_dc, osd_enabled ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED);
+    RECT rc_lbl_pos = { L.c1_x + scale_px(32, dpi), L.r8_osd_sev_y, L.c1_x + scale_px(90, dpi), L.r8_osd_sev_y + L.ctrl_h };
+    DrawTextW(mem_dc, i18n::tr(i18n::StrId::SettingsLblPosition).data(), -1, &rc_lbl_pos, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    RECT rc_lbl_osd_sev = { L.c1_x + scale_px(212, dpi), L.r8_osd_sev_y, L.c1_x + scale_px(270, dpi), L.r8_osd_sev_y + L.ctrl_h };
+    DrawTextW(mem_dc, i18n::tr(i18n::StrId::SettingsLblOsdSeverity).data(), -1, &rc_lbl_osd_sev, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // Card 3 Labels (Advanced Engine & Buffer Tuning)
     COLORREF adv_lbl_color = state->advanced_unlocked ? COLOR_TEXT_LABEL : COLOR_TEXT_MUTED;
@@ -1384,6 +1394,13 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                   i18n::tr(i18n::StrId::SettingsComboOsdTopLeft).data(),
                   i18n::tr(i18n::StrId::SettingsComboOsdBottomLeft).data() },
                 (osd_pos_idx >= 0 && osd_pos_idx <= 3) ? osd_pos_idx : 0);
+
+            int osd_sev_idx = static_cast<int>(g_settings_config.min_osd_severity);
+            state->h_combo_osd_severity = create_dropdown(hContent, IDC_SET_COMBO_OSD_SEVERITY,
+                { i18n::tr(i18n::StrId::FilterAll).data(),
+                  i18n::tr(i18n::StrId::FilterWarningDanger).data(),
+                  i18n::tr(i18n::StrId::FilterDangerOnly).data() },
+                (osd_sev_idx >= 0 && osd_sev_idx <= 2) ? osd_sev_idx : 2);
 
             state->h_chk_advanced = create_checkbox(hwnd, IDC_SET_CHK_ADVANCED, state->advanced_unlocked);
 
@@ -2034,6 +2051,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 SendMessageW(state->h_chk_osd, BM_SETCHECK, BST_UNCHECKED, 0);
                 SendMessageW(state->h_chk_transition_salience, BM_SETCHECK, BST_UNCHECKED, 0);
                 SendMessageW(state->h_combo_osd_pos, CB_SETCURSEL, 0, 0);
+                SendMessageW(state->h_combo_osd_severity, CB_SETCURSEL, 2, 0);
                 state->osd_duration_ms = 3500;
                 SendMessageW(state->h_combo_tier, CB_SETCURSEL, 0, 0);
 
@@ -2232,6 +2250,10 @@ static LRESULT CALLBACK SettingsWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, 
                 int pos_sel = static_cast<int>(SendMessageW(state->h_combo_osd_pos, CB_GETCURSEL, 0, 0));
                 if (pos_sel >= 0 && pos_sel <= 3) {
                     g_settings_config.osd_position = static_cast<OsdPosition>(pos_sel);
+                }
+                int osd_sev_sel = static_cast<int>(SendMessageW(state->h_combo_osd_severity, CB_GETCURSEL, 0, 0));
+                if (osd_sev_sel >= 0 && osd_sev_sel <= 2) {
+                    g_settings_config.min_osd_severity = static_cast<ReportSeverity>(osd_sev_sel);
                 }
 
                 bool auto_save_checked = (SendMessageW(state->h_chk_auto_save, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2489,7 +2511,7 @@ void ShowSettingsDialog(HWND hParent) {
 
     const DWORD dwStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
     const DWORD dwExStyle = WS_EX_DLGMODALFRAME;
-    const RECT rc = compute_centered_dialog_rect(hParent, 960, 592, dwStyle, dwExStyle);
+    const RECT rc = compute_centered_dialog_rect(hParent, 960, 620, dwStyle, dwExStyle);
 
     HWND hSettingsDlg = CreateWindowExW(
         dwExStyle,
@@ -2571,6 +2593,7 @@ void settings_dialog_apply_fonts(HWND hDlg) {
         { &state->h_btn_browse_auto_save, f_ui_bold, false },
         { &state->h_chk_osd,              f_ui,      false },
         { &state->h_combo_osd_pos,        f_ui,      true  },
+        { &state->h_combo_osd_severity,   f_ui,      true  },
         { &state->h_chk_advanced,         f_ui,      false },
         { &state->h_combo_tier,           f_ui,      true  },
         { &state->h_edit_pre_win,         f_ui_bold, false },

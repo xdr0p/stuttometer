@@ -75,11 +75,35 @@ bool is_id_key(const std::string& key) {
            ends_with(lower, "_pid") || ends_with(lower, "_tid");
 }
 
+bool is_enum_config_key(const std::string& key) {
+    static constexpr const char* kEnumKeys[] = {
+        "capture_mode",
+        "provider_tier",
+        "auto_save_mode",
+        "detection_preset",
+        "frame_trigger_mode",
+        "pacing_profile",
+        "min_report_severity",
+        "min_osd_severity",
+        "list_severity_filter",
+        "osd_position",
+        "ui_language"
+    };
+    for (const char* k : kEnumKeys) {
+        if (key == k) return true;
+    }
+    return false;
+}
+
 nlohmann::json sanitize_config_value(const nlohmann::json& val, IdRemapper* remapper) {
     if (val.is_object()) {
         nlohmann::json cleaned = nlohmann::json::object();
         for (auto it = val.begin(); it != val.end(); ++it) {
             if (is_path_key(it.key())) {
+                continue;
+            }
+            if (is_enum_config_key(it.key()) && it.value().is_string()) {
+                cleaned[it.key()] = it.value();
                 continue;
             }
             if (remapper && is_id_key(it.key()) &&
@@ -312,7 +336,11 @@ bool SessionBundleWriter::write_summary(const BenchmarkSummary& summary, bool re
     return file_.good();
 }
 
-bool SessionBundleWriter::write_cli_summary(uint64_t reports_total, double duration_ms) {
+bool SessionBundleWriter::write_cli_summary(
+    uint64_t reports_total,
+    double duration_ms,
+    CaptureMode capture_mode
+) {
     if (!file_.is_open()) {
         return false;
     }
@@ -322,6 +350,9 @@ bool SessionBundleWriter::write_cli_summary(uint64_t reports_total, double durat
         {"reports_total", reports_total},
         {"duration_ms", duration_ms}
     };
+    if (capture_mode != CaptureMode::UNSPECIFIED) {
+        line["capture_mode"] = capture_mode_to_string(capture_mode);
+    }
     file_ << line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     file_.flush();
     return file_.good();

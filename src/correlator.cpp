@@ -526,6 +526,9 @@ DiagnosticReport CorrelationEngine::correlate(
     report.hardware_vblank_ms = (options.hardware_vblank_ms > 0.0) ? options.hardware_vblank_ms : options.present_threshold_ms;
     report.configured_warn_ratio = options.configured_warn_ratio;
     report.provider_tier = options.provider_tier;
+    report.capture_mode = (options.capture_mode != CaptureMode::UNSPECIFIED)
+        ? options.capture_mode
+        : CaptureMode::MONITOR_ALL;
     report.redacted = options.redact;
     if (trigger.target_pid != 0) {
         report.target_process = get_process_name_by_pid(trigger.target_pid);

@@ -77,6 +77,7 @@ nlohmann::json JsonReporter::to_json(const DiagnosticReport& report, bool redact
         {"present_threshold_ms", report.present_threshold_ms},
         {"hardware_vblank_ms", report.hardware_vblank_ms},
         {"provider_tier", report.provider_tier},
+        {"capture_mode", capture_mode_to_string(report.capture_mode)},
         {"redacted", redact},
         {"thresholds", {
             {"dpc_threshold_us", report.thresholds.dpc_threshold_us},

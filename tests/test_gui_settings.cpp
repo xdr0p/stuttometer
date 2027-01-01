@@ -1167,9 +1167,28 @@ static void test_phase3_gui_config_hardening_and_v6_fields() {
     std::cout << "  -> PASSED\n";
 }
 
+static void test_min_osd_severity_roundtrip() {
+    std::cout << "[TEST] min_osd_severity round-trip (ALL, WARNING, DANGER)...\n";
+    for (ReportSeverity sev : { ReportSeverity::ALL, ReportSeverity::WARNING, ReportSeverity::DANGER }) {
+        GuiConfig in_cfg{};
+        in_cfg.enable_osd = true;
+        in_cfg.min_osd_severity = sev;
+        const nlohmann::json j = serialize_gui_settings_to_json(in_cfg, 0x7A, 0, true, false, "", "");
+        STUTTO_ASSERT(j["min_osd_severity"] == std::string(report_severity_to_string(sev)));
+
+        GuiConfig out_cfg{};
+        uint32_t vk = 0, mods = 0;
+        bool snd = false;
+        std::string proc;
+        deserialize_gui_settings_from_json(j, out_cfg, vk, mods, snd, proc);
+        STUTTO_ASSERT(out_cfg.min_osd_severity == sev);
+    }
+    std::cout << "  -> min_osd_severity round-trip PASSED.\n";
+}
+
 int main() {
     std::cout << "========================================\n";
-    std::cout << "Running test_gui_settings (18 scenarios)\n";
+    std::cout << "Running test_gui_settings (19 scenarios)\n";
     std::cout << "========================================\n";
 
     try {
@@ -1192,11 +1211,12 @@ int main() {
         test_v2_non_balanced_presets_preserve_without_judder_alt();
         test_phase6_gui_config_hardening();
         test_phase3_gui_config_hardening_and_v6_fields();
+        test_min_osd_severity_roundtrip();
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << "\n";
         return 1;
     }
 
-    std::cout << "All 18 GUI settings test scenarios PASSED!\n";
+    std::cout << "All 19 GUI settings test scenarios PASSED!\n";
     return 0;
 }

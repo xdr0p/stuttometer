@@ -883,6 +883,29 @@ static void test_phase7_redaction_and_console_drops() {
     std::cout << "  -> Phase 7 redaction & console drops PASSED.\n";
 }
 
+static void test_capture_mode_in_report_configuration() {
+    std::cout << "[TEST] Validating configuration.capture_mode in JsonReporter (redacted & unredacted)...\n";
+    stuttometer::JsonReporter reporter;
+
+    stuttometer::DiagnosticReport rep_mon;
+    rep_mon.capture_mode = stuttometer::CaptureMode::MONITOR_ALL;
+    rep_mon.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+    rep_mon.trigger.target_pid = 1234;
+    rep_mon.target_process = "Game.exe";
+    STUTTO_ASSERT(reporter.to_json(rep_mon, false)["configuration"]["capture_mode"] == "monitor_all");
+    STUTTO_ASSERT(reporter.to_json(rep_mon, true)["configuration"]["capture_mode"] == "monitor_all");
+
+    stuttometer::DiagnosticReport rep_tgt;
+    rep_tgt.capture_mode = stuttometer::CaptureMode::TARGETED;
+    rep_tgt.trigger.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+    rep_tgt.trigger.target_pid = 5678;
+    rep_tgt.target_process = "Game.exe";
+    STUTTO_ASSERT(reporter.to_json(rep_tgt, false)["configuration"]["capture_mode"] == "targeted");
+    STUTTO_ASSERT(reporter.to_json(rep_tgt, true)["configuration"]["capture_mode"] == "targeted");
+
+    std::cout << "  -> configuration.capture_mode JSON serialization PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer JSON Schema & Redaction Tests ===\n";
     try {
@@ -904,6 +927,7 @@ int main() {
         test_phase5_extended_paths_and_driver_module_sanitization();
         test_console_summary_degraded_kernel_warning();
         test_phase7_redaction_and_console_drops();
+        test_capture_mode_in_report_configuration();
         std::cout << ">>> All JSON Schema tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {
