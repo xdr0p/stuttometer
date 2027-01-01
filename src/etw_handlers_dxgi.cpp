@@ -110,8 +110,17 @@ void EtwSessionManager::handle_dxgi_event(
 
             LastPresentEntry last_entry{};
             const bool has_prev = last_present_table_.lookup(swapchain_key, last_entry);
-            const uint64_t prev_qpc = has_prev ? last_entry.last_present_qpc : 0;
-            const uint16_t prev_stop_id = has_prev ? last_entry.last_stop_event_id : 0;
+            const bool one_way_promotion =
+                has_prev &&
+                last_entry.last_dup_qpc > 0 &&
+                last_entry.last_dup_stop_id == ctx.event_id &&
+                ctx.timestamp > last_entry.last_dup_qpc;
+            const uint64_t prev_qpc = one_way_promotion
+                ? last_entry.last_dup_qpc
+                : (has_prev ? last_entry.last_present_qpc : 0);
+            const uint16_t prev_stop_id = one_way_promotion
+                ? last_entry.last_dup_stop_id
+                : (has_prev ? last_entry.last_stop_event_id : 0);
 
             const PresentDeltaResult delta_res = calculate_effective_present_duration(
                 ctx.timestamp,
@@ -127,11 +136,17 @@ void EtwSessionManager::handle_dxgi_event(
             // Tag duplicate present path artifacts before pushing so the flight recorder and NDJSON
             // stream carry the flag for data fidelity and the correlator can filter them from the
             // exported frame timeline. Preserve the canonical swapchain boundary in
-            // last_present_table_ by skipping insertion on duplicate Stop events.
+            // last_present_table_ on alternating duplicates, while recording the duplicate stop
+            // so a one-way MPO promotion (43 -> 56 -> 56) adopts the new path without a 2x spike.
             if (delta_res.is_duplicate_present_path) {
                 rec.flags |= EventFlags::DXGI_DUPLICATE_PRESENT_PATH;
+                if (has_prev) {
+                    last_entry.last_dup_qpc = ctx.timestamp;
+                    last_entry.last_dup_stop_id = ctx.event_id;
+                    last_present_table_.insert(swapchain_key, last_entry);
+                }
             } else if (!has_prev || ctx.timestamp >= prev_qpc) {
-                last_present_table_.insert(swapchain_key, { ctx.timestamp, ctx.pid, ctx.tid, ctx.event_id });
+                last_present_table_.insert(swapchain_key, { ctx.timestamp, 0, ctx.pid, ctx.tid, ctx.event_id, 0 });
             }
 
             // Emit cap: inter-frame semantics are bounded by the pause ceiling. A Stop

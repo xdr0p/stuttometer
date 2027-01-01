@@ -2435,6 +2435,41 @@ int main() {
             std::cout << "  -> minor_stall_us_ epoch isolation, saturation & fg_state_ PASSED.\n";
         }
 
+        // Regression (Fix 9): Alt-tab refocus transition frame discarded by TriggerEngine must NOT
+        // be ingested into SessionBenchmark as a focused frame.
+        {
+            std::cout << "[TEST] Regression (Fix 9): Refocus-discarded frame excluded from SessionBenchmark...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+            constexpr uint32_t PID = 9050;
+            constexpr uint32_t TID = 9051;
+            stuttometer::TriggerConfig cfg{};
+            cfg.target_pid = PID;
+            cfg.frame_trigger_mode = stuttometer::FrameTriggerMode::HYBRID;
+            stuttometer::TriggerEngine engine(cfg, qpc_freq);
+            stuttometer::SessionBenchmark bench(qpc_freq);
+            bench.retarget(PID);
+            engine.set_benchmark_sink(&bench);
+
+            uint64_t qpc = 10ULL * qpc_freq;
+            for (int i = 0; i < 20; ++i) {
+                qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+                engine.on_dxgi_present(PID, TID, 16.67, qpc, 0xABC123ULL, 0);
+            }
+            bench.set_target_foreground(false, true, PID);
+            engine.set_target_foreground(false);
+            bench.set_target_foreground(true, true, PID);
+            engine.set_target_foreground(true);
+
+            // First post-refocus frame incurs a 300ms hitch -> discarded by TriggerEngine AND SessionBenchmark
+            qpc += stuttometer::ms_to_qpc_delta(300.0, qpc_freq);
+            STUTTO_ASSERT(!engine.on_dxgi_present(PID, TID, 300.0, qpc, 0xABC123ULL, 0));
+
+            const auto s = bench.get_summary(false);
+            STUTTO_ASSERT(s.total_frames == 20);
+            STUTTO_ASSERT(s.frametimes.max_frametime_ms < 25.0);
+            std::cout << "  -> Refocus-discarded frame excluded from SessionBenchmark PASSED.\n";
+        }
+
         std::cout << "\nAll 50 Session Benchmark tests PASSED successfully!\n";
         return 0;
     } catch (const std::exception& ex) {

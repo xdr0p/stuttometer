@@ -199,10 +199,12 @@ struct TidPidEntry {
 
 struct LastPresentEntry {
     uint64_t last_present_qpc{0};
+    uint64_t last_dup_qpc{0};
     uint32_t pid{0};
     uint32_t tid{0};
     uint16_t last_stop_event_id{0};
-    uint8_t  _pad[6]{};
+    uint16_t last_dup_stop_id{0};
+    uint8_t  _pad[4]{};
 };
 
 struct LastFlipEntry {
@@ -220,7 +222,7 @@ static_assert(sizeof(ThreadSwitchOut) == 16, "ThreadSwitchOut must be 16 bytes")
 static_assert(std::is_trivially_copyable_v<ThreadSwitchOut>, "ThreadSwitchOut must be trivially copyable");
 static_assert(sizeof(TidPidEntry) == 16, "TidPidEntry must be 16 bytes");
 static_assert(std::is_trivially_copyable_v<TidPidEntry>, "TidPidEntry must be trivially copyable");
-static_assert(sizeof(LastPresentEntry) == 24, "LastPresentEntry must be 24 bytes");
+static_assert(sizeof(LastPresentEntry) == 32, "LastPresentEntry must be 32 bytes");
 static_assert(std::is_trivially_copyable_v<LastPresentEntry>, "LastPresentEntry must be trivially copyable");
 static_assert(sizeof(LastFlipEntry) == 16, "LastFlipEntry must be 16 bytes");
 static_assert(std::is_trivially_copyable_v<LastFlipEntry>, "LastFlipEntry must be trivially copyable");

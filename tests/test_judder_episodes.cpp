@@ -2,6 +2,7 @@
 #include "stuttometer/frame_pacing_tracker.hpp"
 #include "stuttometer/trigger_engine.hpp"
 #include "stuttometer/correlator.hpp"
+#include "stuttometer/etw_session.hpp"
 #include "stuttometer/privilege_utils.hpp"
 #include <iostream>
 #include <vector>
@@ -982,6 +983,204 @@ static void test_flush_pending_judder_episodes_collecting_overload() {
     std::cout << "  -> 2-arg flush_pending_judder_episodes() PASSED.\n";
 }
 
+// Regression (Fix 1): Monitor-All (target_pid == 0) judder flush with SplitMix64-hashed
+// stream_key must recover real owner_pid/owner_tid rather than decoding key >> 32.
+static void test_monitor_all_hashed_stream_key_flush() {
+    std::cout << "[TEST] Regression (Fix 1): Monitor-All hashed stream_key judder flush...\n";
+    const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+    constexpr uint32_t REAL_PID = 14280;
+    constexpr uint32_t REAL_TID = 9012;
+    const uint64_t hashed_key = stuttometer::make_swapchain_key(REAL_PID, 0x12340000ULL);
+    STUTTO_ASSERT(static_cast<uint32_t>(hashed_key >> 32) != REAL_PID);
+
+    stuttometer::TriggerConfig cfg{};
+    cfg.target_pid = 0; // Monitor-All
+    cfg.enable_judder_detection = true;
+    cfg.judder_min_alternations = 3;
+    cfg.judder_swing_ratio = 0.50;
+    cfg.vblank_interval_ms = 16.67;
+    cfg.min_report_severity = stuttometer::ReportSeverity::WARNING;
+    cfg.window_pre_ms = 250.0;
+    cfg.window_post_ms = 30.0;
+
+    // 1. 2-arg collecting overload + Correlator timeline/anchor check
+    {
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+        uint64_t qpc = 10ULL * qpc_freq;
+        for (int i = 0; i < 32; ++i) {
+            qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+            engine.on_dxgi_present(REAL_PID, REAL_TID, 16.67, qpc, hashed_key, 0);
+        }
+        // Build an open qualifying judder episode (>1.0x vblank swing around 16.67ms: 8.0 / 25.34 -> 17.34ms pp)
+        std::vector<stuttometer::EtwEventRecord> snap;
+        for (int i = 0; i < 8; ++i) {
+            const double d = (i % 2 == 0) ? 8.0 : 25.34;
+            qpc += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+            engine.on_dxgi_present(REAL_PID, REAL_TID, d, qpc, hashed_key, 0);
+            stuttometer::EtwEventRecord rec{};
+            rec.category = static_cast<uint16_t>(stuttometer::EventCategory::DXGI);
+            rec.pid = REAL_PID;
+            rec.tid = REAL_TID;
+            rec.qpc_timestamp = qpc;
+            rec.duration_us = static_cast<uint32_t>(d * 1000.0);
+            snap.push_back(rec);
+        }
+
+        std::vector<stuttometer::TriggerEngine::FlushedTrigger> out;
+        const size_t flushed = engine.flush_pending_judder_episodes(qpc + stuttometer::ms_to_qpc_delta(50.0, qpc_freq), out);
+        STUTTO_ASSERT(flushed >= 1);
+        STUTTO_ASSERT(out.size() == 1);
+        STUTTO_ASSERT(out[0].info.target_pid == REAL_PID);
+        STUTTO_ASSERT(out[0].info.target_tid == REAL_TID);
+
+        stuttometer::DriverSymbolResolver resolver;
+        stuttometer::CorrelationEngine correlator(resolver);
+        auto rep = correlator.correlate(snap, out[0].info, qpc_freq, stuttometer::ProviderContext{});
+        STUTTO_ASSERT(!rep.frame_timeline.empty());
+        bool found_anchor = false;
+        for (const auto& pt : rep.frame_timeline) {
+            if (pt.is_trigger_frame) found_anchor = true;
+        }
+        STUTTO_ASSERT(found_anchor);
+    }
+
+    // 2. 1-arg noexcept overload
+    {
+        stuttometer::TriggerEngine engine(cfg, qpc_freq);
+        uint64_t qpc = 10ULL * qpc_freq;
+        for (int i = 0; i < 32; ++i) {
+            qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+            engine.on_dxgi_present(REAL_PID, REAL_TID, 16.67, qpc, hashed_key, 0);
+        }
+        for (int i = 0; i < 8; ++i) {
+            const double d = (i % 2 == 0) ? 8.0 : 25.34;
+            qpc += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+            engine.on_dxgi_present(REAL_PID, REAL_TID, d, qpc, hashed_key, 0);
+        }
+        const size_t flushed = engine.flush_pending_judder_episodes(qpc + stuttometer::ms_to_qpc_delta(50.0, qpc_freq));
+        STUTTO_ASSERT(flushed >= 1);
+        stuttometer::TriggerInfo trig{};
+        uint64_t f_qpc = 0, t_qpc = 0;
+        STUTTO_ASSERT(engine.poll_state(qpc + stuttometer::ms_to_qpc_delta(100.0, qpc_freq), trig, f_qpc, t_qpc));
+        STUTTO_ASSERT(trig.target_pid == REAL_PID);
+        STUTTO_ASSERT(trig.target_tid == REAL_TID);
+    }
+    std::cout << "  -> Monitor-All hashed stream_key judder flush PASSED.\n";
+}
+
+// Regression (Fix 7): Native 200 Hz (5.0ms vblank) 2.5ms/7.5ms alternation under BALANCED preset
+// must emit CADENCE_JUDDER (WARNING) without letting high/low frames drag baseline_avg_ms.
+static void test_high_refresh_200hz_judder_balanced_preset() {
+    std::cout << "[TEST] Regression (Fix 7): 200 Hz CADENCE_JUDDER under BALANCED preset...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const auto mode = stuttometer::FrameTriggerMode::HYBRID;
+    const auto profile = stuttometer::PacingProfile::AUTO_ADAPTIVE;
+    const double swing_ratio = 0.50;
+    const double static_thresh_ms = 25.0;
+    const uint8_t min_alts = 5;
+
+    stuttometer::RollingFrameStats stats{};
+    stuttometer::reset_frame_stats(stats, 1000);
+    uint64_t qpc = 1000000ULL;
+
+    for (int i = 0; i < 64; ++i) {
+        qpc += stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        auto r = stuttometer::evaluate_frame_pacing(
+            stats, 5.0, qpc, qpc_freq,
+            mode,
+            stuttometer::DEFAULT_SPIKE_MULTIPLIER,
+            stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+            true,
+            swing_ratio,
+            static_thresh_ms,
+            profile,
+            min_alts
+        );
+        STUTTO_ASSERT(!r.is_stutter);
+    }
+
+    bool saw_judder = false;
+    bool saw_rel_spike_after_alt = false;
+    double judder_baseline_ms = 0.0;
+    uint16_t judder_swing_q100 = 0;
+    uint16_t judder_alts = 0;
+
+    // Run ~5.5s of sustained 2.5ms / 7.5ms alternation (1100 frames)
+    for (int i = 0; i < 1100; ++i) {
+        const double d = (i % 2 == 0) ? 2.5 : 7.5;
+        qpc += stuttometer::ms_to_qpc_delta(d, qpc_freq);
+        auto r = stuttometer::evaluate_frame_pacing(
+            stats, d, qpc, qpc_freq,
+            mode,
+            stuttometer::DEFAULT_SPIKE_MULTIPLIER,
+            stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+            true,
+            swing_ratio,
+            static_thresh_ms,
+            profile,
+            min_alts
+        );
+        if (r.is_stutter && r.reason == stuttometer::TriggerReason::CADENCE_JUDDER) {
+            saw_judder = true;
+            judder_baseline_ms = r.baseline_avg_ms;
+            judder_swing_q100 = r.judder_max_swing_q100;
+            judder_alts = r.judder_alternations;
+        }
+        if (i >= 2 && r.is_stutter && r.reason == stuttometer::TriggerReason::RELATIVE_SPIKE) {
+            saw_rel_spike_after_alt = true;
+        }
+    }
+
+    STUTTO_ASSERT(saw_judder);
+    STUTTO_ASSERT(!saw_rel_spike_after_alt);
+    STUTTO_ASSERT(std::abs(judder_baseline_ms - 5.0) < 0.25);
+
+    stuttometer::TriggerInfo trig{};
+    trig.source = stuttometer::TriggerSource::FRAME_PACING_JUDDER;
+    trig.reason = stuttometer::TriggerReason::CADENCE_JUDDER;
+    trig.baseline_avg_ms = judder_baseline_ms;
+    trig.judder_alternations = judder_alts;
+    trig.judder_max_swing_q100 = judder_swing_q100;
+    trig.duration_ms = 5000.0;
+    const auto sev = stuttometer::classify_severity(trig, 5.0,
+        stuttometer::resolve_configured_warn_ratio(profile, stuttometer::DEFAULT_SPIKE_MULTIPLIER));
+    STUTTO_ASSERT(sev == stuttometer::MetricSeverity::WARNING || sev == stuttometer::MetricSeverity::DANGER);
+
+    // Isolated single 7.5ms spike on clean 200 FPS baseline must still fire RELATIVE_SPIKE immediately
+    stuttometer::RollingFrameStats iso_stats{};
+    stuttometer::reset_frame_stats(iso_stats, 1000);
+    uint64_t iqpc = 1000000ULL;
+    for (int i = 0; i < 64; ++i) {
+        iqpc += stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+        (void)stuttometer::evaluate_frame_pacing(
+            iso_stats, 5.0, iqpc, qpc_freq,
+            mode,
+            stuttometer::DEFAULT_SPIKE_MULTIPLIER,
+            stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+            true,
+            swing_ratio,
+            static_thresh_ms,
+            profile,
+            min_alts
+        );
+    }
+    iqpc += stuttometer::ms_to_qpc_delta(7.5, qpc_freq);
+    auto iso_r = stuttometer::evaluate_frame_pacing(
+        iso_stats, 7.5, iqpc, qpc_freq,
+        mode,
+        stuttometer::DEFAULT_SPIKE_MULTIPLIER,
+        stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+        true,
+        swing_ratio,
+        static_thresh_ms,
+        profile,
+        min_alts
+    );
+    STUTTO_ASSERT(iso_r.is_stutter);
+    STUTTO_ASSERT(iso_r.reason == stuttometer::TriggerReason::RELATIVE_SPIKE);
+    std::cout << "  -> 200 Hz CADENCE_JUDDER under BALANCED preset PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer Judder Episode Tracker Tests ===\n";
     try {
@@ -1000,6 +1199,8 @@ int main() {
         test_trigger_engine_flush_pending_judder_episodes();
         test_collecting_post_kernel_upgrade_and_dynamic_only();
         test_flush_pending_judder_episodes_collecting_overload();
+        test_monitor_all_hashed_stream_key_flush();
+        test_high_refresh_200hz_judder_balanced_preset();
         std::cout << ">>> All Judder Episode tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

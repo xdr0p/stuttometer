@@ -266,7 +266,8 @@ struct alignas(64) RollingFrameStats {
     uint16_t candidate_eval_count{0};                   // Bytes 352..353 (M3: candidate evaluation iterations [telemetry])
     uint16_t hysteresis_factor_q100{100};               // Bytes 354..355 (M3: hysteresis ratio * 100)
     uint32_t baseline_observed_var_us{0};               // Bytes 356..359 (M3: cached baseline variance in us^2 [telemetry])
-    uint64_t _adaptation_reserved[1]{0};                // Bytes 360..367 (8 bytes reserved)
+    uint32_t owner_pid{0};                              // Bytes 360..363 (stream owner PID for Monitor-All judder flush)
+    uint32_t owner_tid{0};                              // Bytes 364..367 (stream owner TID for Monitor-All judder flush)
     uint32_t last_cadence_dur_us{0};                    // Bytes 368..371 (clean-baseline-preserving cadence duration)
     uint16_t fg_tuple_ema_10us{0};                      // Bytes 372..373 (reserved for Phase 9 FG tuple EMA)
     uint16_t fg_accum_10us{0};                          // Bytes 374..375 (reserved for Phase 9 FG accumulator)
@@ -283,7 +284,8 @@ static_assert(offsetof(RollingFrameStats, last_promoted_mean_us) == 348);
 static_assert(offsetof(RollingFrameStats, candidate_eval_count) == 352);
 static_assert(offsetof(RollingFrameStats, hysteresis_factor_q100) == 354);
 static_assert(offsetof(RollingFrameStats, baseline_observed_var_us) == 356);
-static_assert(offsetof(RollingFrameStats, _adaptation_reserved) == 360);
+static_assert(offsetof(RollingFrameStats, owner_pid) == 360);
+static_assert(offsetof(RollingFrameStats, owner_tid) == 364);
 static_assert(offsetof(RollingFrameStats, last_cadence_dur_us) == 368);
 static_assert(offsetof(RollingFrameStats, fg_tuple_ema_10us) == 372);
 static_assert(offsetof(RollingFrameStats, fg_accum_10us) == 374);
@@ -380,11 +382,10 @@ inline void reset_frame_stats(RollingFrameStats& stats, uint64_t qpc_ts = 0) noe
     stats.candidate_eval_count = 0;
     stats.hysteresis_factor_q100 = 100;
     stats.baseline_observed_var_us = 0;
-    stats._adaptation_reserved[0] = 0;
     stats.last_cadence_dur_us = 0;
     stats.fg_tuple_ema_10us = 0;
     stats.fg_accum_10us = 0;
-    // Preserve stats.refocus_epoch across pause/frame resets (A-10)
+    // Preserve stats.owner_pid, stats.owner_tid, and stats.refocus_epoch across pause/frame resets (A-10)
 }
 
 inline double calculate_mean_ms(const RollingFrameStats& stats) noexcept {
@@ -685,6 +686,7 @@ struct FramePacingResult {
     double   fg_aborted_short_avg_ms{0.0};
     double   fg_effective_frame_ms{0.0};
     double   fg_base_disp_ms{0.0};
+    bool     refocus_discarded{false};
 };
 
 // Evaluates a frame against the stream's rolling statistics.
@@ -788,7 +790,7 @@ inline FramePacingResult evaluate_frame_pacing(
                     dur_ms,
                     fg_tuple_sum_ms - static_cast<double>(fg_tuple_n - 1U) * fg_base_disp_ms);
                 r.duration_ms = stall_disp;
-                if (r.baseline_avg_ms > 0.0) {
+                if (mode != FrameTriggerMode::STATIC_ONLY && r.baseline_avg_ms > 0.0) {
                     r.spike_ratio = stall_disp / r.baseline_avg_ms;
                 }
             }
@@ -840,11 +842,12 @@ inline FramePacingResult evaluate_frame_pacing(
                 stats.fg_accum_10us = 0;
                 fg_set_streaks(stats, 0U, 0U);
 
+                const bool is_spike_vs_mean = (mean_ms > 0.0) &&
+                    (effective_frame_ms >= mean_ms * spike_multiplier) &&
+                    ((effective_frame_ms - mean_ms) >= min_spike_delta_ms);
+
                 if (ema_ms == 0.0) {
                     // Pre-lock seed safety guard (FG-07): never swallow a real stutter on a stray short frame.
-                    const bool is_spike_vs_mean = (mean_ms > 0.0) &&
-                        (effective_frame_ms >= mean_ms * spike_multiplier) &&
-                        ((effective_frame_ms - mean_ms) >= min_spike_delta_ms);
                     if (effective_frame_ms < CANDIDATE_SANITY_CEILING_MS && !is_spike_vs_mean) {
                         fg_set_state(stats, N, 1U);
                         stats.fg_tuple_ema_10us = fg_ms_to_10us_sat(tuple_sum_ms);
@@ -888,9 +891,28 @@ inline FramePacingResult evaluate_frame_pacing(
                     // Pre-lock mismatch: reset to re-seed cleanly rather than wedging on early hitch (FG-07).
                     fg_set_state(stats, 0U, 0U);
                     stats.fg_tuple_ema_10us = 0;
-                } else if (effective_frame_ms < mean_ms) {
-                    // Locked FG upward FPS jump: slide EMA smoothly toward new tuple sum (FG-02).
-                    stats.fg_tuple_ema_10us = fg_ms_to_10us_sat(0.75 * ema_ms + 0.25 * tuple_sum_ms);
+                } else if (N == prev_mult) {
+                    // Locked FG same multiplier outside +/-25% band: slide EMA on upward FPS jump
+                    // (FG-02) or gradual non-spike downward FPS drift; real spikes leave EMA intact.
+                    if (effective_frame_ms < mean_ms ||
+                        (!is_spike_vs_mean && effective_frame_ms < CANDIDATE_SANITY_CEILING_MS)) {
+                        stats.fg_tuple_ema_10us = fg_ms_to_10us_sat(0.75 * ema_ms + 0.25 * tuple_sum_ms);
+                    }
+                } else {
+                    // Locked FG multiplier change (e.g. 2x <-> 4x): fast-decay conf so a single
+                    // glitch preserves lock while 5 consecutive tuples at N re-seed cleanly.
+                    const uint8_t next_conf = (prev_conf > 11U) ? 11U : static_cast<uint8_t>(prev_conf - 1U);
+                    if (next_conf < 8U) {
+                        if (effective_frame_ms < CANDIDATE_SANITY_CEILING_MS) {
+                            fg_set_state(stats, N, 1U);
+                            stats.fg_tuple_ema_10us = fg_ms_to_10us_sat(tuple_sum_ms);
+                        } else {
+                            fg_set_state(stats, 0U, 0U);
+                            stats.fg_tuple_ema_10us = 0;
+                        }
+                    } else {
+                        fg_set_state(stats, prev_mult, next_conf);
+                    }
                 }
 
                 fg_tuple_n = N;
@@ -940,6 +962,7 @@ inline FramePacingResult evaluate_frame_pacing(
             if (dur_ms >= effective_static_threshold_ms) {
                 res.is_stutter = true;
                 res.reason = TriggerReason::STATIC_THRESHOLD;
+                res.spike_ratio = 0.0;
                 reset_cadence_state(stats);
                 res.effective_mean_ms = res.baseline_avg_ms;
                 finalize_fg_result(res);
@@ -1011,40 +1034,58 @@ inline FramePacingResult evaluate_frame_pacing(
     // 1. Dynamic Relative Spike Check
     if (mode == FrameTriggerMode::HYBRID || mode == FrameTriggerMode::DYNAMIC_ONLY) {
         if (res.spike_ratio >= spike_multiplier && (dur_ms - mean_ms) >= min_spike_delta_ms) {
-            // Reset cadence/idle state prior to candidate processing
-            reset_cadence_state(stats);
-            stats.candidate_clean_frames_since_last_match = 0;
-
-            double promoted_avg_ms = 0.0;
-            const auto outcome = process_cadence_candidate(stats, dur_ms, timestamp_qpc, promoted_avg_ms);
-            switch (outcome) {
-                case CandidateOutcome::PROMOTED:
-                    res.is_stutter      = false;
-                    res.reason          = TriggerReason::NONE;
-                    res.baseline_avg_ms = promoted_avg_ms;
-                    res.baseline_fps    = (promoted_avg_ms > 0.0) ? (1000.0 / promoted_avg_ms) : 0.0;
-                    res.spike_ratio     = 1.0;
-                    if (fg_tuple_n >= 2) {
-                        stats.fg_tuple_ema_10us = fg_ms_to_10us_sat(promoted_avg_ms * static_cast<double>(fg_tuple_n));
-                    }
-                    break;
-                case CandidateOutcome::ACCUMULATED:
-                case CandidateOutcome::SKIPPED:
-                    res.is_stutter      = false;
-                    res.reason          = TriggerReason::NONE;
-                    break;
-                case CandidateOutcome::SEEDED:
-                case CandidateOutcome::RESET:
-                case CandidateOutcome::STALLED:
-                default:
-                    res.is_stutter      = true;
-                    res.reason          = TriggerReason::RELATIVE_SPIKE;
-                    break;
+            bool handoff_to_judder = false;
+            bool bridged_cadence = false;
+            if (enable_judder && stats.sample_count > 0 && res.spike_ratio < 2.0 && stats.candidate_count < 2) {
+                const uint32_t dur_us = saturating_double_to_u32(dur_ms * 1000.0);
+                const auto cadence = calculate_cadence_delta(stats, dur_us, judder_swing_ratio);
+                if (cadence.is_alternating) {
+                    handoff_to_judder = true;
+                } else if (cadence.exceeds_swing) {
+                    stats.last_cadence_dur_us = dur_us;
+                    stats.last_delta_us = cadence.delta_us;
+                    stats.alternating_cadence_count = 0;
+                    bridged_cadence = true;
+                }
             }
-            // effective_mean_ms is populated unconditionally; consumed downstream on is_stutter == false paths
-            res.effective_mean_ms = (stats.candidate_count >= 2) ? resolve_candidate_mean_ms(stats) : res.baseline_avg_ms;
-            finalize_fg_result(res);
-            return res;
+            if (!handoff_to_judder) {
+                if (!bridged_cadence) {
+                    // Reset cadence/idle state prior to candidate processing
+                    reset_cadence_state(stats);
+                }
+                stats.candidate_clean_frames_since_last_match = 0;
+
+                double promoted_avg_ms = 0.0;
+                const auto outcome = process_cadence_candidate(stats, dur_ms, timestamp_qpc, promoted_avg_ms);
+                switch (outcome) {
+                    case CandidateOutcome::PROMOTED:
+                        res.is_stutter      = false;
+                        res.reason          = TriggerReason::NONE;
+                        res.baseline_avg_ms = promoted_avg_ms;
+                        res.baseline_fps    = (promoted_avg_ms > 0.0) ? (1000.0 / promoted_avg_ms) : 0.0;
+                        res.spike_ratio     = 1.0;
+                        if (fg_tuple_n >= 2) {
+                            stats.fg_tuple_ema_10us = fg_ms_to_10us_sat(promoted_avg_ms * static_cast<double>(fg_tuple_n));
+                        }
+                        break;
+                    case CandidateOutcome::ACCUMULATED:
+                    case CandidateOutcome::SKIPPED:
+                        res.is_stutter      = false;
+                        res.reason          = TriggerReason::NONE;
+                        break;
+                    case CandidateOutcome::SEEDED:
+                    case CandidateOutcome::RESET:
+                    case CandidateOutcome::STALLED:
+                    default:
+                        res.is_stutter      = true;
+                        res.reason          = TriggerReason::RELATIVE_SPIKE;
+                        break;
+                }
+                // effective_mean_ms is populated unconditionally; consumed downstream on is_stutter == false paths
+                res.effective_mean_ms = (stats.candidate_count >= 2) ? resolve_candidate_mean_ms(stats) : res.baseline_avg_ms;
+                finalize_fg_result(res);
+                return res;
+            }
         }
 
         // 2. Cadence Judder Block:
@@ -1165,17 +1206,45 @@ inline FramePacingResult evaluate_frame_pacing(
                     }
                 }
 
-                // Active-episode alternating high frame below relative spike multiplier:
-                // absorb into judder episode without falling through to Step 3 STATIC_THRESHOLD (A-02).
-                if (stats.judder_episode_active == 1 &&
-                    mode == FrameTriggerMode::HYBRID &&
-                    dur_ms >= effective_static_threshold_ms &&
-                    dur_ms < mean_ms * spike_multiplier) {
+                // Active-episode alternating high frame below 2.0x relative spike multiplier:
+                // absorb into judder episode without falling through to Step 3 STATIC_THRESHOLD (A-02)
+                // or letting high-refresh alternating spikes pollute durations_us[].
+                const bool exceeds_step1 =
+                    (res.spike_ratio >= spike_multiplier &&
+                     (dur_ms - mean_ms) >= min_spike_delta_ms &&
+                     res.spike_ratio < 2.0);
+                const bool exceeds_step3 =
+                    (mode == FrameTriggerMode::HYBRID &&
+                     dur_ms >= effective_static_threshold_ms &&
+                     dur_ms < mean_ms * spike_multiplier);
+                if (stats.judder_episode_active == 1 && (exceeds_step1 || exceeds_step3)) {
                     stats.last_delta_us = cadence.delta_us;
                     stats.last_cadence_dur_us = dur_us;
                     res.effective_mean_ms = (stats.candidate_count >= 2) ? resolve_candidate_mean_ms(stats) : mean_ms;
                     finalize_fg_result(res);
                     return res;
+                }
+
+                // Baseline drift guard: when the preceding frame was an absorbed high frame,
+                // skip pushing the lone alternating low frame into durations_us[].
+                if (stats.judder_episode_active == 1 && dur_ms < mean_ms && stats.last_cadence_dur_us > 0) {
+                    const double prev_dur_ms = static_cast<double>(stats.last_cadence_dur_us) / 1000.0;
+                    const bool prev_exceeded_step1 =
+                        (mean_ms > 0.0) &&
+                        (prev_dur_ms >= mean_ms * spike_multiplier) &&
+                        ((prev_dur_ms - mean_ms) >= min_spike_delta_ms) &&
+                        (prev_dur_ms < 2.0 * mean_ms);
+                    const bool prev_exceeded_step3 =
+                        (mode == FrameTriggerMode::HYBRID &&
+                         prev_dur_ms >= effective_static_threshold_ms &&
+                         prev_dur_ms < mean_ms * spike_multiplier);
+                    if (prev_exceeded_step1 || prev_exceeded_step3) {
+                        stats.last_delta_us = cadence.delta_us;
+                        stats.last_cadence_dur_us = dur_us;
+                        res.effective_mean_ms = (stats.candidate_count >= 2) ? resolve_candidate_mean_ms(stats) : mean_ms;
+                        finalize_fg_result(res);
+                        return res;
+                    }
                 }
             } else {
                 if (stats.judder_episode_active) {
@@ -1230,6 +1299,7 @@ inline FramePacingResult evaluate_frame_pacing(
         if (dur_ms >= effective_static_threshold_ms) {
             res.is_stutter = true;
             res.reason = TriggerReason::STATIC_THRESHOLD;
+            res.spike_ratio = 0.0;
             reset_cadence_state(stats);
             clear_cadence_candidate(stats);
             res.effective_mean_ms = res.baseline_avg_ms;

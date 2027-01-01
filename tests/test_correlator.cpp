@@ -599,10 +599,10 @@ static void test_smi_gap_standard_tier_without_cswitch() {
     auto report = correlator.correlate(snapshot, trigger, qpc_freq, p_standard);
     STUTTO_ASSERT(!report.diagnoses.empty());
     STUTTO_ASSERT(report.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
-    // Coverage scaling (Issue 2): base_cap (SMI_CAP_WITHOUT_CSWITCH = 0.30)
-    // × (0.5 + 0.5 × coverage) where coverage = 4/5 (DPC, Disk, DWM, VRAM active;
-    // CSwitch inactive) → 0.30 × 0.9 = 0.27.
-    STUTTO_ASSERT(std::abs(report.diagnoses[0].confidence - 0.27) < 1e-4);
+    // Tier-aware coverage (Fix 2): standard tier intentionally omits kernel_cswitch_active
+    // from software_coverage(), so base_cap (SMI_CAP_WITHOUT_CSWITCH = 0.30) is not
+    // double-penalized -> 0.30 * (0.5 + 0.5 * 4/4) = 0.30 (>= MIN_ATTRIBUTION_CONFIDENCE).
+    STUTTO_ASSERT(std::abs(report.diagnoses[0].confidence - 0.30) < 1e-4);
     STUTTO_ASSERT(report.diagnoses[0].summary.find("CSwitch: INACTIVE") != std::string::npos);
     std::cout << "  -> Standard tier SMI gap detection PASSED.\n";
 }
@@ -745,7 +745,8 @@ static void test_smi_gap_suppression_on_autodetect_core_preemption() {
 
     std::vector<stuttometer::EtwEventRecord> snapshot;
 
-    // Two 3ms involuntary preemptions on Core 2 (each below 5ms threshold individually, but total = 6ms on Core 2)
+    // Two 3ms involuntary preemptions on Core 2 on the SAME thread (each below 5ms threshold individually,
+    // total = 6ms for TID 2001 on Core 2; distinct threads are intentionally NOT summed across overlap).
     stuttometer::EtwEventRecord cs1{};
     cs1.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
     cs1.qpc_timestamp = trigger.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(15.0, qpc_freq);
@@ -760,7 +761,7 @@ static void test_smi_gap_suppression_on_autodetect_core_preemption() {
     cs2.qpc_timestamp = trigger.trigger_timestamp_qpc - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
     cs2.cpu_index = 2;
     cs2.duration_us = 3000;
-    cs2.tid = 2002;
+    cs2.tid = 2001;
     cs2.payload.cswitch.prev_tid = 1002;
     snapshot.push_back(cs2);
 
@@ -2336,7 +2337,8 @@ static void test_event_context_rule3_d4_branches() {
         auto rep = correlator.correlate(snap, trig, qpc_freq, opts);
         STUTTO_ASSERT(rep.event_context.stutter_evidence_dominant == true);
         STUTTO_ASSERT(rep.event_context.post_dispersion <= stuttometer::transition_thresholds::REGIME_MAX_DISPERSION);
-        STUTTO_ASSERT(rep.event_context.classification == stuttometer::EventContextClass::STATE_TRANSITION);
+        // Fix 6: dominant core-affine in-gap DPC evidence overrides s1b_regime and classifies as GAMEPLAY.
+        STUTTO_ASSERT(rep.event_context.classification == stuttometer::EventContextClass::GAMEPLAY);
         STUTTO_ASSERT(rep.event_context.policy_applied == false);
     }
 
@@ -2665,8 +2667,9 @@ static void test_s4_post_trigger_earliest_frame_regression() {
     stuttometer::ProviderContext p_ctx{};
     stuttometer::CorrelateOptions opts{};
 
-    // Case A: Immediate post-trigger frame matches pre-trigger mode, but a later post-trigger frame flips.
-    // S4 must evaluate the immediate boundary (false), not the later frame.
+    // Case A (Fix 6): Trigger frame (== base_qpc) still carries old SyncInterval=0, while the
+    // earliest strictly-post frame (> base_qpc) flips to SyncInterval=1. S4 must prefer the
+    // strictly-post frame and detect the present-mode change (true).
     {
         auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
             {33.34, 33.34, 33.34, 33.34, 33.34, 33.34});
@@ -2675,16 +2678,16 @@ static void test_s4_post_trigger_earliest_frame_regression() {
                 if (rec.qpc_timestamp <= base_qpc) {
                     rec.payload.dxgi_present = { 0U, 0x00000200U }; // ALLOW_TEARING
                 } else {
-                    rec.payload.dxgi_present = { 1U, 0x00000000U }; // Later frame flips to SyncInterval=1
+                    rec.payload.dxgi_present = { 1U, 0x00000000U }; // Strictly-post frame flips to SyncInterval=1
                 }
             }
         }
         auto rep = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx);
-        STUTTO_ASSERT(rep.event_context.present_mode_changed == false);
+        STUTTO_ASSERT(rep.event_context.present_mode_changed == true);
     }
 
-    // Case B: Immediate post-trigger frame flips mode, but later post-trigger frames revert back.
-    // S4 must detect the boundary flip (true), not be masked by the later revert.
+    // Case B (Fix 6): When a strictly-post frame exists and matches pre-trigger mode, S4 uses it
+    // instead of the trigger-boundary frame (== base_qpc) -> false.
     {
         auto snap = make_synthetic_timeline(pid, tid, base_qpc, qpc_freq, 16.67, 200.0,
             {33.34, 33.34, 33.34, 33.34, 33.34, 33.34});
@@ -2693,12 +2696,12 @@ static void test_s4_post_trigger_earliest_frame_regression() {
                 if (rec.qpc_timestamp == base_qpc) {
                     rec.payload.dxgi_present = { 1U, 0x00000000U }; // Boundary frame flips
                 } else {
-                    rec.payload.dxgi_present = { 0U, 0x00000200U }; // Pre-trigger and later post-trigger frames
+                    rec.payload.dxgi_present = { 0U, 0x00000200U }; // Pre-trigger and strictly-post frames match
                 }
             }
         }
         auto rep = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx);
-        STUTTO_ASSERT(rep.event_context.present_mode_changed == true);
+        STUTTO_ASSERT(rep.event_context.present_mode_changed == false);
     }
 
     std::cout << "  -> S4 earliest post-trigger frame regression PASSED.\n";
@@ -3844,7 +3847,7 @@ int main() {
                 auto rep_smi = correlator.correlate(empty_snap, trig_smi, qpc_freq, opts, p_std);
                 STUTTO_ASSERT(!rep_smi.diagnoses.empty());
                 STUTTO_ASSERT(rep_smi.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
-                STUTTO_ASSERT(std::abs(rep_smi.diagnoses[0].confidence - 0.27) < 1e-4);
+                STUTTO_ASSERT(std::abs(rep_smi.diagnoses[0].confidence - 0.30) < 1e-4);
                 STUTTO_ASSERT(rep_smi.diagnoses[0].summary.find("CSwitch: INACTIVE") != std::string::npos);
                 STUTTO_ASSERT(rep_smi.diagnoses[0].summary.find("\xE2\x80\x94") == std::string::npos);
             }
@@ -4295,6 +4298,207 @@ int main() {
             STUTTO_ASSERT(std::abs(rep_lower.event_context.confidence - rep_upper.event_context.confidence) < 1e-9);
             STUTTO_ASSERT(std::abs(rep_lower.event_context.confidence - rep_mixed.event_context.confidence) < 1e-9);
             std::cout << "  -> Case-insensitive provider_tier in transition_coverage() PASSED.\n";
+        }
+
+        // Regression (Fix 2): Tier-aware software_coverage() for AUDIO_GLITCH SMI attribution
+        {
+            std::cout << "[TEST] Regression (Fix 2): standard vs full tier SMI confidence & attribution...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+            trig.trigger_timestamp_qpc = 10ULL * qpc_freq;
+            trig.duration_ms = 0.0;
+            trig.target_pid = 4000;
+            trig.target_tid = 8000;
+
+            std::vector<stuttometer::EtwEventRecord> snap;
+            stuttometer::ProviderContext p_ctx{};
+            p_ctx.kernel_dpc_active = true;
+            p_ctx.kernel_disk_active = true;
+            p_ctx.kernel_cswitch_active = false;
+            p_ctx.user_dwm_active = true;
+            p_ctx.user_vram_paging_active = true;
+
+            // Standard tier (CSwitch intentionally disabled): 0.30 * 1.0 = 0.30 -> EXTERNAL_CONTENTION
+            stuttometer::CorrelateOptions opts_std{};
+            opts_std.provider_tier = "standard";
+            auto rep_std = correlator.correlate(snap, trig, qpc_freq, opts_std, p_ctx);
+            STUTTO_ASSERT(!rep_std.diagnoses.empty());
+            STUTTO_ASSERT(rep_std.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
+            STUTTO_ASSERT(std::abs(rep_std.diagnoses[0].confidence - 0.30) < 1e-6);
+            STUTTO_ASSERT(rep_std.attribution == stuttometer::AttributionTag::EXTERNAL_CONTENTION);
+
+            // Full tier (CSwitch requested but failed): 0.30 * (0.5 + 0.5 * 4/5) = 0.27 -> UNKNOWN
+            stuttometer::CorrelateOptions opts_full{};
+            opts_full.provider_tier = "full";
+            auto rep_full = correlator.correlate(snap, trig, qpc_freq, opts_full, p_ctx);
+            STUTTO_ASSERT(!rep_full.diagnoses.empty());
+            STUTTO_ASSERT(rep_full.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
+            STUTTO_ASSERT(std::abs(rep_full.diagnoses[0].confidence - 0.27) < 1e-6);
+            STUTTO_ASSERT(rep_full.attribution == stuttometer::AttributionTag::UNKNOWN);
+            std::cout << "  -> Tier-aware SMI confidence & attribution PASSED.\n";
+        }
+
+        // Regression (Fix 3): Stall-window CSwitch scoping, no cross-thread overlap double-count, no dead zone
+        {
+            std::cout << "[TEST] Regression (Fix 3): CSwitch windowing, overlap-free core & dead-zone fix...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t t0 = 10ULL * qpc_freq;
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::ProviderContext p_full{};
+            p_full.kernel_dpc_active = true;
+            p_full.kernel_disk_active = true;
+            p_full.kernel_cswitch_active = true;
+            p_full.user_dwm_active = true;
+            p_full.user_vram_paging_active = true;
+            stuttometer::CorrelateOptions opts_full{};
+            opts_full.provider_tier = "full";
+
+            // Case A: Six 0.9ms preemptions spread across -230..-30ms (outside 60ms stall gap) must NOT veto gpu_pipeline_stall
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                trig.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+                trig.trigger_timestamp_qpc = t0;
+                trig.duration_ms = 60.0;
+                trig.target_pid = 4000;
+                trig.target_tid = 8000;
+                trig.cpu_index = 1;
+
+                std::vector<stuttometer::EtwEventRecord> snap;
+                for (int off_ms : {240, 210, 180, 150, 120, 90}) {
+                    stuttometer::EtwEventRecord cs{};
+                    cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                    cs.qpc_timestamp = t0 - stuttometer::ms_to_qpc_delta(static_cast<double>(off_ms), qpc_freq);
+                    cs.duration_us = 900;
+                    cs.pid = 4000;
+                    cs.tid = 8000;
+                    cs.cpu_index = 1;
+                    snap.push_back(cs);
+                }
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts_full, p_full);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "gpu_pipeline_stall");
+            }
+
+            // Case B: Monitor-All AUDIO_GLITCH with 6 distinct threads overlapping 1.0ms waits must NOT double-count to veto SMI
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::AUDIO_GLITCH;
+                trig.trigger_timestamp_qpc = t0;
+                trig.duration_ms = 0.0;
+                trig.target_pid = 0;
+                trig.target_tid = 0;
+                trig.cpu_index = 2;
+
+                std::vector<stuttometer::EtwEventRecord> snap;
+                for (int i = 0; i < 6; ++i) {
+                    stuttometer::EtwEventRecord cs{};
+                    cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                    cs.qpc_timestamp = t0 - stuttometer::ms_to_qpc_delta(5.0, qpc_freq);
+                    cs.duration_us = 1000;
+                    cs.tid = 3000 + i;
+                    cs.cpu_index = 2;
+                    snap.push_back(cs);
+                }
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts_full, p_full);
+                STUTTO_ASSERT(!rep.diagnoses.empty());
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis == "unprofiled_hardware_or_smi_stall");
+            }
+
+            // Case C: Single thread with six 1.2ms involuntary preemptions inside 50ms stall gap emits context_switch_interference
+            {
+                stuttometer::TriggerInfo trig{};
+                trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+                trig.reason = stuttometer::TriggerReason::STATIC_THRESHOLD;
+                trig.trigger_timestamp_qpc = t0;
+                trig.duration_ms = 50.0;
+                trig.target_pid = 4000;
+                trig.target_tid = 8000;
+                trig.cpu_index = 3;
+
+                std::vector<stuttometer::EtwEventRecord> snap;
+                for (int off_ms : {40, 32, 24, 16, 8, 2}) {
+                    stuttometer::EtwEventRecord cs{};
+                    cs.category = static_cast<uint16_t>(stuttometer::EventCategory::CSWITCH);
+                    cs.qpc_timestamp = t0 - stuttometer::ms_to_qpc_delta(static_cast<double>(off_ms), qpc_freq);
+                    cs.duration_us = 1200;
+                    cs.pid = 4000;
+                    cs.tid = 8000;
+                    cs.cpu_index = 3;
+                    snap.push_back(cs);
+                }
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts_full, p_full);
+                bool found_cswitch = false;
+                for (const auto& d : rep.diagnoses) {
+                    if (d.hypothesis == "context_switch_interference") found_cswitch = true;
+                }
+                STUTTO_ASSERT(found_cswitch);
+                STUTTO_ASSERT(rep.diagnoses[0].hypothesis != "insufficient_evidence");
+            }
+            std::cout << "  -> CSwitch windowing, overlap-free core & dead-zone fix PASSED.\n";
+        }
+
+        // Regression (Fix 6): Dominant DPC / THERMAL_THROTTLE under enable_transition_salience + S4 strictly-post
+        {
+            std::cout << "[TEST] Regression (Fix 6): Transition salience vs DPC/thermal & S4 strictly-post...\n";
+            const uint64_t qpc_freq = stuttometer::get_qpc_frequency();
+            const uint64_t base_qpc = 20ULL * qpc_freq;
+            constexpr uint32_t PID = 7100;
+            constexpr uint32_t TID = 7200;
+            stuttometer::DriverSymbolResolver resolver;
+            stuttometer::CorrelationEngine correlator(resolver);
+            stuttometer::CorrelateOptions opts{};
+            opts.enable_transition_salience = true;
+            opts.provider_tier = "standard";
+            stuttometer::ProviderContext p_ctx{};
+            p_ctx.kernel_dpc_active = true;
+            p_ctx.kernel_disk_active = true;
+
+            stuttometer::TriggerInfo trig{};
+            trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+            trig.reason = stuttometer::TriggerReason::RELATIVE_SPIKE;
+            trig.trigger_timestamp_qpc = base_qpc;
+            trig.duration_ms = 45.0;
+            trig.baseline_avg_ms = 6.94; // 144 FPS
+            trig.target_pid = PID;
+            trig.target_tid = TID;
+            trig.cpu_index = 4;
+
+            std::vector<double> post_90fps(30, 11.11);
+            // Sub-case A: Dominant core-affine 3.5ms DPC spike in-gap
+            {
+                auto snap = make_synthetic_timeline(PID, TID, base_qpc, qpc_freq, 6.94, 45.0, post_90fps);
+                stuttometer::EtwEventRecord dpc{};
+                dpc.category = static_cast<uint16_t>(stuttometer::EventCategory::DPC);
+                dpc.cpu_index = 4;
+                dpc.duration_us = 3500;
+                dpc.qpc_timestamp = base_qpc - stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+                snap.push_back(dpc);
+
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx);
+                STUTTO_ASSERT(rep.event_context.classification == stuttometer::EventContextClass::GAMEPLAY);
+                STUTTO_ASSERT(rep.event_context.policy_applied == false);
+            }
+
+            // Sub-case B: THERMAL_THROTTLE in-window
+            {
+                auto snap = make_synthetic_timeline(PID, TID, base_qpc, qpc_freq, 6.94, 45.0, post_90fps);
+                stuttometer::EtwEventRecord th{};
+                th.category = static_cast<uint16_t>(stuttometer::EventCategory::THERMAL_THROTTLE);
+                th.cpu_index = 4;
+                th.auxiliary_data = 5;
+                th.qpc_timestamp = base_qpc - stuttometer::ms_to_qpc_delta(10.0, qpc_freq);
+                snap.push_back(th);
+
+                auto rep = correlator.correlate(snap, trig, qpc_freq, opts, p_ctx);
+                STUTTO_ASSERT(rep.event_context.classification == stuttometer::EventContextClass::GAMEPLAY);
+                STUTTO_ASSERT(rep.event_context.policy_applied == false);
+            }
+            std::cout << "  -> Transition salience vs DPC/thermal & S4 strictly-post PASSED.\n";
         }
 
         std::cout << ">>> All Correlation Engine tests PASSED! <<<\n\n";

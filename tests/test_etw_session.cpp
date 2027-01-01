@@ -5812,6 +5812,130 @@ static void test_phase8_prewarm_persistent_sessions() {
     std::cout << "  -> Phase 8 persistent pre-warm ETW session tests PASSED.\n";
 }
 
+// Regression (Fix 4): Paired DiskIo completion with PID=0xFFFFFFFF and issuing_tid=0 must retain
+// non-zero duration_us in FlightRecorder and correlate as System Disk I/O (PID 4).
+static void test_paired_disk_io_pid_zero_retained() {
+    std::cout << "[TEST] Regression (Fix 4): Paired pid==0 System Disk I/O retained...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024, qpc_freq);
+    TriggerConfig trig_cfg{};
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionConfig cfg{};
+    cfg.enable_kernel_disk = true;
+    EtwSessionManager mgr(recorder, engine, cfg);
+    mgr.set_running_for_test(true);
+
+    const uint64_t irp = 0xFFFFBB0099887766ULL;
+    const uint64_t init_qpc = 10ULL * qpc_freq;
+    const uint64_t done_qpc = init_qpc + ms_to_qpc_delta(120.0, qpc_freq);
+    const uint32_t zero_tid = 0;
+
+    uint8_t init_payload[12]{};
+    std::memcpy(init_payload + 0, &irp, sizeof(irp));
+    std::memcpy(init_payload + 8, &zero_tid, sizeof(zero_tid));
+    EVENT_RECORD ev_init{};
+    ev_init.UserContext = &mgr;
+    ev_init.EventHeader.ProviderId = DISK_IO_GUID;
+    ev_init.EventHeader.EventDescriptor.Opcode = KERNEL_OPCODE_DISK_READ_INIT;
+    ev_init.EventHeader.ProcessId = 0xFFFFFFFFU;
+    ev_init.EventHeader.ThreadId = 0xFFFFFFFFU;
+    ev_init.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(init_qpc);
+    ev_init.UserData = init_payload;
+    ev_init.UserDataLength = sizeof(init_payload);
+    EtwSessionManager::on_event_record(&ev_init);
+
+    uint8_t done_payload[40]{};
+    const uint32_t size_bytes = 131072;
+    std::memcpy(done_payload + 8, &size_bytes, sizeof(size_bytes));
+    std::memcpy(done_payload + 32, &irp, sizeof(irp));
+    EVENT_RECORD ev_done{};
+    ev_done.UserContext = &mgr;
+    ev_done.EventHeader.ProviderId = DISK_IO_GUID;
+    ev_done.EventHeader.EventDescriptor.Opcode = KERNEL_OPCODE_DISK_READ;
+    ev_done.EventHeader.ProcessId = 0xFFFFFFFFU;
+    ev_done.EventHeader.ThreadId = 0xFFFFFFFFU;
+    ev_done.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(done_qpc);
+    ev_done.UserData = done_payload;
+    ev_done.UserDataLength = sizeof(done_payload);
+    EtwSessionManager::on_event_record(&ev_done);
+
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    uint64_t drops = 0;
+    recorder.snapshot(init_qpc, done_qpc + qpc_freq, snap, &drops);
+    bool found_disk = false;
+    for (const auto& r : snap) {
+        if (static_cast<EventCategory>(r.category) == EventCategory::DISK) {
+            found_disk = true;
+            STUTTO_ASSERT(r.pid == 0);
+            STUTTO_ASSERT(r.duration_us >= 100000U);
+        }
+    }
+    STUTTO_ASSERT(found_disk);
+    std::cout << "  -> Paired pid==0 System Disk I/O retained PASSED.\n";
+}
+
+// Regression (Fix 10): One-way DXGI 43 -> 56 -> 56 MPO promotion at 400 FPS must not synthesize
+// a 5.0ms (2x) frame duration spike, while alternating 43 -> 56 -> 43 -> 56 stays deduplicated.
+static void test_dxgi_one_way_mpo_promotion_no_2x_spike() {
+    std::cout << "[TEST] Regression (Fix 10): One-way DXGI 43->56->56 promotion @ 400 FPS...\n";
+    const uint64_t qpc_freq = get_qpc_frequency();
+    FlightRecorder recorder(1024, qpc_freq);
+    TriggerConfig trig_cfg{};
+    trig_cfg.target_pid = 1234;
+    trig_cfg.vblank_interval_ms = 16.67; // 60 Hz -> dup_max_us = 3000 us
+    TriggerEngine engine(trig_cfg, qpc_freq);
+    EtwSessionManager mgr(recorder, engine);
+    mgr.set_running_for_test(true);
+
+    struct DxgiStart64 {
+        uint64_t swapchain;
+        uint32_t flags;
+        uint32_t sync_interval;
+    };
+    DxgiStart64 start_payload{ 0xCAFE9999ULL, 0U, 0U };
+    int32_t stop_ok = 0;
+    auto send_dxgi = [&](uint16_t id, uint64_t ts, void* data, uint16_t len) {
+        EVENT_RECORD ev{};
+        ev.UserContext = &mgr;
+        ev.EventHeader.ProviderId = DXGI_PROVIDER_GUID;
+        ev.EventHeader.EventDescriptor.Id = id;
+        ev.EventHeader.ProcessId = 1234;
+        ev.EventHeader.ThreadId = 5678;
+        ev.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        ev.UserData = data;
+        ev.UserDataLength = len;
+        EtwSessionManager::on_event_record(&ev);
+    };
+
+    const uint64_t t0 = 10ULL * qpc_freq;
+    const uint64_t f_ticks = ms_to_qpc_delta(2.5, qpc_freq); // 400 FPS
+    const uint64_t api_ticks = ms_to_qpc_delta(0.2, qpc_freq);
+
+    // One-way promotion: 43 -> 56 -> 56 -> 56
+    send_dxgi(42, t0, &start_payload, sizeof(start_payload));
+    send_dxgi(43, t0 + api_ticks, &stop_ok, sizeof(stop_ok));
+    send_dxgi(55, t0 + f_ticks, &start_payload, sizeof(start_payload));
+    send_dxgi(56, t0 + f_ticks + api_ticks, &stop_ok, sizeof(stop_ok));
+    send_dxgi(55, t0 + 2 * f_ticks, &start_payload, sizeof(start_payload));
+    send_dxgi(56, t0 + 2 * f_ticks + api_ticks, &stop_ok, sizeof(stop_ok));
+    send_dxgi(55, t0 + 3 * f_ticks, &start_payload, sizeof(start_payload));
+    send_dxgi(56, t0 + 3 * f_ticks + api_ticks, &stop_ok, sizeof(stop_ok));
+
+    mgr.set_running_for_test(false);
+
+    std::vector<EtwEventRecord> snap;
+    uint64_t drops = 0;
+    recorder.snapshot(t0, t0 + 4 * f_ticks, snap, &drops);
+    for (const auto& r : snap) {
+        if (static_cast<EventCategory>(r.category) == EventCategory::DXGI) {
+            STUTTO_ASSERT(r.duration_us < 3500U); // Must NOT synthesize ~5000us spike
+        }
+    }
+    std::cout << "  -> One-way DXGI 43->56->56 promotion @ 400 FPS PASSED.\n";
+}
+
 int main() {
     std::cout << "=== Stuttometer ETW Session Manager Tests ===\n";
     try {
@@ -5884,6 +6008,8 @@ int main() {
         test_phase1_lifecycle_ingestion_and_target_hardening();
         test_phase2_privilege_and_error_hardening();
         test_phase8_prewarm_persistent_sessions();
+        test_paired_disk_io_pid_zero_retained();
+        test_dxgi_one_way_mpo_promotion_no_2x_spike();
         std::cout << ">>> All ETW Session Manager tests PASSED! <<<\n\n";
         return 0;
     } catch (const std::exception& e) {

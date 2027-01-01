@@ -417,11 +417,18 @@ bool TriggerEngine::evaluate_frame_pacing_common(
     RollingFrameStats default_stats{};
     reset_frame_stats(default_stats, timestamp_qpc);
     default_stats.refocus_epoch = cur_refocus_ep;
+    default_stats.owner_pid = pid;
+    default_stats.owner_tid = tid;
 
     bool upsert_ok = pacing_table_.upsert(key, default_stats, [&](RollingFrameStats& stats) {
+        if (pid != 0) {
+            stats.owner_pid = pid;
+            stats.owner_tid = tid;
+        }
         if (stats.refocus_epoch != cur_refocus_ep) {
             reset_frame_stats(stats, timestamp_qpc);
             stats.refocus_epoch = cur_refocus_ep;
+            out_pacing_res.refocus_discarded = true;
             return; // Discard post-refocus transition frame
         }
         const auto params = resolve_pacing_params(
@@ -513,7 +520,7 @@ bool TriggerEngine::on_dxgi_present(uint32_t pid, uint32_t tid, double duration_
     FramePacingResult pacing_res{};
     const bool is_stutter = evaluate_frame_pacing_common(pid, tid, duration_ms, timestamp_qpc, stream_key, pacing_res);
 
-    if (sink) {
+    if (sink && !pacing_res.refocus_discarded) {
         if (pacing_res.fg_burst_buffered) {
             // Defer ingestion until tuple completion or abort.
         } else if (pacing_res.fg_aborted_short_count > 0) {
@@ -696,19 +703,27 @@ bool TriggerEngine::on_kernel_frame_stall(uint32_t pid, uint32_t tid, double dur
     }
 
     SessionBenchmark* sink = benchmark_sink_.load(std::memory_order_acquire);
-    if (sink && !dxgi_observed) {
+    if (is_target_unfocused_suppressed(pid)) {
+        if (sink && !dxgi_observed) {
+            const uint64_t attach_qpc = target_attach_qpc_.load(std::memory_order_acquire);
+            if (timestamp_qpc > attach_qpc && (timestamp_qpc - attach_qpc) > qpc_1s_delta_) {
+                sink->ingest_frame(pid, duration_ms, timestamp_qpc);
+            }
+        }
+        return false;
+    }
+
+    FramePacingResult pacing_res{};
+    const bool is_stutter = evaluate_frame_pacing_common(pid, tid, duration_ms, timestamp_qpc, stream_key, pacing_res);
+
+    if (sink && !dxgi_observed && !pacing_res.refocus_discarded) {
         const uint64_t attach_qpc = target_attach_qpc_.load(std::memory_order_acquire);
         if (timestamp_qpc > attach_qpc && (timestamp_qpc - attach_qpc) > qpc_1s_delta_) {
             sink->ingest_frame(pid, duration_ms, timestamp_qpc);
         }
     }
 
-    if (is_target_unfocused_suppressed(pid)) {
-        return false;
-    }
-
-    FramePacingResult pacing_res{};
-    if (!evaluate_frame_pacing_common(pid, tid, duration_ms, timestamp_qpc, stream_key, pacing_res)) {
+    if (!is_stutter) {
         return false;
     }
 
@@ -1257,8 +1272,12 @@ size_t TriggerEngine::flush_pending_judder_episodes(uint64_t end_qpc) noexcept {
 
         clear_judder_episode(stats);
 
-        const uint32_t pid = (target_pid != 0) ? target_pid : static_cast<uint32_t>(key >> 32);
-        const uint32_t tid = (target_pid != 0) ? 0u : static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+        const uint32_t pid = (target_pid != 0)
+            ? target_pid
+            : ((stats.owner_pid != 0) ? stats.owner_pid : static_cast<uint32_t>(key >> 32));
+        const uint32_t tid = (target_pid != 0)
+            ? 0u
+            : ((stats.owner_pid != 0) ? stats.owner_tid : static_cast<uint32_t>(key & 0xFFFFFFFFULL));
         initiate_trigger_atomic(
             TriggerSource::FRAME_PACING_JUDDER,
             TriggerReason::CADENCE_JUDDER,
@@ -1310,8 +1329,12 @@ size_t TriggerEngine::flush_pending_judder_episodes(
 
         clear_judder_episode(stats);
 
-        const uint32_t pid = (target_pid != 0) ? target_pid : static_cast<uint32_t>(key >> 32);
-        const uint32_t tid = (target_pid != 0) ? 0u : static_cast<uint32_t>(key & 0xFFFFFFFFULL);
+        const uint32_t pid = (target_pid != 0)
+            ? target_pid
+            : ((stats.owner_pid != 0) ? stats.owner_pid : static_cast<uint32_t>(key >> 32));
+        const uint32_t tid = (target_pid != 0)
+            ? 0u
+            : ((stats.owner_pid != 0) ? stats.owner_tid : static_cast<uint32_t>(key & 0xFFFFFFFFULL));
 
         const TriggerInfo candidate = make_trigger_info(
             TriggerSource::FRAME_PACING_JUDDER,

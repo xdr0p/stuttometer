@@ -337,7 +337,7 @@ void EtwSessionManager::handle_nt_disk_event(PEVENT_RECORD p_event, EtwEventReco
             if (rec.pid == 0xFFFFFFFFU) {
                 rec.pid = 0;
             }
-            if (paired && rec.pid != 0 && disk_data.start_qpc > 0) {
+            if (paired && disk_data.start_qpc > 0) {
                 rec.duration_us = clamped_qpc_delta_us(
                     ctx.timestamp, disk_data.start_qpc, qpc_freq_, DISK_SINGLE_EVENT_CAP_US);
             } else {

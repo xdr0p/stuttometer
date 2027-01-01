@@ -1147,7 +1147,8 @@ static void test_rolling_frame_stats_alignment_and_cache_lines() {
     STUTTO_ASSERT(offsetof(stuttometer::RollingFrameStats, candidate_eval_count) == 352);
     STUTTO_ASSERT(offsetof(stuttometer::RollingFrameStats, hysteresis_factor_q100) == 354);
     STUTTO_ASSERT(offsetof(stuttometer::RollingFrameStats, baseline_observed_var_us) == 356);
-    STUTTO_ASSERT(offsetof(stuttometer::RollingFrameStats, _adaptation_reserved) == 360);
+    STUTTO_ASSERT(offsetof(stuttometer::RollingFrameStats, owner_pid) == 360);
+    STUTTO_ASSERT(offsetof(stuttometer::RollingFrameStats, owner_tid) == 364);
 
     std::cout << "  -> RollingFrameStats alignment and cache line verification PASSED.\n";
 }
@@ -3549,6 +3550,69 @@ int main() {
             }
 
             std::cout << "  -> Phase 9 Frame Generation burst aggregator tests PASSED.\n";
+        }
+
+        // Regression (Fix 5): Locked FG multiplier switch (2x -> 4x -> 2x) and gradual downward FPS drift
+        {
+            std::cout << "[TEST] Regression (Fix 5): FG 2x <-> 4x switch & downward FPS drift EMA...\n";
+            const uint64_t qpc_freq = 10000000ULL;
+            stuttometer::RollingFrameStats stats{};
+            stuttometer::reset_frame_stats(stats, 1000);
+            uint64_t qpc = 1000000ULL;
+
+            auto send_tuple = [&](int n, double short_ms, double close_ms) {
+                stuttometer::FramePacingResult r{};
+                for (int k = 0; k < n - 1; ++k) {
+                    qpc += stuttometer::ms_to_qpc_delta(short_ms, qpc_freq);
+                    r = stuttometer::evaluate_frame_pacing(
+                        stats, short_ms, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                        2.0, 2.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                }
+                qpc += stuttometer::ms_to_qpc_delta(close_ms, qpc_freq);
+                r = stuttometer::evaluate_frame_pacing(
+                    stats, close_ms, qpc, qpc_freq, stuttometer::FrameTriggerMode::HYBRID,
+                    2.0, 2.0, true, 0.35, 100.0, stuttometer::PacingProfile::CUSTOM, 3);
+                return r;
+            };
+
+            // 1. Lock at 2x FG, 120 FPS (tuple = [0.5, 16.17] -> sum 16.67ms)
+            stuttometer::FramePacingResult r{};
+            for (int i = 0; i < 20; ++i) {
+                r = send_tuple(2, 0.5, 16.17);
+            }
+            STUTTO_ASSERT(r.fg_multiplier == 2);
+
+            // 2. Switch to 4x FG, 240 FPS (tuple = [0.5, 0.5, 0.5, 15.17] -> sum 16.67ms)
+            for (int i = 0; i < 16; ++i) {
+                r = send_tuple(4, 0.5, 15.17);
+            }
+            STUTTO_ASSERT(r.fg_multiplier == 4);
+
+            // 3. Switch back to 2x FG, 120 FPS (tuple = [0.5, 16.17])
+            for (int i = 0; i < 16; ++i) {
+                r = send_tuple(2, 0.5, 16.17);
+            }
+            STUTTO_ASSERT(r.fg_multiplier == 2);
+
+            // 4. Gradual downward FPS drift 120 -> 90 -> 60 FPS (2x FG)
+            // Send enough tuples for the 64-frame rolling baseline to drift cleanly to 90 FPS first.
+            for (int i = 0; i < 64; ++i) {
+                r = send_tuple(2, 0.5, 21.72); // 90 FPS (22.22ms tuple)
+            }
+            for (int i = 0; i < 64; ++i) {
+                r = send_tuple(2, 0.5, 32.83); // 60 FPS (33.33ms tuple)
+            }
+            const double ema_after_drift_ms = static_cast<double>(stats.fg_tuple_ema_10us) / 100.0;
+            STUTTO_ASSERT(ema_after_drift_ms > 28.0);
+            STUTTO_ASSERT(r.fg_multiplier == 2);
+
+            // 5. Real spike must NOT pull fg_tuple_ema_10us upward
+            const uint16_t ema_before_spike = stats.fg_tuple_ema_10us;
+            auto spike_r = send_tuple(2, 0.5, 99.5);
+            STUTTO_ASSERT(spike_r.is_stutter);
+            STUTTO_ASSERT(stats.fg_tuple_ema_10us == ema_before_spike);
+
+            std::cout << "  -> FG 2x <-> 4x switch & downward FPS drift EMA PASSED.\n";
         }
         return 0;
     } catch (const std::exception& e) {

@@ -862,6 +862,73 @@ void test_inflight_writing_lapped_fast_forward() {
     std::cout << "  -> Mid-write preemption lapped fast-forward (Case 5) PASSED.\n";
 }
 
+// Regression (Fix 8): STATIC_ONLY trigger mode must NOT be gated by relative warn_ratio once
+// baseline is populated (Frame 0 and Frame 10 must both classify 32ms @ 60Hz as WARNING).
+static void test_static_only_severity_not_gated_by_warn_ratio() {
+    std::cout << "[TEST] Regression (Fix 8): STATIC_ONLY severity not gated by warn_ratio...\n";
+    const uint64_t qpc_freq = 10000000ULL;
+    const auto profile = stuttometer::PacingProfile::AUTO_ADAPTIVE;
+    const double cfg_warn_ratio = stuttometer::resolve_configured_warn_ratio(
+        profile, stuttometer::DEFAULT_SPIKE_MULTIPLIER);
+
+    // Frame 0 (no baseline yet)
+    {
+        stuttometer::RollingFrameStats stats{};
+        stuttometer::reset_frame_stats(stats, 1000);
+        auto r = stuttometer::evaluate_frame_pacing(
+            stats, 32.0, 2000000ULL, qpc_freq,
+            stuttometer::FrameTriggerMode::STATIC_ONLY,
+            stuttometer::DEFAULT_SPIKE_MULTIPLIER, stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+            false, 0.50, 21.0, profile, 3);
+        STUTTO_ASSERT(r.is_stutter);
+        STUTTO_ASSERT(r.reason == stuttometer::TriggerReason::STATIC_THRESHOLD);
+        STUTTO_ASSERT(r.spike_ratio == 0.0);
+
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        trig.reason = r.reason;
+        trig.duration_ms = 32.0;
+        trig.baseline_avg_ms = r.baseline_avg_ms;
+        trig.spike_ratio = r.spike_ratio;
+        STUTTO_ASSERT(stuttometer::classify_severity(trig, 16.67, cfg_warn_ratio) == stuttometer::MetricSeverity::WARNING);
+    }
+
+    // Frame 10+ (established 60 FPS baseline = 16.67ms; 32ms/16.67ms = 1.92 < 2.0)
+    {
+        stuttometer::RollingFrameStats stats{};
+        stuttometer::reset_frame_stats(stats, 1000);
+        uint64_t qpc = 1000000ULL;
+        for (int i = 0; i < 16; ++i) {
+            qpc += stuttometer::ms_to_qpc_delta(16.67, qpc_freq);
+            auto rc = stuttometer::evaluate_frame_pacing(
+                stats, 16.67, qpc, qpc_freq,
+                stuttometer::FrameTriggerMode::STATIC_ONLY,
+                stuttometer::DEFAULT_SPIKE_MULTIPLIER, stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+                false, 0.50, 21.0, profile, 3);
+            STUTTO_ASSERT(!rc.is_stutter);
+        }
+        qpc += stuttometer::ms_to_qpc_delta(32.0, qpc_freq);
+        auto r = stuttometer::evaluate_frame_pacing(
+            stats, 32.0, qpc, qpc_freq,
+            stuttometer::FrameTriggerMode::STATIC_ONLY,
+            stuttometer::DEFAULT_SPIKE_MULTIPLIER, stuttometer::DEFAULT_MIN_SPIKE_DELTA_MS,
+            false, 0.50, 21.0, profile, 3);
+        STUTTO_ASSERT(r.is_stutter);
+        STUTTO_ASSERT(r.reason == stuttometer::TriggerReason::STATIC_THRESHOLD);
+        STUTTO_ASSERT(r.spike_ratio == 0.0);
+        STUTTO_ASSERT(r.baseline_avg_ms > 15.0);
+
+        stuttometer::TriggerInfo trig{};
+        trig.source = stuttometer::TriggerSource::DXGI_PRESENT_STUTTER;
+        trig.reason = r.reason;
+        trig.duration_ms = 32.0;
+        trig.baseline_avg_ms = r.baseline_avg_ms;
+        trig.spike_ratio = r.spike_ratio;
+        STUTTO_ASSERT(stuttometer::classify_severity(trig, 16.67, cfg_warn_ratio) == stuttometer::MetricSeverity::WARNING);
+    }
+    std::cout << "  -> STATIC_ONLY severity consistency PASSED.\n";
+}
+
 int main() {
     try {
         test_filtered_event_layout();
@@ -885,6 +952,7 @@ int main() {
         test_pop_concurrent_flood_bounded_and_post_drain_exact();
         test_abandoned_ticket_monotonic_max_no_regression();
         test_inflight_writing_lapped_fast_forward();
+        test_static_only_severity_not_gated_by_warn_ratio();
         std::cout << "[PASS] All test_report_filtering tests passed successfully!\n";
         return 0;
     } catch (const std::exception& ex) {

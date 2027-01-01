@@ -1493,6 +1493,7 @@ SessionStartResult EtwSessionManager::start() {
         w->notify_resync();
     }
     cached_dwm_pid_.store(resolve_process_name_to_pid("dwm.exe"), std::memory_order_relaxed);
+    seed_tid_to_pid_from_snapshot_locked();
 
     const size_t prop_size = sizeof(EVENT_TRACE_PROPERTIES) + 1024;
     bool user_started = false;
