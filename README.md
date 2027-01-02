@@ -274,7 +274,7 @@ Settings can be loaded from a JSON configuration file using `-c, --config <path>
 
 ### Real-Time Event Streaming (NDJSON)
 
-Stuttometer supports real-time event streaming via `--dump-events <path|- >`:
+Stuttometer supports real-time event streaming via `--dump-events <path|->`:
 - **Stdout Streaming (`--dump-events -`):** Emits newline-delimited JSON (NDJSON) to standard output. When active, all non-event diagnostic logging is redirected to `stderr`, and stdout is set to binary mode. Can be combined with `--output-dir <dir>` to capture per-trigger reports to disk while streaming raw events.
 - **Categorized Event Stream:** The stream captures all actionable stall categories (DXGI presents, DxgKrnl MMIOFlip/flip events, audio glitches, DPC/ISR spikes, Disk I/O, context switches, DWM glitches, page faults, CPU throttling, antimalware scans, D3D12 PSO compilation, VRAM paging, and kernel memory allocations). High-frequency non-stall API trace events (such as per-draw D3D12 calls) are filtered to ensure high signal-to-noise ratio and zero consumer ring buffer saturation.
 - **Filtered Trigger Diagnostics (`cat: "TRIGGER_FILTERED"`):** Sub-threshold triggers (below `--min-report-severity` or dropped by vblank floors) are recorded into a dedicated lock-free MPSC ring and streamed as category 20 (`TRIGGER_FILTERED`), enabling empirical tuning and calibration without state-machine report noise.

@@ -32,7 +32,7 @@ void EtwSessionManager::handle_dxgi_event(
         //   @0             pIDXGISwapChain (pointer: 8B on x64 / 4B on WOW64 32-bit)
         //   @ptr_size      Flags           (4B, uint32_t)
         //   @ptr_size + 4  SyncInterval    (4B, uint32_t)
-        // Known limitation: NDJSON line schema v1 does not carry sync_interval / present_flags.
+        // NDJSON line schema v3 carries sync_interval / present_flags losslessly via payload "p".
         const bool is_32bit = (p_event->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0;
         const size_t ptr_size = is_32bit ? 4U : 8U;
 
